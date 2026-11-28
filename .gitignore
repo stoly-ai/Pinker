@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode / Swift
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.xcuserdata
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.app
+*.dmg
+
+# Local runtime, secrets & signing
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision
+Runtime/
+Memory/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

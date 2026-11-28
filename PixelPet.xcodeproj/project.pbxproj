@@ -7,6 +7,7 @@
 
 /* Begin PBXBuildFile section */
 		C20000000000000000000001 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = C70000000000000000000002 /* GRDB */; };
+		C20000000000000000000002 /* GRDB in Test Frameworks */ = {isa = PBXBuildFile; productRef = C70000000000000000000003 /* GRDB */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,7 +36,7 @@
 
 /* Begin PBXFrameworksBuildPhase section */
 		C50000000000000000000001 /* App Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (C20000000000000000000001 /* GRDB in Frameworks */); runOnlyForDeploymentPostprocessing = 0; };
-		C50000000000000000000002 /* Test Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		C50000000000000000000002 /* Test Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (C20000000000000000000002 /* GRDB in Test Frameworks */); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -100,6 +101,7 @@
 			dependencies = (C20000000000000000000004 /* PixelPet dependency */);
 			fileSystemSynchronizedGroups = (C40000000000000000000002 /* Tests */);
 			name = PixelPetTests;
+			packageProductDependencies = (C70000000000000000000003 /* GRDB */);
 			productName = PixelPetTests;
 			productReference = C30000000000000000000002 /* PixelPetTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -195,6 +197,7 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		C70000000000000000000002 /* GRDB */ = {isa = XCSwiftPackageProductDependency; package = C70000000000000000000001 /* GRDB.swift */; productName = GRDB; };
+		C70000000000000000000003 /* GRDB */ = {isa = XCSwiftPackageProductDependency; package = C70000000000000000000001 /* GRDB.swift */; productName = GRDB; };
 /* End XCSwiftPackageProductDependency section */
 
 	};

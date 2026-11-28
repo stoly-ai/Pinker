@@ -95,7 +95,12 @@ protocol MemoryStoreProtocol: Sendable {
     /// Searches active documents. Superseded documents are excluded.
     func search(_ query: String, limit: Int) async throws -> [MemorySearchHit]
     func coreMemoryMarkdown() async throws -> String
+    /// Saves the user's edits to the full MEMORY.md document.
+    func updateCoreMemoryByUser(_ markdown: String) async throws
+    /// Replaces only the AI summary in MEMORY.md and preserves the USER_PINNED block byte for byte.
+    func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws
     func documentMarkdown(id: String) async throws -> String
+    /// Rejects writes to MEMORY.md. Use the role-specific core memory methods.
     func updateDocumentMarkdown(id: String, markdown: String) async throws
     func syncExternalChange(at url: URL) async throws
     func rebuildIndex() async throws

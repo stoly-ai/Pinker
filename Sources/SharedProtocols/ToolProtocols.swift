@@ -46,9 +46,16 @@ struct DesktopMove: Codable, Equatable, Sendable {
     let destination: URL
 }
 
+struct DesktopSkippedItem: Codable, Equatable, Sendable {
+    let source: URL
+    let reason: String
+}
+
 struct DesktopOrganizationPlan: Codable, Equatable, Sendable {
     let id: UUID
+    let expiresAt: Date
     let moves: [DesktopMove]
+    let skipped: [DesktopSkippedItem]
 }
 
 enum DesktopMoveStatus: Codable, Equatable, Sendable {
@@ -61,6 +68,8 @@ enum DesktopMoveStatus: Codable, Equatable, Sendable {
 
 struct DesktopUndoEntry: Codable, Equatable, Sendable {
     let move: DesktopMove
+    /// Persisted before moving the file, including while the entry is pending.
+    let expectedSourceHash: String
     let status: DesktopMoveStatus
 }
 
@@ -99,7 +108,17 @@ enum ToolResult: Equatable, Sendable {
 protocol ToolExecutorProtocol: Sendable {
     /// A desktop request returns a preview without moving any files.
     func execute(_ request: ToolRequest) async throws -> ToolResult
-    /// The UI supplies the displayed preview ID only from its confirm button.
-    func confirmDesktopPlan(previewID: UUID, source: DesktopConfirmationSource) async throws -> DesktopUndoLog
+}
+
+protocol DesktopTransactionHistoryProtocol: Sendable {
+    /// Returns the newest persisted transactions first, including recoverable pending entries.
+    func recentDesktopTransactions(limit: Int) async throws -> [DesktopUndoLog]
+    /// Leaves files untouched on conflict and reports the result for each affected file.
     func undoDesktopTransaction(id: UUID) async throws -> DesktopUndoResult
+}
+
+/// Inject this capability only into the desktop preview's confirm button.
+protocol DesktopPlanConfirmationProtocol: Sendable {
+    /// Atomically consumes the preview ID before moving files. Rejects expired or consumed IDs.
+    func confirmDesktopPlan(previewID: UUID, source: DesktopConfirmationSource) async throws -> DesktopUndoLog
 }

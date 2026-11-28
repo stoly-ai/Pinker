@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 enum PetStatePriority: Int, CaseIterable, Comparable, Sendable {
     case hidden = 0
@@ -30,19 +31,29 @@ enum PetAIPhase: Equatable, Sendable {
     case runningTool
 }
 
+enum PetPauseReason: Equatable, Hashable, Sendable {
+    case screenLock
+    case displaySleep
+    case screenSaver
+    case focusHidden
+}
+
 enum PetStateEvent: Equatable, Sendable {
-    case focusModeChanged(isEnabled: Bool)
-    case screenLockChanged(isLocked: Bool)
+    /// P0 remains active while any pause reason is active.
+    case systemPauseChanged(reason: PetPauseReason, isPaused: Bool)
     case displaysChanged
-    case aiPhaseChanged(PetAIPhase?)
+    /// The first phase entering P1 captures the interrupted state.
+    case aiPhaseChanged(interactionID: UUID, phase: PetAIPhase)
+    /// Ending the active interaction restores the interrupted state. Stale IDs are ignored.
+    case aiInteractionEnded(interactionID: UUID)
     case contextChanged(PetContextSignal?)
     case tapped
     case petted
     case dragBegan
     case dragged(screenLocation: CGPoint)
     case dragEnded(screenLocation: CGPoint)
-    case sideHideRequested(PetScreenEdge)
-    case sidePeekRequested
+    case sideHide(edge: PetScreenEdge)
+    case sidePeek
     case sidePeekEnded
-    case sideHideExited
+    case returnToDesktop
 }

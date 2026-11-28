@@ -18,15 +18,28 @@ struct LLMRequest: Sendable {
     let tools: [ToolDefinition]
 }
 
+struct LLMToolCallDelta: Equatable, Sendable {
+    /// Zero-based position in the assistant's tool calls for this response.
+    let index: Int
+    let id: String?
+    let nameFragment: String?
+    let argumentsJSONFragment: String?
+}
+
 enum LLMOutputChunk: Equatable, Sendable {
     case text(String)
     case reasoning(String)
-    /// A complete tool call after all argument fragments have arrived.
+    case toolCallDelta(LLMToolCallDelta)
+    /// The complete, executable tool call. Deltas are for progress only.
     case toolCall(LLMToolCall)
 }
 
 protocol LLMClientProtocol: Sendable {
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error>
+    /// Tests the current provider and model configuration.
+    func testConnection() async throws
+    /// Returns the local Ollama URL when found. An absent server returns nil.
+    func detectLocalOllama() async throws -> URL?
 }
 
 enum IntentRoute: Equatable, Sendable {
@@ -36,7 +49,8 @@ enum IntentRoute: Equatable, Sendable {
 
 struct IntentRoutingResult: Equatable, Sendable {
     let route: IntentRoute
-    let explicitMemoryText: String?
+    /// Text to save locally, independently of which tools are enabled for the model.
+    let explicitMemoryTrigger: String?
 }
 
 protocol IntentRouterProtocol: Sendable {

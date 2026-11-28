@@ -70,6 +70,26 @@ struct DesktopUndoLog: Codable, Equatable, Sendable {
     let entries: [DesktopUndoEntry]
 }
 
+enum DesktopConfirmationSource: Sendable {
+    case uiClick
+}
+
+enum DesktopUndoOutcome: Equatable, Sendable {
+    case restored
+    case skippedConflict(reason: String)
+    case failed(reason: String)
+}
+
+struct DesktopUndoResult: Equatable, Sendable {
+    struct Entry: Equatable, Sendable {
+        let move: DesktopMove
+        let outcome: DesktopUndoOutcome
+    }
+
+    let transactionID: UUID
+    let entries: [Entry]
+}
+
 enum ToolResult: Equatable, Sendable {
     case desktopPreview(DesktopOrganizationPlan)
     case noteSaved(documentID: String)
@@ -79,7 +99,7 @@ enum ToolResult: Equatable, Sendable {
 protocol ToolExecutorProtocol: Sendable {
     /// A desktop request returns a preview without moving any files.
     func execute(_ request: ToolRequest) async throws -> ToolResult
-    /// The UI calls this only from the confirm button for the displayed plan.
-    func confirmDesktopPlanFromClick(id: UUID) async throws -> DesktopUndoLog
-    func undoDesktopTransaction(id: UUID) async throws -> DesktopUndoLog
+    /// The UI supplies the displayed preview ID only from its confirm button.
+    func confirmDesktopPlan(previewID: UUID, source: DesktopConfirmationSource) async throws -> DesktopUndoLog
+    func undoDesktopTransaction(id: UUID) async throws -> DesktopUndoResult
 }

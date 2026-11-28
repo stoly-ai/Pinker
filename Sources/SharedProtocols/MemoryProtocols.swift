@@ -15,11 +15,14 @@ enum MemorySearchColumn: String, Codable, Hashable, Sendable {
 struct MemorySearchHit: Codable, Equatable, Sendable {
     let documentID: String
     let kind: MemoryKind
+    let relativePath: String
+    let messageID: String?
     let title: String
     let excerpt: String
     let matchedColumns: Set<MemorySearchColumn>
     /// A larger score ranks ahead of a smaller score.
     let score: Double
+    let invalidAt: Date?
 }
 
 struct ConversationMessage: Codable, Equatable, Sendable {
@@ -73,15 +76,34 @@ struct MemoryRollbackSnapshot: Codable, Equatable, Sendable {
     let revertedAt: Date?
 }
 
+struct MemoryDistillationWatermark: Codable, Equatable, Sendable {
+    let messageID: String
+    let contentHash: String
+}
+
 protocol MemoryStoreProtocol: Sendable {
+    /// Returns the current session ID, creating a new session after the idle timeout.
+    func rotateSessionIfIdle(at date: Date, idleTimeout: TimeInterval) async throws -> String
+    /// Returns turns in chronological order within both the turn and token budgets.
+    func recentContext(sessionID: String, maxTurns: Int, maxTokens: Int) async throws -> [ConversationTurn]
     /// On success, the one-turn record is available to search.
     func recordTurn(_ turn: ConversationTurn) async throws
     /// Returns a stable document ID once the note is available to search.
     func saveNote(_ note: MemoryNote) async throws -> String
+    /// Stores the extracted text locally and returns its searchable document ID.
+    func createQuickMemoryCard(from extractedText: String) async throws -> String
+    /// Searches active documents. Superseded documents are excluded.
     func search(_ query: String, limit: Int) async throws -> [MemorySearchHit]
+    func coreMemoryMarkdown() async throws -> String
     func documentMarkdown(id: String) async throws -> String
     func updateDocumentMarkdown(id: String, markdown: String) async throws
+    func syncExternalChange(at url: URL) async throws
+    func rebuildIndex() async throws
+    /// Called after the user confirms clearing memory in Settings.
+    func clearAllMemories() async throws
 
+    func distillationWatermark() async throws -> MemoryDistillationWatermark?
+    func setDistillationWatermark(_ watermark: MemoryDistillationWatermark) async throws
     func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal
     func proposals(status: MemoryProposalStatus?, limit: Int) async throws -> [MemoryChangeProposal]
     func resolveProposal(id: String, decision: MemoryProposalDecision) async throws -> MemoryChangeProposal

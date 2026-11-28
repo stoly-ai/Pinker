@@ -47,6 +47,31 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
             MemoryRanking.decay(kind: .memory, path: "memory/plans/a.md", createdAt: ancient, now: now),
             1
         )
+        let aged = now.addingTimeInterval(-180 * 86_400)
+        XCTAssertEqual(
+            MemoryRanking.decay(kind: .memory, path: "memories/preferences/plans/a.md", createdAt: aged, now: now),
+            1
+        )
+        XCTAssertEqual(
+            MemoryRanking.decay(kind: .memory, path: "memories/life/thoughts/a.md", createdAt: aged, now: now),
+            1
+        )
+        let expectedPlan = 1.0 / 7.0
+        XCTAssertEqual(
+            MemoryRanking.decay(kind: .memory, path: "memories/plans/a.md", createdAt: aged, now: now),
+            expectedPlan,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MemoryRanking.decay(kind: .memory, path: "memory/plans/a.md", createdAt: aged, now: now),
+            expectedPlan,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MemoryRanking.decay(kind: .memory, path: "memories/thoughts/a.md", createdAt: aged, now: now),
+            expectedPlan,
+            accuracy: 0.001
+        )
         let future = MemoryRanking.decay(
             kind: .sessionTurn,
             path: "sessions/a.md",
@@ -169,6 +194,15 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
         XCTAssertEqual(try db.search("桌宠", limit: 1, now: GoldenClock.now).map(\.documentID), ["pet"])
     }
 
+    func testReopenRebuildsWhenTokenizerVersionIsMissingOrStale() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pixelpet-t04-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try expectReindexOnReopen(root.appendingPathComponent("missing.sqlite"), version: nil)
+        try expectReindexOnReopen(root.appendingPathComponent("stale.sqlite"), version: "nl-word+cjk-bigram-v0")
+    }
+
     func testFenPingIsBigramOnly() throws {
         let db = try MemoryIndexDB.inMemory()
         try insert(
@@ -209,6 +243,33 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
         XCTAssertGreaterThan(dual.recallAt1, naturalLanguage.recallAt1)
         XCTAssertGreaterThan(dual.mrr, naturalLanguage.mrr)
         XCTAssertLessThan(elapsed, 5)
+    }
+
+    private func expectReindexOnReopen(_ url: URL, version: String?) throws {
+        do {
+            let seeded = try MemoryIndexDB.onDisk(at: url)
+            try insert(
+                seeded,
+                id: "doc",
+                kind: .note,
+                path: "notes/doc.md",
+                content: "应该找回 freshword",
+                at: GoldenClock.now
+            )
+            try seeded.replaceContentAndTokensForTesting(
+                id: "doc",
+                content: "应该找回 freshword",
+                naturalLanguage: "staletoken",
+                bigram: "staletoken"
+            )
+            try seeded.setTokenizerVersionForTesting(version)
+            XCTAssertEqual(try seeded.search("staletoken", limit: 3, now: GoldenClock.now).map(\.documentID), ["doc"])
+        }
+
+        let reopened = try MemoryIndexDB.onDisk(at: url)
+        XCTAssertTrue(try reopened.search("staletoken", limit: 3, now: GoldenClock.now).isEmpty)
+        XCTAssertEqual(try reopened.search("freshword", limit: 3, now: GoldenClock.now).map(\.documentID), ["doc"])
+        XCTAssertEqual(try reopened.tokenizerVersion(), ChineseTokenizer.version)
     }
 
     private func loadedGoldenIndex() throws -> MemoryIndexDB {

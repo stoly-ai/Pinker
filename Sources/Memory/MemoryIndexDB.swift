@@ -34,9 +34,20 @@ enum MemoryRanking {
         case .sessionTurn:
             return true
         case .memory:
-            let parts = path.split(separator: "/").map(String.init)
-            return parts.contains("plans") || parts.contains("thoughts")
+            guard let category = memoryCategory(path: path) else { return false }
+            return category == "plans" || category == "thoughts"
         }
+    }
+
+    /// 只看 `memory` 或 `memories` 根目录后面的第一级目录。
+    /// `preferences/plans` 这种子目录不能把永久记忆改成会衰减的计划。
+    static func memoryCategory(path: String) -> String? {
+        let parts = path.split(separator: "/").map(String.init)
+        guard let root = parts.firstIndex(where: { $0 == "memory" || $0 == "memories" }),
+              parts.index(after: root) < parts.endIndex else {
+            return nil
+        }
+        return parts[parts.index(after: root)]
     }
 
     static let decayFunction = DatabaseFunction(
@@ -106,7 +117,7 @@ final class MemoryIndexDB: Sendable {
 
     private let queue: DatabaseQueue
 
-    init(queue: DatabaseQueue) throws {
+    private init(queue: DatabaseQueue) throws {
         self.queue = queue
         try queue.write { db in
             try Self.migrate(db)
@@ -115,7 +126,7 @@ final class MemoryIndexDB: Sendable {
                 sql: "SELECT value FROM meta WHERE key = ?",
                 arguments: [Self.tokenizerVersionKey]
             )
-            if stored != ChineseTokenizer.version {
+            if stored == nil || stored != ChineseTokenizer.version {
                 try Self.reindex(db)
             }
         }
@@ -181,6 +192,26 @@ final class MemoryIndexDB: Sendable {
                 """,
                 arguments: [content, naturalLanguage, bigram, id]
             )
+        }
+    }
+
+    /// 测试用：删掉或改写版本号，下一回打开同一个库时应按正文重建。
+    func setTokenizerVersionForTesting(_ version: String?) throws {
+        try queue.write { db in
+            if let version {
+                try db.execute(
+                    sql: """
+                    INSERT INTO meta(key, value) VALUES(?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    arguments: [Self.tokenizerVersionKey, version]
+                )
+            } else {
+                try db.execute(
+                    sql: "DELETE FROM meta WHERE key = ?",
+                    arguments: [Self.tokenizerVersionKey]
+                )
+            }
         }
     }
 
@@ -279,13 +310,6 @@ final class MemoryIndexDB: Sendable {
                 table.column("tags")
             }
         }
-        try db.execute(
-            sql: """
-            INSERT INTO meta(key, value) VALUES(?, ?)
-            ON CONFLICT(key) DO NOTHING
-            """,
-            arguments: [tokenizerVersionKey, ChineseTokenizer.version]
-        )
     }
 
     private static func reindex(_ db: Database) throws {

@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 import Speech
 
@@ -10,7 +11,7 @@ enum OfflineSpeechProbe {
         let microphone: String
     }
 
-    private struct Measurement {
+    struct Measurement: Sendable {
         let text: String
         let firstText: Duration?
         let total: Duration
@@ -26,14 +27,16 @@ enum OfflineSpeechProbe {
         }
     }
 
-    private enum ProbeError: LocalizedError {
+    enum ProbeError: LocalizedError, Equatable {
         case synthesis(Int32)
+        case synthesisTimeout
         case timeout
         case noFinalResult
 
         var errorDescription: String? {
             switch self {
             case .synthesis(let status): "本地普通话测试音生成失败（退出状态 \(status)）"
+            case .synthesisTimeout: "生成测试音超过 10 秒"
             case .timeout: "转写超过 15 秒"
             case .noFinalResult: "转写没有最终结果"
             }
@@ -76,29 +79,27 @@ enum OfflineSpeechProbe {
             return Result(native: native, legacy: legacy, microphone: microphone)
         }
 
-        let file: URL
         do {
-            file = try await makeFixture(text: fixtureText)
+            try await withFixture(text: fixtureText) { file in
+                if #available(macOS 26, *), let nativeLocale {
+                    do {
+                        native += " · " + (try await transcribeNative(file, locale: nativeLocale)).summary
+                    } catch {
+                        native += " · " + failure(error)
+                    }
+                }
+                if runLegacy, let recognizer {
+                    do {
+                        try Task.checkCancellation()
+                        legacy += " · " + (try await transcribeLegacy(file, with: recognizer)).summary
+                    } catch {
+                        legacy += " · " + failure(error)
+                    }
+                }
+            }
         } catch {
             if nativeLocale != nil { native += " · " + failure(error) }
             if runLegacy { legacy += " · " + failure(error) }
-            return Result(native: native, legacy: legacy, microphone: microphone)
-        }
-        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-
-        if #available(macOS 26, *), let nativeLocale {
-            do {
-                native += " · " + (try await transcribeNative(file, locale: nativeLocale)).summary
-            } catch {
-                native += " · " + failure(error)
-            }
-        }
-        if runLegacy, let recognizer {
-            do {
-                legacy += " · " + (try await transcribeLegacy(file, with: recognizer)).summary
-            } catch {
-                legacy += " · " + failure(error)
-            }
         }
 
         return Result(native: native, legacy: legacy, microphone: microphone)
@@ -124,29 +125,76 @@ enum OfflineSpeechProbe {
         }
     }
 
-    private nonisolated static func makeFixture(text: String) async throws -> URL {
-        return try await Task.detached {
-            let directory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("PixelPet-M0-" + UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-            )
-            let file = directory.appendingPathComponent("mandarin.aiff")
+    static func withFixture<Output>(
+        text: String,
+        temporaryRoot: URL = FileManager.default.temporaryDirectory,
+        timeout: Duration = .seconds(10),
+        makeProcess: (URL, String) -> Process = makeSayProcess,
+        use: @MainActor (URL) async throws -> Output
+    ) async throws -> Output {
+        try Task.checkCancellation()
+        let directory = temporaryRoot.appendingPathComponent("PixelPet-M0-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        let file = directory.appendingPathComponent("mandarin.aiff")
+        let result: Swift.Result<Output, Error>
+        do {
+            let process = makeProcess(file, text)
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
             do {
-                let say = Process()
-                say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-                say.arguments = ["-v", "Tingting", "-o", file.path, text]
-                say.standardOutput = FileHandle.nullDevice
-                say.standardError = FileHandle.nullDevice
-                try say.run()
-                say.waitUntilExit()
-                guard say.terminationStatus == 0 else { throw ProbeError.synthesis(say.terminationStatus) }
-                return file
+                try await waitForSynthesis(process, timeout: timeout)
             } catch {
-                try? FileManager.default.removeItem(at: directory)
+                // Cleanup must keep running after cancellation, and the directory
+                // must outlive the child process that can still write to it.
+                await Task { await stopSynthesis(process) }.value
                 throw error
             }
-        }.value
+            guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+                throw ProbeError.synthesis(process.terminationStatus)
+            }
+            result = .success(try await use(file))
+        } catch {
+            result = .failure(error)
+        }
+        try FileManager.default.removeItem(at: directory)
+        return try result.get()
+    }
+
+    private nonisolated static func makeSayProcess(file: URL, text: String) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        process.arguments = ["-v", "Tingting", "-o", file.path, text]
+        return process
+    }
+
+    private static func waitForSynthesis(_ process: Process, timeout: Duration) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while process.isRunning {
+            try Task.checkCancellation()
+            let now = clock.now
+            guard now < deadline else { throw ProbeError.synthesisTimeout }
+            try await clock.sleep(until: min(deadline, now.advanced(by: .milliseconds(20))))
+        }
+        try Task.checkCancellation()
+    }
+
+    private static func stopSynthesis(_ process: Process) async {
+        guard process.isRunning else { return }
+        process.terminate()
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        while process.isRunning, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if process.isRunning {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+        while process.isRunning {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     @available(macOS 26, *)
@@ -155,24 +203,71 @@ enum OfflineSpeechProbe {
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let file = try AVAudioFile(forReading: url)
         let started = ContinuousClock.now
-        let timeout = Task {
-            try await Task.sleep(for: .seconds(15))
-            await analyzer.cancelAndFinishNow()
-        }
-        defer { timeout.cancel() }
-
-        async let measurement = collectNativeResults(from: transcriber, started: started)
-        do {
-            if let lastSample = try await analyzer.analyzeSequence(from: file) {
+        return try await finishNativeTranscription(
+            started: started,
+            analyze: {
+                guard let lastSample = try await analyzer.analyzeSequence(from: file) else {
+                    throw ProbeError.noFinalResult
+                }
                 try await analyzer.finalizeAndFinish(through: lastSample)
-            } else {
-                await analyzer.cancelAndFinishNow()
+            },
+            collect: { try await collectNativeResults(from: transcriber, started: started) },
+            cancel: { await analyzer.cancelAndFinishNow() }
+        )
+    }
+
+    private enum NativeCompletion: Sendable {
+        case analysisFinished
+        case resultsFinished(Measurement)
+    }
+
+    static func finishNativeTranscription(
+        started: ContinuousClock.Instant = .now,
+        timeout: Duration = .seconds(15),
+        analyze: @escaping @MainActor @Sendable () async throws -> Void,
+        collect: @escaping @MainActor @Sendable () async throws -> Measurement,
+        cancel: @escaping @MainActor @Sendable () async -> Void
+    ) async throws -> Measurement {
+        try Task.checkCancellation()
+        let clock = ContinuousClock()
+        let deadline = started.advanced(by: timeout)
+        return try await withThrowingTaskGroup(of: NativeCompletion.self) { group in
+            group.addTask {
+                try await analyze()
+                return .analysisFinished
             }
-            return try await measurement
-        } catch {
-            await analyzer.cancelAndFinishNow()
-            if started.duration(to: .now) >= .seconds(15) { throw ProbeError.timeout }
-            throw error
+            group.addTask { try await .resultsFinished(collect()) }
+            group.addTask {
+                try await clock.sleep(until: deadline)
+                throw ProbeError.timeout
+            }
+
+            do {
+                var measurement: Measurement?
+                for _ in 0..<2 {
+                    let completion = try await group.next()
+                    try Task.checkCancellation()
+                    guard clock.now < deadline else { throw ProbeError.timeout }
+                    if case .resultsFinished(let result) = completion { measurement = result }
+                }
+                guard let measurement else { throw ProbeError.noFinalResult }
+                group.cancelAll()
+                return measurement
+            } catch {
+                // Select the error before aborting the analyzer. Its abort can
+                // finish the results stream with partial final segments.
+                let failure: Error
+                if Task.isCancelled {
+                    failure = CancellationError()
+                } else if clock.now >= deadline {
+                    failure = ProbeError.timeout
+                } else {
+                    failure = error
+                }
+                group.cancelAll()
+                await Task { await cancel() }.value
+                throw failure
+            }
         }
     }
 
@@ -242,6 +337,7 @@ enum OfflineSpeechProbe {
     }
 
     private static func failure(_ error: Error) -> String {
+        if error is CancellationError { return "检查已取消" }
         if let error = error as? ProbeError { return error.localizedDescription }
         let systemError = error as NSError
         return "转写失败（\(systemError.domain) \(systemError.code)）"

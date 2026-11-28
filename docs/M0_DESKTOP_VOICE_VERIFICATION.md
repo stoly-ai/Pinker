@@ -8,7 +8,7 @@
 xcodebuild -project PixelPet.xcodeproj -scheme PixelPet -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -clonedSourcePackagesDirPath DerivedData/SourcePackages build test -quiet
 ```
 
-命令退出码为 0。测试结果包记录 6 项通过、0 项失败、0 项跳过，其中 M0 新增 5 项，原有 GRDB 冒烟测试 1 项。常规构建与单测无需处理系统授权弹窗。
+命令退出码为 0。测试结果包记录 13 项通过、0 项失败、0 项跳过，其中 M0 相关测试 12 项，原有 GRDB 冒烟测试 1 项。常规构建与单测无需处理系统授权弹窗。
 
 | 验证项 | 本机结果 |
 | --- | --- |
@@ -26,6 +26,8 @@ xcodebuild -project PixelPet.xcodeproj -scheme PixelPet -destination 'platform=m
 | macOS 14–15 回退 `SFSpeechRecognizer(locale: "zh-CN")` | 在本机 27.2.1 实测 `isAvailable = true`、`supportsOnDeviceRecognition = true`、语音授权未决定。旧 API 的这两个标志不足以确认中文听写资源已安装，实际资源可用性要由授权后的强制离线任务验证。 | 未开始转写，无准确率、首字或总耗时。尚未在 macOS 14 或 15 实机复测。 |
 
 单独验证了 `say` 可用本机普通话音色 Tingting 生成合成句「你好，今天的天气很好。」。AIFF 为单声道、22,050 Hz、2.711 秒，测后已删除。具备离线条件时，探针才生成暂存音频并转写。计时从开始识别起算，首字取首条有内容的结果，完成时间取最终结果。字符准确率以去空白、去标点后的编辑距离计算。当前证据仅覆盖音频生成和两条识别路径的可用性检查。 [Apple 语音授权说明](https://developer.apple.com/documentation/Speech/asking-permission-to-use-speech-recognition) · [Apple 模型资源说明](https://developer.apple.com/documentation/speech/assetinventory)
+
+PR #4 复审补测了 7 个用例。测试音合成限 10 秒，超时或取消时先请求子进程退出，250 毫秒后仍在运行则强制终止。等子进程退出后再清理临时目录，下一次检查可以重试。原生转写限 15 秒，分析成功收尾且结果流正常结束才输出准确率。替身验证了已经收到最终片段时的超时和取消，也覆盖了子进程失败及原生识别正常结束和报错。 [Swift Subprocess 清理顺序参考](https://github.com/swiftlang/swift-subprocess/blob/main/README.md)
 
 ### Core Audio 进程查询
 

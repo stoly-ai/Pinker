@@ -21,6 +21,9 @@ struct AppContextRules {
         "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
         "com.microsoft.edgemac", "org.mozilla.firefox"
     ]
+    var games: Set<String> = [
+        "com.valvesoftware.steam", "com.epicgames.launcher"
+    ]
     var videoKeywords = ["bilibili", "哔哩哔哩", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
     var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
 
@@ -34,6 +37,17 @@ struct AppContextRules {
 
     func isSupportedBrowser(_ bundleID: String?) -> Bool {
         bundleID.map { browsers.contains($0.lowercased()) } ?? false
+    }
+
+    func isGame(bundleID: String?, category: String? = nil) -> Bool {
+        if let category, category.lowercased().contains("app-category.games") { return true }
+        guard let id = bundleID?.lowercased() else { return false }
+        return games.contains(id)
+    }
+
+    static func category(from bundleURL: URL?) -> String? {
+        guard let bundleURL else { return nil }
+        return Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String
     }
 
     func browserSignal(title: String?, idleSeconds: TimeInterval,

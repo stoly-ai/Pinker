@@ -4,11 +4,10 @@ import Foundation
 @MainActor
 final class HotkeyManager {
     enum Shortcut: UInt32, CaseIterable {
-        case pushToTalk = 1
         case textInput = 2
 
-        var keyCode: UInt32 { UInt32(self == .pushToTalk ? kVK_Space : kVK_ANSI_K) }
-        var label: String { self == .pushToTalk ? "⌃⌥Space" : "⌃⌥K" }
+        var keyCode: UInt32 { UInt32(kVK_ANSI_K) }
+        var label: String { "⌃⌥K" }
     }
 
     enum Edge: Equatable {

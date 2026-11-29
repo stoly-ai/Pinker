@@ -1,0 +1,115 @@
+{
+  "schemaVersion": "1.0",
+  "id": "bocchi-guitar-v2",
+  "name": "Bocchi 后藤ひとり",
+  "source": "https://petdex.dev/pets/bocchi-guitar",
+  "frameSize": [
+    256,
+    256
+  ],
+  "baselineRatio": 0.88,
+  "states": {
+    "strumming_guitar": {
+      "dir": "frames_256x256/strumming_guitar",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "waving": {
+      "dir": "frames_256x256/waving",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "jumping": {
+      "dir": "frames_256x256/jumping",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "failed": {
+      "dir": "frames_256x256/failed",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "waiting": {
+      "dir": "frames_256x256/waiting",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "play_guitar": {
+      "dir": "frames_256x256/play_guitar",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "review": {
+      "dir": "frames_256x256/review",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "run_right": {
+      "dir": "frames_256x256/run_right",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "run_left": {
+      "dir": "frames_256x256/run_left",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "eat": {
+      "dir": "frames_256x256/eat",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "walk_left": {
+      "dir": "frames_256x256/walk_left",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "watch_tv": {
+      "dir": "frames_256x256/watch_tv",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "play_phone": {
+      "dir": "frames_256x256/play_phone",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "drag": {
+      "dir": "frames_256x256/drag",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "play_game": {
+      "dir": "frames_256x256/play_game",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "strumming_guitar_2": {
+      "dir": "frames_256x256/strumming_guitar_2",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "idle": {
+      "dir": "frames_256x256/idle",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import Foundation
 
 enum PetIdleBehavior: Equatable {
-    case breathing, walking(right: Bool), daydreaming
+    case breathing, walking(right: Bool), running(right: Bool), daydreaming
 }
 
 enum PetReaction: Equatable {
@@ -9,9 +9,7 @@ enum PetReaction: Equatable {
 
     var bubble: String? {
         switch self {
-        case .wave: "嗨！"
-        case .surprised: "咦？"
-        case .happy: "好舒服！"
+        case .wave, .surprised, .happy: nil
         case .landed, .returned: nil
         }
     }
@@ -76,7 +74,7 @@ struct PetStateArbiter {
         self.now = now
         self.random = random
         idleDeadline = now()
-        idleDeadline += delay(8, 16)
+        idleDeadline += delay(10, 20)
     }
 
     var state: PetState {
@@ -140,7 +138,7 @@ struct PetStateArbiter {
             if activity?.edge != nil {
                 setActivity(.reaction(.returned), duration: 0.85)
             } else if activity != .dragging {
-                setActivity(.reaction(unitRandom() < 0.5 ? .wave : .surprised), duration: 0.9)
+                setActivity(.reaction(.wave), duration: 0.9)
             }
         case .petted:
             if activity?.edge == nil, activity != .dragging {
@@ -189,16 +187,19 @@ struct PetStateArbiter {
         switch idle {
         case .breathing:
             switch unitRandom() {
-            case ..<0.34: idle = .walking(right: unitRandom() < 0.5)
-            case ..<0.68: idle = .daydreaming
+            case ..<0.40:
+                let right = unitRandom() < 0.5
+                idle = unitRandom() < 0.25 ? .running(right: right) : .walking(right: right)
+            case ..<0.72:
+                idle = .daydreaming
             default: break
             }
             switch idle {
-            case .walking: idleDeadline = instant + delay(2, 4)
-            case .daydreaming: idleDeadline = instant + delay(4, 8)
-            case .breathing: idleDeadline = instant + delay(8, 16)
+            case .walking, .running: idleDeadline = instant + delay(2, 4)
+            case .daydreaming: idleDeadline = instant + delay(3, 6)
+            case .breathing: idleDeadline = instant + delay(10, 20)
             }
-        case .walking, .daydreaming:
+        case .walking, .running, .daydreaming:
             resetIdle()
         }
     }
@@ -242,7 +243,7 @@ struct PetStateArbiter {
 
     private mutating func resetIdle() {
         idle = .breathing
-        idleDeadline = time + delay(8, 16)
+        idleDeadline = time + delay(10, 20)
     }
 
     private func unitRandom() -> Double {

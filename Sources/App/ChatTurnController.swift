@@ -1,6 +1,6 @@
 import Foundation
 
-/// 一轮对话：没配模型就只弹引导；思考和说话结束后把桌宠放回被打断前的样子。
+/// One text turn. Thinking starts immediately; a short speaking phase marks the reply, then the pet returns.
 @MainActor
 final class ChatTurnController {
     var incognito: () -> Bool = { false }
@@ -8,25 +8,16 @@ final class ChatTurnController {
     var onNeedsOnboarding: () -> Void = {}
     var onVisibleText: (String) -> Void = { _ in }
     var onAudible: (Bool) -> Void = { _ in }
+    var onFailure: () -> Void = {}
     var send: (PetStateEvent) -> Void = { _ in }
+    var speakingHold: Duration = .seconds(2.5)
     private let reply: (String, Bool) -> AsyncThrowingStream<LLMOutputChunk, Error>
-    private let tts: StreamingTTSQueue
     private var task: Task<Void, Never>?
     private var interactionID: UUID?
-    private var streamDone = false
     private var generation = 0
 
-    init(tts: StreamingTTSQueue, reply: @escaping (String, Bool) -> AsyncThrowingStream<LLMOutputChunk, Error>) {
-        self.tts = tts
+    init(reply: @escaping (String, Bool) -> AsyncThrowingStream<LLMOutputChunk, Error>) {
         self.reply = reply
-        tts.onAudibleChange = { [weak self] audible in
-            guard let self else { return }
-            if audible, let interactionID = self.interactionID {
-                self.send(.aiPhaseChanged(interactionID: interactionID, phase: .speaking))
-            }
-            self.onAudible(audible)
-            self.finishIfQuiet()
-        }
     }
 
     func submit(_ text: String) {
@@ -41,7 +32,6 @@ final class ChatTurnController {
         let incognito = incognito()
         let id = UUID()
         interactionID = id
-        streamDone = false
         send(.aiPhaseChanged(interactionID: id, phase: .thinking))
         onVisibleText("")
         task = Task { [weak self] in
@@ -53,14 +43,11 @@ final class ChatTurnController {
         generation += 1
         task?.cancel()
         task = nil
-        tts.interrupt()
         endInteraction()
     }
 
     func waitUntilIdle() async {
         await task?.value
-        await tts.waitUntilIdle()
-        finishIfQuiet()
     }
 
     private func run(text: String, incognito: Bool, token: Int) async {
@@ -71,33 +58,30 @@ final class ChatTurnController {
                 guard case .text(let piece) = chunk else { continue }
                 visible += piece
                 onVisibleText(visible)
-                tts.consume(piece)
             }
         } catch is CancellationError {
             guard token == generation else { return }
-            tts.interrupt()
             endInteraction()
             return
         } catch {
             if token != generation { return }
             let message = (error as? LocalizedError)?.errorDescription ?? "这次没能说完"
             onVisibleText(message)
+            onFailure()
+            endInteraction()
+            return
         }
         if token != generation { return }
-        tts.finish()
-        streamDone = true
-        await tts.waitUntilIdle()
-        if token != generation { return }
-        finishIfQuiet()
-    }
-
-    private func finishIfQuiet() {
-        guard streamDone, !tts.isBusy else { return }
+        if !visible.isEmpty, let interactionID {
+            send(.aiPhaseChanged(interactionID: interactionID, phase: .speaking))
+            do { try await Task.sleep(for: speakingHold) }
+            catch { return }
+            if token != generation { return }
+        }
         endInteraction()
     }
 
     private func endInteraction() {
-        streamDone = false
         if let interactionID {
             send(.aiInteractionEnded(interactionID: interactionID))
             self.interactionID = nil

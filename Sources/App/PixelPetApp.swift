@@ -10,6 +10,9 @@ struct PixelPetApp: App {
             Toggle("彻底隐身 / 专注模式", isOn: Binding(
                 get: { desktop.focusHidden }, set: desktop.setFocusHidden
             ))
+            Toggle("双击桌面召唤", isOn: Binding(
+                get: { desktop.desktopSummonEnabled }, set: desktop.setDesktopSummonEnabled
+            ))
             Toggle("无痕对话模式", isOn: Binding(get: { desktop.incognito }, set: desktop.setIncognito))
             Text("无痕对话不写入本地记忆库。使用云端模型时，消息仍会发送给模型提供商。")
             Button("和桌宠聊天 (⌃⌥K)") { appDelegate.experience.openTextInput() }
@@ -19,7 +22,7 @@ struct PixelPetApp: App {
             Menu("切换 / 导入宠物包") {
                 Text("当前角色  \(desktop.petName)")
                 Button("导入宠物包文件夹…") { desktop.choosePack() }
-                Button("使用默认小狐狸") { desktop.useBuiltIn() }
+                Button("恢复默认角色（后藤一里）") { desktop.useBuiltIn() }
                     .disabled(desktop.isUsingBuiltIn)
                 if let message = desktop.packMessage { Text(message) }
             }
@@ -72,15 +75,6 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         switch CommandLine.arguments.dropFirst().first {
-        case "--m0-speech":
-            Task {
-                let result = await OfflineSpeechProbe.run()
-                print("SpeechAnalyzer: \(result.native)")
-                print("SFSpeechRecognizer: \(result.legacy)")
-                print("麦克风: \(result.microphone)")
-                NSApplication.shared.terminate(nil)
-            }
-            return
         case "--m0-window":
             Task { await checkPanels() }
             return

@@ -48,10 +48,13 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         contentView?.addSubview(input)
     }
 
-    func present(above overlay: PetOverlayPanel) {
+    func present(above overlay: PetOverlayPanel, preface: String = "") {
         input.isHidden = false
         instructions.isHidden = false
-        place(above: overlay, height: 80)
+        instructions.stringValue = preface.isEmpty
+            ? "中文输入法验证 · Return 提交 · Esc 关闭"
+            : preface
+        place(above: overlay, height: preface.isEmpty ? 80 : 96)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(input)
     }

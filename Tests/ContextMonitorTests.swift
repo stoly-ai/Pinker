@@ -18,6 +18,9 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: true), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "Spotify", idleSeconds: 0, audioActive: false), .listeningToMusic)
         XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: true))
+        XCTAssertTrue(rules.isGame(bundleID: "com.valvesoftware.steam"))
+        XCTAssertTrue(rules.isGame(bundleID: "studio.example.game", category: "public.app-category.games"))
+        XCTAssertFalse(rules.isGame(bundleID: "com.apple.Safari", category: "public.app-category.productivity"))
     }
 
     @MainActor

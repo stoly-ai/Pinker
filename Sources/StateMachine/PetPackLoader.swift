@@ -19,13 +19,14 @@ struct PetClip: Equatable {
     var start: [Int] = []
     var loop: [Int]
     var end: [Int] = []
+    var frameDuration: Duration = .milliseconds(140)
 }
 
 struct PetPack {
     let name: String
     let id: String
     let license: String?
-    let atlas: CGImage
+    let atlas: CGImage?
     let columns: Int
     let rows: Int
     /// Normalized frame coordinate, measured from the top left.
@@ -33,24 +34,47 @@ struct PetPack {
     let flipHorizontal: Bool
     let clips: [PetAction: PetClip]
     let standardClips: [PetStandardAction: PetClip]
+    /// Individual PNGs addressed by `frame(_:)`. Empty for atlas packs.
+    let looseFrames: [CGImage]
+    /// Petdex sheets encode left and right runs as separate rows. Loose-frame
+    /// packs keep `walk_left` on `.walk` and flip it; their run clips stay unused by walking.
+    let usesSpriteDirections: Bool
+    /// Every state named in a loose-frame `pet.json`, including ones with no button yet.
+    let stateClips: [String: PetClip]
 
-    var frameWidth: Int { atlas.width / columns }
-    var frameHeight: Int { atlas.height / rows }
+    var frameWidth: Int {
+        if let frame = looseFrames.first { return frame.width }
+        guard let atlas, columns > 0 else { return 0 }
+        return atlas.width / columns
+    }
+
+    var frameHeight: Int {
+        if let frame = looseFrames.first { return frame.height }
+        guard let atlas, rows > 0 else { return 0 }
+        return atlas.height / rows
+    }
 
     func frame(_ index: Int) -> CGImage? {
-        guard (0..<(columns * rows)).contains(index) else { return nil }
+        if !looseFrames.isEmpty {
+            guard looseFrames.indices.contains(index) else { return nil }
+            return looseFrames[index]
+        }
+        guard let atlas, (0..<(columns * rows)).contains(index) else { return nil }
         return atlas.cropping(to: CGRect(
             x: (index % columns) * frameWidth, y: (index / columns) * frameHeight,
             width: frameWidth, height: frameHeight
         ))
     }
 
-    func clip(_ action: PetAction, facingRight: Bool, reaction: PetStandardAction? = nil)
-        -> (clip: PetClip, flipped: Bool) {
+    func clip(_ action: PetAction, facingRight: Bool, reaction: PetStandardAction? = nil,
+              stateName: String? = nil) -> (clip: PetClip, flipped: Bool) {
+        if let stateName, let clip = stateClips[stateName] ?? stateClips[fallbackPose(stateName)] {
+            return (clip, false)
+        }
         if let reaction, let clip = standardClips[reaction] {
             return (clip, false)
         }
-        if action == .walk, !standardClips.isEmpty {
+        if usesSpriteDirections, action == .walk, !standardClips.isEmpty {
             let direction: PetStandardAction = facingRight ? .runningRight : .runningLeft
             let opposite: PetStandardAction = facingRight ? .runningLeft : .runningRight
             if let clip = standardClips[direction] { return (clip, false) }
@@ -61,11 +85,21 @@ struct PetPack {
         return (clips[action] ?? clips[.idle] ?? PetClip(loop: []),
                 (directional && facingRight && flipHorizontal))
     }
+
+    private func fallbackPose(_ name: String) -> String {
+        switch name {
+        case "play_phone", "failed", "eat": "waiting"
+        default: name
+        }
+    }
 }
 
 enum PetPackLoader {
     static let maximumDimension = 4096
     static let maximumFrames = 128
+    static let maximumSequenceFrames = 1_024
+    private static let maximumFramesPerState = 64
+    private static let maximumSequencePixels = 64_000_000
     private static let maximumImageBytes = 24 * 1024 * 1024
     private static let maximumManifestBytes = 64 * 1024
 
@@ -114,9 +148,29 @@ enum PetPackLoader {
         let spriteVersionNumber: Int?
     }
 
+    private struct LooseDocument: Decodable {
+        struct State: Decodable {
+            let dir: String
+            let frames: Int
+            let fps: Int
+            let loop: Bool?
+        }
+        let id: String?
+        let slug: String?
+        let displayName: String?
+        let name: String?
+        let frameSize: [Int]?
+        let baselineRatio: Double?
+        let states: [String: State]?
+    }
+
+    static func bundledDirectory(in bundle: Bundle = .main) -> URL? {
+        bundle.resourceURL?.appendingPathComponent("Skins/DefaultBocchi")
+    }
+
     static func bundled(in bundle: Bundle = .main) throws -> PetPack {
-        guard let root = bundle.resourceURL?.appendingPathComponent("Skins/DefaultPixelPet") else {
-            throw Error.missing("DefaultPixelPet")
+        guard let root = bundle.resourceURL?.appendingPathComponent("Skins/DefaultBocchi") else {
+            throw Error.missing("DefaultBocchi")
         }
         return try load(directory: root)
     }
@@ -132,6 +186,10 @@ enum PetPackLoader {
         }
         guard let data = try read("pet.json", root: root, limit: maximumManifestBytes) else {
             throw Error.missing("pet.json")
+        }
+        let document = try decode(LooseDocument.self, from: data, file: "pet.json")
+        if document.states != nil {
+            return try loadLoose(document, root: root)
         }
         return try loadStandard(decode(Standard.self, from: data, file: "pet.json"), root: root)
     }
@@ -190,7 +248,8 @@ enum PetPackLoader {
         }
         let pack = PetPack(name: name, id: id, license: license, atlas: atlas, columns: columns, rows: rows,
                            anchor: CGPoint(x: manifest.anchor.x, y: manifest.anchor.y),
-                           flipHorizontal: manifest.flipHorizontal ?? false, clips: clips, standardClips: [:])
+                           flipHorizontal: manifest.flipHorizontal ?? false, clips: clips, standardClips: [:],
+                           looseFrames: [], usesSpriteDirections: false, stateClips: [:])
         let idleFrames = declared[.idle]?.loop ?? []
         guard idleFrames.contains(where: { pack.frame($0).map(hasVisiblePixels) == true }) else {
             throw Error.missingIdle
@@ -253,7 +312,107 @@ enum PetPackLoader {
         ]
         return PetPack(name: name, id: id, license: nil, atlas: atlas, columns: 8, rows: rows,
                        anchor: CGPoint(x: 0.5, y: 1), flipHorizontal: false, clips: clips,
-                       standardClips: standard)
+                       standardClips: standard, looseFrames: [], usesSpriteDirections: true, stateClips: [:])
+    }
+
+    /// `pet.json` with a `states` map: each state is `01.png`…`NN.png` in its own folder.
+    /// This does not build an atlas, so the 128-frame sheet cap does not apply.
+    private static func loadLoose(_ manifest: LooseDocument, root: Int32) throws -> PetPack {
+        guard let id = label(manifest.id) ?? label(manifest.slug),
+              let name = label(manifest.displayName) ?? label(manifest.name) ?? label(id),
+              let states = manifest.states else {
+            throw Error.invalidManifest("pet.json 缺少 id 或 states")
+        }
+        let expectedSize = try frameSize(manifest.frameSize)
+        let baseline = manifest.baselineRatio ?? 1
+        guard (0...1).contains(baseline) else { throw Error.invalidManifest("baselineRatio") }
+
+        guard states["idle"] != nil else { throw Error.missingIdle }
+        var declaredFrames = 0
+        for stateName in states.keys.sorted() {
+            guard stateName.range(of: "^[a-z0-9_-]{1,64}$", options: .regularExpression) != nil,
+                  let state = states[stateName],
+                  (1...maximumFramesPerState).contains(state.frames), (1...60).contains(state.fps) else {
+                throw Error.invalidFrames(stateName)
+            }
+            declaredFrames += state.frames
+            guard declaredFrames <= maximumSequenceFrames else { throw Error.tooLarge(stateName) }
+            if let expectedSize {
+                let estimated = declaredFrames * expectedSize.width * expectedSize.height
+                guard estimated <= maximumSequencePixels else { throw Error.tooLarge(stateName) }
+            }
+        }
+        var loose: [CGImage] = []
+        var decodedPixels = 0
+        var stateClips: [String: PetClip] = [:]
+        for stateName in states.keys.sorted() {
+            let state = states[stateName]!
+            let digits = max(2, String(state.frames).count)
+            var indices: [Int] = []
+            for number in 1...state.frames {
+                let relative = "\(state.dir)/" + String(format: "%0*d.png", digits, number)
+                guard let inspected = try inspectImage(relative, root: root) else { throw Error.missing(relative) }
+                if let expectedSize, inspected.width != expectedSize.width || inspected.height != expectedSize.height {
+                    throw Error.invalidFrames(stateName)
+                }
+                if let first = loose.first, inspected.width != first.width || inspected.height != first.height {
+                    throw Error.invalidFrames(stateName)
+                }
+                let pixels = inspected.width * inspected.height
+                guard pixels >= 0, decodedPixels <= maximumSequencePixels - pixels else {
+                    throw Error.tooLarge(stateName)
+                }
+                let decoded = try decodeImage(inspected, path: relative)
+                decodedPixels += pixels
+                indices.append(loose.count)
+                loose.append(decoded)
+            }
+            let interval = Duration.milliseconds(1000 / state.fps)
+            let clip: PetClip
+            if state.loop ?? true {
+                clip = PetClip(loop: indices, frameDuration: interval)
+            } else {
+                clip = PetClip(start: Array(indices.dropLast()), loop: Array(indices.suffix(1)),
+                               frameDuration: interval)
+            }
+            stateClips[stateName] = clip
+        }
+        guard let idle = stateClips["idle"] else { throw Error.missingIdle }
+        let idleFrames = idle.start + idle.loop + idle.end
+        guard idleFrames.contains(where: { hasVisiblePixels(loose[$0]) }) else { throw Error.missingIdle }
+
+        let clips: [PetAction: PetClip] = [
+            .idle: idle,
+            .walk: stateClips["walk_left"] ?? idle,
+            .work: stateClips["review"] ?? stateClips["running"] ?? idle,
+            .media: stateClips["watch_tv"] ?? stateClips["waiting"] ?? idle,
+            .talk: stateClips["waving"] ?? stateClips["waiting"] ?? idle,
+            .drag: stateClips["drag"] ?? stateClips["jumping"] ?? stateClips["failed"] ?? idle,
+            .sidePeek: stateClips["waiting"] ?? idle
+        ]
+        let standardNames: [(String, PetStandardAction)] = [
+            ("idle", .idle), ("run_right", .runningRight), ("run_left", .runningLeft),
+            ("waving", .waving), ("jumping", .jumping), ("failed", .failed),
+            ("waiting", .waiting), ("running", .running), ("review", .review)
+        ]
+        var standard: [PetStandardAction: PetClip] = [:]
+        for (stateName, action) in standardNames {
+            if let clip = stateClips[stateName] { standard[action] = clip }
+        }
+        return PetPack(name: name, id: id, license: nil, atlas: nil, columns: 1, rows: 1,
+                       anchor: CGPoint(x: 0.5, y: baseline),
+                       flipHorizontal: stateClips["walk_left"] != nil, clips: clips,
+                       standardClips: standard, looseFrames: loose, usesSpriteDirections: false,
+                       stateClips: stateClips)
+    }
+
+    private static func frameSize(_ values: [Int]?) throws -> (width: Int, height: Int)? {
+        guard let values else { return nil }
+        guard values.count == 2, values[0] > 0, values[1] > 0,
+              values[0] <= maximumDimension, values[1] <= maximumDimension else {
+            throw Error.invalidManifest("frameSize")
+        }
+        return (values[0], values[1])
     }
 
     private static func label(_ value: String?) -> String? {
@@ -281,7 +440,13 @@ enum PetPackLoader {
         return false
     }
 
-    private static func image(_ path: String, root: Int32, optional: Bool = false) throws -> CGImage? {
+    private struct InspectedImage {
+        let source: CGImageSource
+        let width: Int
+        let height: Int
+    }
+
+    private static func inspectImage(_ path: String, root: Int32, optional: Bool = false) throws -> InspectedImage? {
         guard let data = try read(path, root: root, limit: maximumImageBytes, optional: optional) else {
             return nil
         }
@@ -296,17 +461,30 @@ enum PetPackLoader {
             throw Error.invalidImage(path)
         }
         guard width <= maximumDimension, height <= maximumDimension else { throw Error.tooLarge(path) }
+        return InspectedImage(source: source, width: width, height: height)
+    }
+
+    private static func decodeImage(_ inspected: InspectedImage, path: String) throws -> CGImage {
         let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let atlas = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions),
-              atlas.width == width, atlas.height == height,
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+        guard let atlas = CGImageSourceCreateImageAtIndex(inspected.source, 0, decodeOptions),
+              atlas.width == inspected.width, atlas.height == inspected.height,
+              CGImageSourceGetStatusAtIndex(inspected.source, 0) == .statusComplete else {
             throw Error.invalidImage(path)
         }
         return atlas
     }
 
+    private static func image(_ path: String, root: Int32, optional: Bool = false) throws -> CGImage? {
+        guard let inspected = try inspectImage(path, root: root, optional: optional) else { return nil }
+        return try decodeImage(inspected, path: path)
+    }
+
     /// Open relative to an already-open directory. O_NOFOLLOW applies to every component,
     /// so a path cannot escape even if a component is replaced while we read the pack.
+    static func readBounded(_ path: String, root: Int32, limit: Int) throws -> Data? {
+        try read(path, root: root, limit: limit, optional: true)
+    }
+
     private static func read(_ path: String, root: Int32, limit: Int, optional: Bool = false) throws -> Data? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard path.utf8.count <= 1024, !path.contains("\\"), !path.contains("\0"), !path.contains(":"),

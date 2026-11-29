@@ -10,6 +10,7 @@ enum ModelPreferenceKey {
     static let sleepLocalOnly = "PixelPet.sleep.localOllamaOnly"
     static let sleepJournal = "PixelPet.sleep.dailyJournal"
     static let sleepPrivacy = "PixelPet.sleep.privacyAcknowledged"
+    static let companionPace = "PixelPet.companion.pace"
 }
 
 enum ModelEndpointError: Error, LocalizedError {

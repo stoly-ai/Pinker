@@ -1,6 +1,4 @@
 import AppKit
-import AVFoundation
-import Speech
 import SwiftUI
 
 struct M0DesktopVoiceMenu: View {
@@ -21,17 +19,12 @@ struct M0DesktopVoiceMenu: View {
         Text(probe.inputStatus)
 
         Divider()
-        Button("检查中文离线识别") { Task { await probe.checkSpeech() } }
-            .disabled(probe.checkingSpeech)
-        ForEach(probe.speechStatus, id: \.self) { Text($0) }
         Button("播放短测试音并检查音频进程") { Task { await probe.checkAudio() } }
             .disabled(probe.checkingAudio)
         Text(probe.audioStatus)
 
         Divider()
-        Button("查看辅助功能和麦克风权限") { probe.refreshPermissions() }
-        Button("请求麦克风权限（签名手测）") { Task { await probe.requestMicrophone() } }
-        Button("请求旧版语音识别权限") { Task { await probe.requestLegacySpeech() } }
+        Button("查看辅助功能权限") { probe.refreshPermissions() }
         Text(probe.permissionStatus)
     }
 }
@@ -50,8 +43,6 @@ final class M0DesktopVoiceController {
     init(sharedHotkeys: HotkeyHub? = nil) {
         self.sharedHotkeys = sharedHotkeys
     }
-    private var presses = 0
-    private var releases = 0
     private var textPresses = 0
     private var duplicateStatus = ""
     private(set) var overlayVisible = false
@@ -59,10 +50,8 @@ final class M0DesktopVoiceController {
     private(set) var hotkeysEnabled = false
     private(set) var hotkeyStatus = "快捷键验证未启动"
     private(set) var inputStatus = "等待输入"
-    private(set) var speechStatus: [String] = []
     private(set) var audioStatus = "等待测试音验证"
     private(set) var permissionStatus = "等待权限检查"
-    private(set) var checkingSpeech = false
     private(set) var checkingAudio = false
 
     var captureExclusion = false {
@@ -104,8 +93,6 @@ final class M0DesktopVoiceController {
                 hotkeyStatus = "诊断计数已停止 · 正式快捷键仍为：\(sharedHotkeys.statusText)"
                 return
             }
-            presses = 0
-            releases = 0
             textPresses = 0
             duplicateStatus = "与正式快捷键共用同一次注册"
             diagnosticListener = sharedHotkeys.addListener { [weak self] shortcut, edge in
@@ -123,8 +110,6 @@ final class M0DesktopVoiceController {
         }
         do {
             try hotkeys.register()
-            presses = 0
-            releases = 0
             textPresses = 0
             duplicateStatus = try HotkeyManager.Shortcut.allCases.map { shortcut in
                 "\(shortcut.label) 重复注册状态 \(try hotkeys.checkDuplicateRegistration(shortcut))"
@@ -139,28 +124,15 @@ final class M0DesktopVoiceController {
     }
 
     private var hotkeyCounts: String {
-        "Space 按下 \(presses) / 释放 \(releases) · K 按下 \(textPresses) · " + duplicateStatus
+        "K 按下 \(textPresses) · " + duplicateStatus
     }
 
     private func handle(_ shortcut: HotkeyManager.Shortcut, _ edge: HotkeyManager.Edge) {
-        switch (shortcut, edge) {
-        case (.pushToTalk, .pressed): presses += 1
-        case (.pushToTalk, .released): releases += 1
-        case (.textInput, .pressed):
+        if shortcut == .textInput, edge == .pressed {
             textPresses += 1
             showInput()
-        case (.textInput, .released): break
         }
         hotkeyStatus = hotkeyCounts
-    }
-
-    func checkSpeech() async {
-        guard !checkingSpeech else { return }
-        checkingSpeech = true
-        speechStatus = ["正在检查中文离线识别…"]
-        defer { checkingSpeech = false }
-        let result = await OfflineSpeechProbe.run()
-        speechStatus = ["原生：\(result.native)", "旧版：\(result.legacy)", "麦克风：\(result.microphone)"]
     }
 
     func checkAudio() async {
@@ -182,21 +154,6 @@ final class M0DesktopVoiceController {
     }
 
     func refreshPermissions() {
-        let accessibility = AXIsProcessTrusted() ? "已授权" : "未授权"
-        let microphone = OfflineSpeechProbe.microphonePermission(AVCaptureDevice.authorizationStatus(for: .audio))
-        let speech = OfflineSpeechProbe.speechPermission(SFSpeechRecognizer.authorizationStatus())
-        permissionStatus = "辅助功能 \(accessibility) · 麦克风 \(microphone) · 旧版语音 \(speech)"
-    }
-
-    func requestMicrophone() async {
-        _ = await AVCaptureDevice.requestAccess(for: .audio)
-        refreshPermissions()
-    }
-
-    func requestLegacySpeech() async {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
-        }
-        refreshPermissions()
+        permissionStatus = AXIsProcessTrusted() ? "辅助功能已授权" : "辅助功能未授权"
     }
 }

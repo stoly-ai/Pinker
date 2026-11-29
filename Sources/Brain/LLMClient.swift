@@ -407,6 +407,7 @@ struct SSEAssembler {
     private(set) var shouldStop = false
     private(set) var failed = false
     private var cleanEnd = false
+    private var toolDeliveryBlocked = false
 
     mutating func consume(_ data: Data) -> [LLMOutputChunk] {
         if shouldStop { return [] }
@@ -426,7 +427,10 @@ struct SSEAssembler {
     }
 
     mutating func finish() throws -> [LLMOutputChunk] {
-        if failed { throw LLMClientError.invalidResponse }
+        if failed || toolDeliveryBlocked {
+            toolCalls.removeAll()
+            throw LLMClientError.invalidResponse
+        }
         var output: [LLMOutputChunk] = []
         if !shouldStop {
             if !pendingBytes.isEmpty, let text = String(data: pendingBytes, encoding: .utf8) {
@@ -441,7 +445,10 @@ struct SSEAssembler {
                 output.append(contentsOf: think.finish())
             }
         }
-        if failed { throw LLMClientError.invalidResponse }
+        if failed || toolDeliveryBlocked {
+            toolCalls.removeAll()
+            throw LLMClientError.invalidResponse
+        }
         if !cleanEnd {
             toolCalls.removeAll()
             throw LLMClientError.invalidResponse
@@ -459,8 +466,13 @@ struct SSEAssembler {
         var payload = String(line.dropFirst(5))
         if payload.hasPrefix(" ") { payload.removeFirst() }
         if payload == "[DONE]" {
-            cleanEnd = true
             shouldStop = true
+            if toolDeliveryBlocked {
+                toolCalls.removeAll()
+                failed = true
+                return []
+            }
+            cleanEnd = true
             var output: [LLMOutputChunk] = []
             output.append(contentsOf: think.finish())
             output.append(contentsOf: emitCompleteTools())
@@ -489,9 +501,15 @@ struct SSEAssembler {
             }
         }
         if let finish = choice["finish_reason"] as? String, !finish.isEmpty {
-            cleanEnd = true
-            if finish == "tool_calls" || finish == "stop" {
-                output.append(contentsOf: emitCompleteTools())
+            if finish == "length" || finish == "content_filter" {
+                toolDeliveryBlocked = true
+                toolCalls.removeAll()
+                failed = true
+            } else {
+                cleanEnd = true
+                if finish == "tool_calls" || finish == "stop" {
+                    output.append(contentsOf: emitCompleteTools())
+                }
             }
         }
         return output
@@ -513,6 +531,11 @@ struct SSEAssembler {
     }
 
     private mutating func emitCompleteTools() -> [LLMOutputChunk] {
+        guard !toolDeliveryBlocked else {
+            toolCalls.removeAll()
+            failed = true
+            return []
+        }
         guard !flushed else { return [] }
         flushed = true
         var ready: [LLMOutputChunk] = []

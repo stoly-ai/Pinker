@@ -312,6 +312,33 @@ final class LLMClientAndRouterTests: XCTestCase {
         }
     }
 
+    func testLengthAndContentFilterNeverDeliverToolCalls() async throws {
+        for reason in ["length", "content_filter"] {
+            let call = try sseChoice(
+                delta: [
+                    "tool_calls": [[
+                        "index": 0,
+                        "id": "call_\(reason)",
+                        "function": ["name": "save_note", "arguments": "{\"title\":\"门禁\"}"],
+                    ]],
+                ],
+                finish: reason
+            )
+            var payload = call
+            payload.append(Data("data: [DONE]\n".utf8))
+            var seen: [LLMOutputChunk] = []
+            do {
+                for try await chunk in client(chunks: [payload]).stream(LLMRequest(messages: [.user("记")], tools: [])) {
+                    seen.append(chunk)
+                }
+                XCTFail("\(reason) 结束后不能当成完整工具调用")
+            } catch let error as LLMClientError {
+                XCTAssertEqual(error, .invalidResponse)
+            }
+            XCTAssertFalse(seen.contains { if case .toolCall = $0 { return true } else { return false } })
+        }
+    }
+
     func testOllamaDetectionUsesAShortProbe() async throws {
         let seen = ProbeCapture()
         let up = LLMTransport { request in
@@ -440,7 +467,13 @@ final class LLMClientAndRouterTests: XCTestCase {
     }
 
     private func sseLine(_ delta: [String: Any]) throws -> Data {
-        let object: [String: Any] = ["choices": [["delta": delta]]]
+        try sseChoice(delta: delta, finish: nil)
+    }
+
+    private func sseChoice(delta: [String: Any], finish: String?) throws -> Data {
+        var choice: [String: Any] = ["delta": delta]
+        if let finish { choice["finish_reason"] = finish }
+        let object: [String: Any] = ["choices": [choice]]
         var line = Data("data: ".utf8)
         line.append(try JSONSerialization.data(withJSONObject: object))
         line.append(0x0A)

@@ -73,9 +73,12 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         now: @escaping @Sendable () -> Date = Date.init,
         calendar: Calendar = .current
     ) throws {
-        let memory = memoryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        let runtime = runtimeDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        guard Self.directoriesAreIsolated(memory, runtime) else {
+        let memory = memoryDirectory.standardizedFileURL
+        let runtime = runtimeDirectory.standardizedFileURL
+        if Self.nodeIsSymlink(memory) {
+            throw MemoryStoreError.pathEscape
+        }
+        guard Self.directoriesAreIsolated(memory.resolvingSymlinksInPath(), runtime.resolvingSymlinksInPath()) else {
             throw MemoryStoreError.directoriesNotIsolated
         }
         let fileManager = FileManager.default
@@ -483,8 +486,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
 
     private func removeMissingDocuments() throws {
         for path in try database.paths() {
-            guard let url = try? fileURL(path) else { continue }
-            if !FileManager.default.fileExists(atPath: url.path) {
+            if !AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: path) {
                 try database.removeDocuments(path: path)
             }
         }
@@ -629,34 +631,28 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     private func scanFiles() throws {
-        guard let enumerator = FileManager.default.enumerator(
-            at: memoryRoot,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        for case let url as URL in enumerator {
-            if Self.shouldIgnore(url) {
-                enumerator.skipDescendants()
+        try scanDirectory(relative: "")
+    }
+
+    private func scanDirectory(relative: String) throws {
+        let names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: relative)
+        for name in names where !Self.shouldIgnoreName(name) {
+            let child = relative.isEmpty ? name : "\(relative)/\(name)"
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: child) { continue }
+            if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: child) {
+                try scanDirectory(relative: child)
                 continue
             }
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if values.isSymbolicLink == true {
-                enumerator.skipDescendants()
-                continue
-            }
-            if values.isDirectory == true { continue }
-            guard let relative = relativePath(of: url.standardizedFileURL) else { continue }
-            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
             let data: Data
             do {
-                data = try readNoFollow(relative)
+                data = try readNoFollow(child)
             } catch {
                 continue
             }
-            if relative.hasSuffix(".jsonl") {
-                try indexSession(relative: relative, data: data)
-            } else if relative.hasSuffix(".md") {
-                try indexMarkdown(relative: relative, data: data)
+            if child.hasSuffix(".jsonl") {
+                try indexSession(relative: child, data: data)
+            } else if child.hasSuffix(".md") {
+                try indexMarkdown(relative: child, data: data)
             }
         }
     }
@@ -755,8 +751,12 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     private func loadTurns() throws -> [ConversationTurn] {
-        let folder = try fileURL("sessions")
-        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        let names: [String]
+        do {
+            names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: "sessions")
+        } catch {
+            return []
+        }
         var turns: [ConversationTurn] = []
         for name in names where name.hasSuffix(".jsonl") {
             let relative = "sessions/\(name)"
@@ -1126,6 +1126,12 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return found
     }
 
+    private static func nodeIsSymlink(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return info.st_mode & S_IFMT == S_IFLNK
+    }
+
     private static func directoriesAreIsolated(_ memory: URL, _ runtime: URL) -> Bool {
         let left = memory.standardizedFileURL.path
         let right = runtime.standardizedFileURL.path
@@ -1145,7 +1151,10 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     private static func shouldIgnore(_ url: URL) -> Bool {
-        let name = url.lastPathComponent
+        shouldIgnoreName(url.lastPathComponent)
+    }
+
+    private static func shouldIgnoreName(_ name: String) -> Bool {
         if name.hasPrefix(".") { return true }
         if name.contains(".sb-") { return true }
         if name.hasSuffix("~") || name.hasSuffix(".tmp") || name.hasSuffix(".swp") || name.hasSuffix(".part") {
@@ -1352,6 +1361,42 @@ private enum AnchoredFiles {
 
     static func isDirectory(rootFD: Int32, relative: String) -> Bool {
         nodeKind(rootFD: rootFD, relative: relative) == S_IFDIR
+    }
+
+    static func childNames(rootFD: Int32, relative: String) throws -> [String] {
+        let fd: Int32
+        if relative.isEmpty {
+            fd = Darwin.dup(rootFD)
+            if fd < 0 { throw MemoryStoreError.pathEscape }
+        } else {
+            fd = try open(rootFD: rootFD, relative: relative, directory: true)
+        }
+        if lseek(fd, 0, SEEK_SET) < 0 {
+            Darwin.close(fd)
+            throw MemoryStoreError.pathEscape
+        }
+        guard let dir = fdopendir(fd) else {
+            Darwin.close(fd)
+            throw MemoryStoreError.pathEscape
+        }
+        defer { closedir(dir) }
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = entryName(entry)
+            if name.isEmpty || name == "." || name == ".." { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func entryName(_ entry: UnsafeMutablePointer<dirent>) -> String {
+        var name = entry.pointee.d_name
+        let size = MemoryLayout.size(ofValue: name)
+        return withUnsafePointer(to: &name) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: size) {
+                String(cString: $0)
+            }
+        }
     }
 
     private static func nodeKind(rootFD: Int32, relative: String) -> mode_t? {

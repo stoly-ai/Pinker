@@ -455,6 +455,44 @@ final class MarkdownMemoryStoreTests: XCTestCase {
         XCTAssertTrue(hits.isEmpty)
     }
 
+    func testSymlinkMemoryRootIsRejected() throws {
+        let real = root.appendingPathComponent("real-memory", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("linked-memory")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertThrowsError(
+            try MarkdownMemoryStore(
+                memoryDirectory: link,
+                runtimeDirectory: root.appendingPathComponent("Runtime"),
+                now: { Date(timeIntervalSince1970: 1_796_000_000) },
+                calendar: utcCalendar()
+            )
+        ) { error in
+            XCTAssertEqual(error as? MemoryStoreError, .pathEscape)
+        }
+    }
+
+    func testRenamedRootStaysAnchoredForContextAndRebuild() async throws {
+        let memory = memoryURL()
+        let store = try makeStore()
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-anchor", text: "锚定句柄里的会话", at: when))
+        _ = try await store.saveNote(MemoryNote(title: "锚定笔记", body: "锚定句柄里的笔记词", tags: []))
+        let moved = root.appendingPathComponent("Memory-moved", isDirectory: true)
+        try FileManager.default.moveItem(at: memory, to: moved)
+        try FileManager.default.createDirectory(at: memory, withIntermediateDirectories: true)
+        let recent = try await store.recentContext(sessionID: session, maxTurns: 10, maxTokens: 2500)
+        XCTAssertEqual(recent.map(\.user.text), ["锚定句柄里的会话"])
+        try await store.rebuildIndex()
+        let recentAfter = try await store.recentContext(sessionID: session, maxTurns: 10, maxTokens: 2500)
+        XCTAssertEqual(recentAfter.map(\.user.text), ["锚定句柄里的会话"])
+        let notes = try await store.search("锚定句柄里的笔记词", limit: 3)
+        let turns = try await store.search("锚定句柄里的会话", limit: 3)
+        XCTAssertFalse(notes.isEmpty)
+        XCTAssertEqual(turns.map(\.messageID), ["u-anchor"])
+    }
+
     func testWatcherSurvivesConcurrentStartStopAndRelease() {
         let folder = root.appendingPathComponent("watch", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -66,8 +66,11 @@ struct PetPack {
         ))
     }
 
-    func clip(_ action: PetAction, facingRight: Bool, reaction: PetStandardAction? = nil)
-        -> (clip: PetClip, flipped: Bool) {
+    func clip(_ action: PetAction, facingRight: Bool, reaction: PetStandardAction? = nil,
+              stateName: String? = nil) -> (clip: PetClip, flipped: Bool) {
+        if let stateName, let clip = stateClips[stateName] ?? stateClips[fallbackPose(stateName)] {
+            return (clip, false)
+        }
         if let reaction, let clip = standardClips[reaction] {
             return (clip, false)
         }
@@ -81,6 +84,13 @@ struct PetPack {
         let directional = action == .walk || action == .sidePeek
         return (clips[action] ?? clips[.idle] ?? PetClip(loop: []),
                 (directional && facingRight && flipHorizontal))
+    }
+
+    private func fallbackPose(_ name: String) -> String {
+        switch name {
+        case "play_phone", "failed", "eat": "waiting"
+        default: name
+        }
     }
 }
 
@@ -154,9 +164,13 @@ enum PetPackLoader {
         let states: [String: State]?
     }
 
+    static func bundledDirectory(in bundle: Bundle = .main) -> URL? {
+        bundle.resourceURL?.appendingPathComponent("Skins/DefaultBocchi")
+    }
+
     static func bundled(in bundle: Bundle = .main) throws -> PetPack {
-        guard let root = bundle.resourceURL?.appendingPathComponent("Skins/DefaultPixelPet") else {
-            throw Error.missing("DefaultPixelPet")
+        guard let root = bundle.resourceURL?.appendingPathComponent("Skins/DefaultBocchi") else {
+            throw Error.missing("DefaultBocchi")
         }
         return try load(directory: root)
     }

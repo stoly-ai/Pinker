@@ -24,9 +24,5 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>PixelPet uses your local network when you connect to a model server on that network.</string>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>PixelPet uses the microphone when you hold the voice chat shortcut.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>PixelPet transcribes voice chat. Sending audio to Apple for online transcription requires your opt-in.</string>
 </dict>
 </plist>

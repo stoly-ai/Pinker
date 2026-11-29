@@ -43,10 +43,10 @@ final class PixelSpriteLayerView: NSView {
     }
 
     func play(_ action: PetAction, facingRight: Bool = false,
-              reaction: PetStandardAction? = nil, immediate: Bool = false,
+              reaction: PetStandardAction? = nil, stateName: String? = nil, immediate: Bool = false,
               placement: Placement = .desktop) {
         guard let pack else { return }
-        let next = pack.clip(action, facingRight: facingRight, reaction: reaction)
+        let next = pack.clip(action, facingRight: facingRight, reaction: reaction, stateName: stateName)
         let changed = selection?.clip != next.clip || selection?.flipped != next.flipped
             || self.placement != placement
         guard changed else { return }

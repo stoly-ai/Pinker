@@ -19,7 +19,7 @@ struct PixelPetApp: App {
             Menu("切换 / 导入宠物包") {
                 Text("当前角色  \(desktop.petName)")
                 Button("导入宠物包文件夹…") { desktop.choosePack() }
-                Button("使用默认小狐狸") { desktop.useBuiltIn() }
+                Button("恢复默认角色（后藤一里）") { desktop.useBuiltIn() }
                     .disabled(desktop.isUsingBuiltIn)
                 if let message = desktop.packMessage { Text(message) }
             }
@@ -72,15 +72,6 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         switch CommandLine.arguments.dropFirst().first {
-        case "--m0-speech":
-            Task {
-                let result = await OfflineSpeechProbe.run()
-                print("SpeechAnalyzer: \(result.native)")
-                print("SFSpeechRecognizer: \(result.legacy)")
-                print("麦克风: \(result.microphone)")
-                NSApplication.shared.terminate(nil)
-            }
-            return
         case "--m0-window":
             Task { await checkPanels() }
             return

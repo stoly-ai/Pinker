@@ -5,24 +5,23 @@ import XCTest
 @testable import PixelPet
 
 final class PetPackLoaderTests: XCTestCase {
-    func testBundledFoxContainsSevenDistinctClipsAndTransitions() throws {
+    func testBundledBocchiLoadsLooseFramesAndDialogues() throws {
         let pack = try PetPackLoader.bundled()
-        XCTAssertEqual(pack.id, "default-pixel-fox")
-        XCTAssertEqual(pack.license, "CC0-1.0")
-        XCTAssertEqual(pack.name, "绿围巾小狐狸")
-        XCTAssertEqual(pack.clips.count, 7)
-        XCTAssertEqual(Set(pack.clips.values.compactMap { $0.loop.first }).count, 7)
-        XCTAssertEqual(pack.frameWidth, 32)
-        XCTAssertEqual(pack.frameHeight, 32)
-        XCTAssertNotNil(pack.frame(55))
-        XCTAssertNil(pack.frame(56))
-        for action in [PetAction.drag, .sidePeek] {
-            let clip = try XCTUnwrap(pack.clips[action])
-            XCTAssertFalse(clip.start.isEmpty)
-            XCTAssertFalse(clip.end.isEmpty)
-        }
-        XCTAssertFalse(pack.clip(.walk, facingRight: false).flipped)
+        XCTAssertEqual(pack.id, "bocchi-guitar-v2")
+        XCTAssertEqual(pack.name, "Bocchi 后藤ひとり")
+        XCTAssertEqual(pack.frameWidth, 256)
+        XCTAssertEqual(pack.frameHeight, 256)
+        XCTAssertEqual(pack.looseFrames.count, 13 * 24)
+        XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
         XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
+        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "play_phone").clip.loop.count, 24)
+        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "eat").clip.loop.count, 24)
+        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "failed").clip.loop.count, 24)
+        let directory = try XCTUnwrap(PetPackLoader.bundledDirectory())
+        let book = try XCTUnwrap(DialogueCatalog.load(from: directory))
+        XCTAssertGreaterThanOrEqual(book.lines[.click]?.count ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(book.lines[.overwork]?.count ?? 0, 2)
+        XCTAssertNil(DialogueCatalog.load(from: directory.deletingLastPathComponent()))
     }
 
     func testNativeFillsMissingActionsUsingFallbackChainAndIdle() throws {
@@ -305,7 +304,7 @@ final class PetPackLoaderTests: XCTestCase {
             XCTAssertEqual(defaults.string(forKey: PetDesktopPreferences.skinPathKey), directory.path)
 
             desktop.loadPack(from: directory.appendingPathComponent("missing"))
-            XCTAssertEqual(desktop.petName, "绿围巾小狐狸")
+            XCTAssertEqual(desktop.petName, "Bocchi 后藤ひとり")
             XCTAssertTrue(desktop.isUsingBuiltIn)
             XCTAssertNotNil(desktop.packMessage)
             XCTAssertNil(defaults.string(forKey: PetDesktopPreferences.skinPathKey))

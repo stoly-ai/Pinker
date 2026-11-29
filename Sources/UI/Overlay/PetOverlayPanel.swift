@@ -51,8 +51,8 @@ final class PetOverlayPanel: NSPanel {
     }
 
     func play(_ action: PetAction, facingRight: Bool = false, reaction: PetStandardAction? = nil,
-              immediate: Bool = false) {
-        petView.sprite.play(action, facingRight: facingRight, reaction: reaction,
+              stateName: String? = nil, immediate: Bool = false) {
+        petView.sprite.play(action, facingRight: facingRight, reaction: reaction, stateName: stateName,
                             immediate: immediate, placement: presentation)
     }
 

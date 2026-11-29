@@ -9,9 +9,7 @@ enum PetReaction: Equatable {
 
     var bubble: String? {
         switch self {
-        case .wave: "嗨！"
-        case .surprised: "咦？"
-        case .happy: "好舒服！"
+        case .wave, .surprised, .happy: nil
         case .landed, .returned: nil
         }
     }
@@ -140,7 +138,7 @@ struct PetStateArbiter {
             if activity?.edge != nil {
                 setActivity(.reaction(.returned), duration: 0.85)
             } else if activity != .dragging {
-                setActivity(.reaction(unitRandom() < 0.5 ? .wave : .surprised), duration: 0.9)
+                setActivity(.reaction(.wave), duration: 0.9)
             }
         case .petted:
             if activity?.edge == nil, activity != .dragging {

@@ -12,6 +12,7 @@ final class SettingsModel {
     var sleepHint = ""
     var consolidating = false
     var diagnostics: DiagnosticReport
+    var companionPace: CompanionPace
     var petName: () -> String
     var loginEnabled: () -> Bool
     var setLoginEnabled: (Bool) -> Void
@@ -23,14 +24,13 @@ final class SettingsModel {
     private var privacyAcknowledged: Bool
 
     init(models: ModelSettingsModel, defaults: UserDefaults = .standard,
-         petName: @escaping () -> String = { "绿围巾小狐狸" },
+         petName: @escaping () -> String = { "后藤一里" },
          loginEnabled: @escaping () -> Bool = { false },
          setLoginEnabled: @escaping (Bool) -> Void = { _ in },
          importPack: @escaping () -> Void = {},
          useBuiltInPack: @escaping () -> Void = {},
          runSleepNow: @escaping () async -> Void = {},
          loadDiagnostics: @escaping () async -> DiagnosticReport = { DiagnosticReport.make(
-            microphone: .unknown, speech: .unknown, route: .blocked(.unavailable),
             accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil) }) {
         self.models = models
         self.defaults = defaults
@@ -45,9 +45,14 @@ final class SettingsModel {
         self.useBuiltInPack = useBuiltInPack
         self.runSleepNow = runSleepNow
         self.loadDiagnostics = loadDiagnostics
+        companionPace = CompanionPace(rawValue: defaults.string(forKey: ModelPreferenceKey.companionPace) ?? "") ?? .quiet
         diagnostics = DiagnosticReport.make(
-            microphone: .unknown, speech: .unknown, route: .blocked(.unavailable),
             accessibilityTrusted: false, hotkeys: "尚未检查", baseURL: nil)
+    }
+
+    func setCompanionPace(_ pace: CompanionPace) {
+        companionPace = pace
+        defaults.set(pace.rawValue, forKey: ModelPreferenceKey.companionPace)
     }
 
     func setSleepEnabled(_ enabled: Bool) {
@@ -91,7 +96,12 @@ struct SettingsToolsView: View {
             Section("宠物与开机") {
                 Text("当前角色 \(model.petName())")
                 Button("导入宠物包文件夹…", action: model.importPack)
-                Button("使用默认小狐狸", action: model.useBuiltInPack)
+                Button("恢复默认角色（后藤一里）", action: model.useBuiltInPack)
+                Picker("主动冒泡", selection: Binding(get: { model.companionPace }, set: model.setCompanionPace)) {
+                    ForEach(CompanionPace.allCases, id: \.self) { pace in
+                        Text(pace.title).tag(pace)
+                    }
+                }
                 Toggle("开机自启", isOn: Binding(get: { model.loginEnabled() }, set: model.setLoginEnabled))
             }
             Section("睡眠整理") {
@@ -106,7 +116,7 @@ struct SettingsToolsView: View {
                     .font(.caption)
             }
             Section("快捷键") {
-                Text("文字输入 ⌃⌥K，按住说话 ⌃⌥Space。")
+                Text("文字聊天 ⌃⌥K。")
                 Text(model.diagnostics.hotkeys)
             }
         }
@@ -142,17 +152,12 @@ struct SettingsModelView: View {
                     Button("测试连接") { Task { await model.models.testConnection() } }
                     Button("保存") { try? model.models.save() }
                 }
-                Toggle("允许苹果在线识别（音频会发往苹果，单次约 1 分钟）", isOn: $model.models.allowAppleCloud)
                 Text(model.models.status)
             }
             Section("诊断") {
-                Text(model.diagnostics.microphone)
-                Text(model.diagnostics.speech)
-                Text(model.diagnostics.offlineModel)
                 Text(model.diagnostics.accessibility)
                 Text(model.diagnostics.hotkeys)
                 Text(model.diagnostics.network)
-                Text(model.diagnostics.voiceDownloadHint)
                 Button("刷新诊断") { Task { await model.refreshDiagnostics() } }
             }
         }

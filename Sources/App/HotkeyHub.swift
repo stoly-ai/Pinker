@@ -16,13 +16,13 @@ final class HotkeyHub {
     func registerForLaunch() {
         guard !manager.isRegistered else {
             registered = true
-            statusText = "⌃⌥K 与 ⌃⌥Space 已注册"
+            statusText = "⌃⌥K 已注册"
             return
         }
         do {
             try manager.register()
             registered = true
-            statusText = "⌃⌥K 与 ⌃⌥Space 已注册"
+            statusText = "⌃⌥K 已注册"
             manager.onEdge = { [weak self] shortcut, edge in
                 guard let self else { return }
                 for listener in self.listeners.values {

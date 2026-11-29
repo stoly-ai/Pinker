@@ -38,6 +38,12 @@ final class PetDesktopController {
     @ObservationIgnored private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @ObservationIgnored private var started = false
     @ObservationIgnored private var windowSize = PetWindowGeometry.desktopSize
+    @ObservationIgnored private var currentPack: PetPack?
+    @ObservationIgnored private var packDirectory: URL?
+    @ObservationIgnored private var heldPose: (name: String, until: Date)?
+    @ObservationIgnored private var companionBubble: CompanionBubblePanel?
+    @ObservationIgnored var lineForReaction: ((PetReaction) -> String?)?
+    @ObservationIgnored var onCompanionLine: ((String) -> Void)?
     @ObservationIgnored var onPause: ((Bool) -> Void)?
     @ObservationIgnored var onFocusHidden: ((Bool) -> Void)?
     @ObservationIgnored var onDoubleClick: (() -> Void)? {
@@ -47,7 +53,7 @@ final class PetDesktopController {
 
     private(set) var focusHidden = false
     private(set) var incognito: Bool
-    private(set) var petName = "绿围巾小狐狸"
+    private(set) var petName = "后藤一里"
     private(set) var isUsingBuiltIn = true
     private(set) var packMessage: String?
     private(set) var loginStatus = SMAppService.Status.notRegistered
@@ -78,6 +84,8 @@ final class PetDesktopController {
         if let path = defaults.string(forKey: PetDesktopPreferences.skinPathKey) {
             loadPack(from: URL(fileURLWithPath: path, isDirectory: true))
         } else if let builtIn {
+            currentPack = builtIn
+            packDirectory = PetPackLoader.bundledDirectory()
             petName = builtIn.name
         }
 
@@ -146,12 +154,13 @@ final class PetDesktopController {
     func loadPack(from directory: URL) {
         do {
             let pack = try PetPackLoader.load(directory: directory)
+            packDirectory = directory
             install(pack, isBuiltIn: false)
             defaults.set(directory.path, forKey: PetDesktopPreferences.skinPathKey)
             packMessage = nil
         } catch {
             useBuiltIn()
-            packMessage = "\(error.localizedDescription)\(builtIn == nil ? "" : "已切回默认小狐狸。")"
+            packMessage = "\(error.localizedDescription)\(builtIn == nil ? "" : "已切回默认角色。")"
         }
     }
 
@@ -216,8 +225,59 @@ final class PetDesktopController {
         if let bounds = screenForDesktop()?.visibleFrame, let origin = desktopOrigin {
             desktopOrigin = PetWindowGeometry.origin(origin, for: windowSize, in: bounds)
         }
+        currentPack = pack
+        packDirectory = isBuiltIn ? PetPackLoader.bundledDirectory() : packDirectory
         overlay?.install(pack)
         synchronize(force: true)
+    }
+
+    func noteImportedDirectory(_ directory: URL) { packDirectory = directory }
+
+    var activePackDirectory: URL? { packDirectory }
+
+    func companionSampleFlags() -> (hidden: Bool, paused: Bool, activity: CompanionActivity) {
+        let activity = Self.activity(signal: contextSignal, bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        return (focusHidden, arbiter.state == .hidden, activity)
+    }
+
+    func showCompanion(line: String, pose: String, seconds: TimeInterval = 6) {
+        let resolved = resolvedPose(pose)
+        heldPose = (resolved, Date().addingTimeInterval(seconds))
+        guard let overlay, let bounds = screenForDesktop()?.visibleFrame else { return }
+        let panel = companionBubble ?? CompanionBubblePanel()
+        companionBubble = panel
+        panel.onActivate = { [weak self] text in self?.onCompanionLine?(text) }
+        panel.present(line, above: overlay.frame, in: bounds, seconds: seconds)
+        if let state = renderedState, Self.acceptsPose(state) {
+            render(state, after: state)
+        }
+    }
+
+    func dismissCompanion() { companionBubble?.orderOut(nil) }
+
+    private func resolvedPose(_ name: String) -> String {
+        if currentPack?.stateClips[name] != nil { return name }
+        let fallback = name == "play_phone" || name == "failed" || name == "eat" ? "waiting" : name
+        if currentPack?.stateClips[fallback] != nil { return fallback }
+        return name
+    }
+
+    private static func acceptsPose(_ state: PetState) -> Bool {
+        switch state {
+        case .idle, .context: true
+        default: false
+        }
+    }
+
+    private static func activity(signal: PetContextSignal?, bundleID: String?) -> CompanionActivity {
+        switch signal {
+        case .working: return .working
+        case .watchingVideo: return .video
+        case .listeningToMusic: return .music
+        case nil:
+            if let bundleID, AppContextRules().browsers.contains(bundleID) { return .browsing }
+            return .none
+        }
     }
 
     private func synchronize(force: Bool = false) {
@@ -259,6 +319,7 @@ final class PetDesktopController {
         guard let overlay else { return }
         if reaction?.isVisible == true { reaction?.orderOut(nil) }
         guard state != .hidden else {
+            companionBubble?.orderOut(nil)
             if overlay.isVisible { overlay.orderOut(nil) }
             return
         }
@@ -280,6 +341,11 @@ final class PetDesktopController {
             overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: windowSize))
         }
 
+        if let held = heldPose, held.until > Date(), Self.acceptsPose(state) {
+            overlay.play(.idle, stateName: held.name)
+            if !overlay.isVisible { overlay.orderFrontRegardless() }
+            return
+        }
         switch state {
         case .idle(.breathing): overlay.play(.idle)
         case .idle(.daydreaming): overlay.play(.media, reaction: .waiting)
@@ -303,6 +369,15 @@ final class PetDesktopController {
         case .sideHide(let edge), .sidePeek(let edge):
             overlay.play(.sidePeek, facingRight: edge == .left, immediate: true)
         case .reaction(let response):
+            if let line = lineForReaction?(response) {
+                let pose = response == .happy ? DialogueScene.petting.pose : DialogueScene.click.pose
+                heldPose = (resolvedPose(pose), Date().addingTimeInterval(6))
+                overlay.play(.idle, stateName: heldPose?.name)
+                let panel = companionBubble ?? CompanionBubblePanel()
+                companionBubble = panel
+                panel.onActivate = { [weak self] text in self?.onCompanionLine?(text) }
+                panel.present(line, above: overlay.frame, in: bounds, seconds: 6)
+            } else {
             switch response {
             case .wave: overlay.play(.talk, reaction: .waving)
             case .surprised, .happy, .returned: overlay.play(.drag, reaction: .jumping, immediate: true)
@@ -312,6 +387,7 @@ final class PetDesktopController {
                 let panel = reaction ?? PetReactionPanel()
                 reaction = panel
                 panel.present(bubble, above: overlay.frame, in: bounds)
+            }
             }
         case .hidden: break
         }

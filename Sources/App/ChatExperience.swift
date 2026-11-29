@@ -1,17 +1,13 @@
 import AppKit
 import ApplicationServices
-import AVFoundation
-import Speech
 import SwiftUI
 
-/// 彻底隐身时收起气泡和声音，松键仍然做停止清理。
+/// 彻底隐身时收起气泡，不打断正在打的字以外的文字聊天入口。
 @MainActor
 final class ChatSurface {
     private(set) var focusHidden = false
     private(set) var bubbleText: String?
     var onEnterStealth: () -> Void = {}
-    var onEndTalking: () -> Void = {}
-    var onBeginTalking: () -> Void = {}
     var onTextInput: () -> Void = {}
 
     func setFocusHidden(_ hidden: Bool) {
@@ -31,18 +27,8 @@ final class ChatSurface {
     }
 
     func handle(_ shortcut: HotkeyManager.Shortcut, _ edge: HotkeyManager.Edge) {
-        if focusHidden {
-            if shortcut == .pushToTalk, edge == .released {
-                onEndTalking()
-            }
-            return
-        }
-        switch (shortcut, edge) {
-        case (.textInput, .pressed): onTextInput()
-        case (.pushToTalk, .pressed): onBeginTalking()
-        case (.pushToTalk, .released): onEndTalking()
-        default: break
-        }
+        guard !focusHidden else { return }
+        if shortcut == .textInput, edge == .pressed { onTextInput() }
     }
 }
 
@@ -53,7 +39,8 @@ final class ChatExperience {
     private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
-    private var voice: VoiceChatCoordinator?
+    private var companion: CompanionScheduler?
+    private var openingLine = ""
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
     private var settingsModel: SettingsModel?
@@ -68,14 +55,12 @@ final class ChatExperience {
 
     func start() {
         guard chat == nil else { return }
-        let speaker = SystemChineseSpeaker()
-        let tts = StreamingTTSQueue(speaker: speaker)
         do {
             container = try AppContainer.live()
         } catch {
             startupNote = "记忆目录还不能用"
         }
-        let turn = ChatTurnController(tts: tts) { [weak self] text, incognito in
+        let turn = ChatTurnController { [weak self] text, incognito in
             guard let self, let container = self.container else {
                 return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
             }
@@ -86,50 +71,49 @@ final class ChatExperience {
         turn.onNeedsOnboarding = { [weak self] in self?.showOnboarding() }
         turn.send = { [weak self] event in self?.desktop.send(event) }
         turn.onVisibleText = { [weak self] text in self?.showReply(text) }
-        turn.onAudible = { [weak self] audible in self?.desktop.suppressMonitorAudio(audible) }
         chat = turn
-        let capture = MicrophoneCapture()
-        let provider = AppleSpeechToTextProvider()
-        provider.allowAppleCloud = { [weak self] in self?.container?.settings.allowAppleCloud ?? false }
-        let voice = VoiceChatCoordinator(
-            provider: provider, capture: capture, clock: SystemVoiceClock(), cue: ToneMicCue(), tts: tts
-        )
-        voice.onBargeIn = { [weak turn] in turn?.cancel() }
-        voice.onTranscript = { [weak self] text, serial in
-            guard let self, !self.surface.focusHidden, self.voice?.canSubmit(serial) == true else { return }
-            self.chat?.submit(text)
-        }
-        voice.onFallback = { [weak self] message in
-            self?.showReply(message)
-            self?.openTextInput()
-        }
-        voice.send = { [weak self] event in self?.desktop.send(event) }
-        self.voice = voice
-        hud = BubbleHUDPanel { [weak turn] text in turn?.submit(text) }
+        hud = BubbleHUDPanel { [weak self] text in self?.submitFromHUD(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
         desktop.onDoubleClick = { [weak self] in self?.openTextInput() }
         desktop.onFocusHidden = { [weak self] hidden in
             self?.surface.setFocusHidden(hidden)
         }
         surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
-        surface.onEndTalking = { [weak self] in Task { await self?.voice?.endTalking() } }
-        surface.onBeginTalking = { [weak self] in Task { await self?.voice?.beginTalking() } }
         surface.onTextInput = { [weak self] in self?.openTextInput() }
+        let companion = CompanionScheduler(desktop: desktop) { [weak self] in
+            if let pace = self?.settingsModel?.companionPace { return pace }
+            let raw = self?.container?.defaults.string(forKey: ModelPreferenceKey.companionPace) ?? ""
+            return CompanionPace(rawValue: raw) ?? .quiet
+        }
+        companion.onOpenChat = { [weak self] line in self?.openTextInput(preface: line) }
+        companion.start()
+        self.companion = companion
         hotkeys.registerForLaunch()
         hotkeys.addListener { [weak self] shortcut, edge in
             self?.surface.handle(shortcut, edge)
         }
     }
 
-    private func silenceForStealth() {
-        voice?.discardPendingTalk()
-        chat?.cancel()
-        hud?.dismiss()
+    static func prompt(opening: String, typed: String) -> String {
+        opening.isEmpty ? typed : "（桌宠刚说：\(opening)）\n用户接着说：\(typed)"
     }
 
-    func openTextInput() {
+    private func submitFromHUD(_ text: String) {
+        let line = openingLine
+        openingLine = ""
+        chat?.submit(Self.prompt(opening: line, typed: text))
+    }
+
+    private func silenceForStealth() {
+        chat?.cancel()
+        hud?.dismiss()
+        desktop.dismissCompanion()
+    }
+
+    func openTextInput(preface: String = "") {
         guard !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
-        hud.present(above: overlay)
+        openingLine = preface
+        hud.present(above: overlay, preface: preface)
     }
 
     func openManagement() {
@@ -168,9 +152,7 @@ final class ChatExperience {
             runSleepNow: { [weak self] in await self?.consolidateNow() },
             loadDiagnostics: { [weak self] in
                 guard let self else {
-                    return DiagnosticReport.make(
-                        microphone: .unknown, speech: .unknown, route: .blocked(.unavailable),
-                        accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil)
+                    return DiagnosticReport.make(accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil)
                 }
                 return await self.liveDiagnostics()
             }
@@ -274,12 +256,8 @@ final class ChatExperience {
     }
 
     private func liveDiagnostics() async -> DiagnosticReport {
-        let provider = AppleSpeechToTextProvider()
-        provider.allowAppleCloud = { [weak self] in self?.container?.settings.allowAppleCloud ?? false }
-        let facts = await provider.runtimeFacts()
         let base = container.flatMap { URL(string: $0.settings.baseURL) }
         return DiagnosticReport.make(
-            microphone: facts.microphone, speech: facts.speech, route: SpeechRoutePlanner.plan(facts),
             accessibilityTrusted: AXIsProcessTrusted(), hotkeys: hotkeys.statusText, baseURL: base
         )
     }

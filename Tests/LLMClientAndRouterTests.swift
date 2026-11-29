@@ -214,6 +214,28 @@ final class LLMClientAndRouterTests: XCTestCase {
         }
     }
 
+    func testShortKeyAndPathMarkerStayOutOfDescriptionAndErrors() async {
+        let marker = "k3x"
+        let url = URL(string: "https://example.test/v1/\(marker)/secret")!
+        let configuration = LLMClientConfiguration(baseURL: url, model: marker, apiKey: marker, requiresAPIKey: true)
+        let described = String(describing: configuration)
+        XCTAssertFalse(described.contains(marker))
+        XCTAssertTrue(described.contains("example.test"))
+        XCTAssertFalse(described.contains("/v1/"))
+
+        let transport = LLMTransport { _ in
+            LLMTransportResponse(statusCode: 404, body: Self.emptyBody("{}"))
+        }
+        let client = LLMClient(configuration: configuration, transport: transport)
+        do {
+            try await client.testConnection()
+            XCTFail("短密钥也应该走统一报错")
+        } catch {
+            XCTAssertFalse(String(reflecting: error).contains(marker))
+            XCTAssertFalse(String(describing: error).contains(marker))
+        }
+    }
+
     func testConnectionRejectsAMissingModelInASuccessfulList() async {
         let transport = LLMTransport { _ in
             LLMTransportResponse(statusCode: 200, body: Self.emptyBody(#"{"data":[{"id":"other-model"}]}"#))
@@ -277,6 +299,17 @@ final class LLMClientAndRouterTests: XCTestCase {
         _ = try await collect(doneClient.stream(LLMRequest(messages: [.user("hi")], tools: [])))
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.8)
         XCTAssertFalse(hung.value)
+    }
+
+    func testPlainTextStreamWithoutACleanEndThrows() async throws {
+        let half = try sseLine(["content": "半句还没说完"])
+        let broken = client(chunks: [half])
+        do {
+            for try await _ in broken.stream(LLMRequest(messages: [.user("hi")], tools: [])) {}
+            XCTFail("纯文本没有正常结束就断流应该失败")
+        } catch let error as LLMClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
     }
 
     func testOllamaDetectionUsesAShortProbe() async throws {

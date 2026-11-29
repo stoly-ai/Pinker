@@ -298,6 +298,88 @@ final class MarkdownMemoryStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: memoryURL().appendingPathComponent("MEMORY.md").path))
     }
 
+    func testDeletingATurnKeepsUnparsedRawBytes() async throws {
+        let store = try makeStore()
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-keep", text: "保留这轮", at: when))
+        try await store.recordTurn(turn(session: session, id: "u-drop", text: "删掉这轮", at: when.addingTimeInterval(1)))
+        let day = dayString(when, calendar: utcCalendar())
+        let file = memoryURL().appendingPathComponent("sessions/\(day).jsonl")
+        let before = try Data(contentsOf: file)
+        var keptPrefix = Data()
+        var newlines = 0
+        for byte in before {
+            if newlines >= 2 { break }
+            keptPrefix.append(byte)
+            if byte == 0x0A { newlines += 1 }
+        }
+        let bad = Data("这是无法解析的原始行-KEEP-字节\n".utf8)
+        var mixed = before
+        mixed.append(bad)
+        try mixed.write(to: file, options: .atomic)
+        let proposal = try await store.submitProposal(
+            action: .delete(targetDocumentID: "sessions/\(day).jsonl#u-drop"),
+            reason: "只删一轮"
+        )
+        _ = try await store.resolveProposal(id: proposal.id, decision: .approve)
+        let after = try Data(contentsOf: file)
+        var expected = keptPrefix
+        expected.append(bad)
+        XCTAssertEqual(after, expected)
+        let recent = try await store.recentContext(sessionID: session, maxTurns: 10, maxTokens: 2500)
+        XCTAssertEqual(recent.map(\.user.id), ["u-keep"])
+        let dropped = try await store.search("删掉这轮", limit: 3)
+        XCTAssertTrue(dropped.isEmpty)
+    }
+
+    func testFirstSummaryRollbackRemovesOnlyTheNewRegion() async throws {
+        let store = try makeStore()
+        let original = """
+        <!-- USER_PINNED_START -->
+        锁定原文
+        <!-- USER_PINNED_END -->
+        """
+        try await store.updateCoreMemoryByUser(original)
+        try await store.updateCoreMemorySummaryByAI("第一次摘要")
+        let changes = try await store.recentAIChanges(limit: 5)
+        let change = try XCTUnwrap(changes.first { $0.documentID == "MEMORY.md" })
+        try await store.rollbackAIChange(id: change.changeID)
+        let rolled = try Data(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"))
+        let pinned = Data("<!-- USER_PINNED_START -->\n锁定原文\n<!-- USER_PINNED_END -->".utf8)
+        XCTAssertNotNil(rolled.range(of: pinned))
+        let text = try XCTUnwrap(String(data: rolled, encoding: .utf8))
+        XCTAssertFalse(text.contains("AI_SUMMARY"))
+        XCTAssertFalse(text.contains("第一次摘要"))
+        XCTAssertEqual(text, original)
+    }
+
+    func testRollbackWithoutFingerprintRefusesToOverwrite() async throws {
+        let store = try makeStore()
+        let noteID = try await store.saveNote(MemoryNote(title: "旧记录", body: "原文还在", tags: []))
+        let url = memoryURL().appendingPathComponent(noteID)
+        let before = try Data(contentsOf: url)
+        let db = try MemoryIndexDB.onDisk(at: root.appendingPathComponent("Runtime/index.sqlite"))
+        try db.insertAIChange(
+            StoredAIChange(
+                id: "legacy-no-fingerprint",
+                documentID: noteID,
+                action: "update",
+                beforeMarkdown: "这不该写回去",
+                createdAt: Date(timeIntervalSince1970: 1_796_000_000),
+                fingerprint: nil
+            )
+        )
+        do {
+            try await store.rollbackAIChange(id: "legacy-no-fingerprint")
+            XCTFail("没有指纹时不能静默覆盖")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .rollbackConflict)
+        }
+        let after = try Data(contentsOf: url)
+        XCTAssertEqual(after, before)
+    }
+
     func testRollbackRestoresSummaryWithoutErasingNewPinnedText() async throws {
         let store = try makeStore()
         let original = """
@@ -390,6 +472,18 @@ final class MarkdownMemoryStoreTests: XCTestCase {
             }
         }
         watcher.stop()
+    }
+
+    func testWatcherDeinitializesWithoutExplicitStop() {
+        let folder = root.appendingPathComponent("watch-release", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        weak var weakWatcher: MemoryDirectoryWatcher?
+        autoreleasepool {
+            let watcher = MemoryDirectoryWatcher()
+            weakWatcher = watcher
+            watcher.start(path: folder.path, debounce: 0.05) { _ in }
+        }
+        XCTAssertNil(weakWatcher)
     }
 
     private func turn(session: String, id: String, text: String, at date: Date) -> ConversationTurn {

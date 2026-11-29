@@ -20,14 +20,15 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
             stopOnQueue()
             debounceInterval = debounce
             self.handler = handler
-            let retained = Unmanaged.passRetained(self).toOpaque()
+            let box = WatcherContext(owner: self)
+            let retained = Unmanaged.passRetained(box).toOpaque()
             var context = FSEventStreamContext(
                 version: 0,
                 info: retained,
                 retain: nil,
                 release: { info in
                     guard let info else { return }
-                    Unmanaged<MemoryDirectoryWatcher>.fromOpaque(info).release()
+                    Unmanaged<WatcherContext>.fromOpaque(info).release()
                 },
                 copyDescription: nil
             )
@@ -45,7 +46,7 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
                 0.05,
                 flags
             ) else {
-                Unmanaged<MemoryDirectoryWatcher>.fromOpaque(retained).release()
+                Unmanaged<WatcherContext>.fromOpaque(retained).release()
                 self.handler = nil
                 return
             }
@@ -85,7 +86,8 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
 
     private static let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, _, _ in
         guard let info else { return }
-        let watcher = Unmanaged<MemoryDirectoryWatcher>.fromOpaque(info).takeUnretainedValue()
+        let box = Unmanaged<WatcherContext>.fromOpaque(info).takeUnretainedValue()
+        guard let watcher = box.owner else { return }
         let array = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
         var urls: [URL] = []
         let count = min(numEvents, CFArrayGetCount(array))
@@ -116,5 +118,13 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
         for path in paths {
             handler(URL(fileURLWithPath: path))
         }
+    }
+}
+
+private final class WatcherContext {
+    weak var owner: MemoryDirectoryWatcher?
+
+    init(owner: MemoryDirectoryWatcher) {
+        self.owner = owner
     }
 }

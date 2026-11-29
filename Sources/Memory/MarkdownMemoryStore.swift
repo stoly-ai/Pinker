@@ -55,6 +55,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     """
 
     private let memoryRoot: URL
+    private let memoryRootHandle: AnchoredRoot
     private let runtimeRoot: URL
     private let database: MemoryIndexDB
     private let now: @Sendable () -> Date
@@ -84,6 +85,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         runtimeRoot = runtime
         self.now = now
         self.calendar = calendar
+        memoryRootHandle = try AnchoredRoot(url: memory)
         database = try MemoryIndexDB.onDisk(at: runtime.appendingPathComponent("index.sqlite"))
         try prepareTree()
         try loadSession()
@@ -174,12 +176,14 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
         try withLock {
             let url = try fileURL(Self.coreDocumentID)
-            let original = try Data(contentsOf: url)
+            let original = try readNoFollow(Self.coreDocumentID)
             guard let before = String(data: original, encoding: .utf8) else { throw MemoryStoreError.invalidText }
             let updated = try Self.spliceSummary(original, summary: summaryMarkdown)
             try atomicWrite(updated, to: url)
             try indexMarkdown(relative: Self.coreDocumentID, data: updated)
             let summaryBytes = try Self.summaryRegion(updated)
+            let hadSummary = (try? Self.summaryRange(original)) != nil
+            let marker = hadSummary ? "summary:" : "summary-new:"
             try database.insertAIChange(
                 StoredAIChange(
                     id: UUID().uuidString,
@@ -187,7 +191,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                     action: "summary",
                     beforeMarkdown: before,
                     createdAt: try timestamp(),
-                    fingerprint: "summary:\(Self.sha256(summaryBytes))"
+                    fingerprint: marker + Self.sha256(summaryBytes)
                 )
             )
         }
@@ -335,7 +339,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 throw MemoryStoreError.coreMemoryIsRestricted
             }
             guard let data = change.beforeMarkdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
-            if let expected = change.fingerprint, currentFingerprint(ref.path) != expected {
+            guard let expected = change.fingerprint else { throw MemoryStoreError.rollbackConflict }
+            if currentFingerprint(ref.path) != expected {
                 throw MemoryStoreError.rollbackConflict
             }
             let url = try fileURL(ref.path)
@@ -393,7 +398,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         let relative = "sessions/\(day).jsonl"
         let url = try fileURL(relative)
         var existing = Data()
-        if AnchoredFiles.regularExists(root: memoryRoot, relative: relative) {
+        if AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) {
             existing = try readNoFollow(relative)
         }
         var appended = existing
@@ -451,14 +456,14 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         if Self.shouldIgnore(lookup) { return }
         guard isInside(lookup), let relative = relativePath(of: lookup) else { return }
         pruneSelfWrites()
-        if !AnchoredFiles.nodeExists(root: memoryRoot, relative: relative) {
+        if !AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: relative) {
             selfWrites.removeValue(forKey: relative)
             try database.removeDocuments(path: relative)
             try removeMissingDocuments()
             return
         }
-        if AnchoredFiles.isSymlink(root: memoryRoot, relative: relative) { return }
-        if AnchoredFiles.isDirectory(root: memoryRoot, relative: relative) {
+        if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { return }
+        if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: relative) {
             try removeMissingDocuments()
             return
         }
@@ -527,8 +532,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
         let fingerprint: String
         if removeFile {
-            if AnchoredFiles.nodeExists(root: memoryRoot, relative: ref.path),
-               !AnchoredFiles.isSymlink(root: memoryRoot, relative: ref.path) {
+            if AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: ref.path),
+               !AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: ref.path) {
                 let url = try fileURL(ref.path)
                 try FileManager.default.removeItem(at: url)
             }
@@ -555,50 +560,64 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             return currentFingerprint(ref.path)
         }
         let marker = ref.id.split(separator: "#").last.map(String.init) ?? ref.id
-        let lines = Self.parseLines(try readNoFollow(ref.path))
-        var kept: [StoredLine] = []
-        var index = 0
-        while index < lines.count {
-            let line = lines[index]
-            if line.messageID == marker {
-                index += 1
-                if index < lines.count,
-                   line.role == "user",
-                   lines[index].role == "assistant",
-                   lines[index].sessionID == line.sessionID {
-                    index += 1
-                }
-                continue
-            }
-            kept.append(line)
-            index += 1
+        let lines = Self.rawLines(try readNoFollow(ref.path))
+        let matches = lines.indices.filter { Self.rawSessionFields(lines[$0])?.messageID == marker }
+        guard matches.count == 1, let index = matches.first else { throw MemoryStoreError.documentNotFound }
+        var drop: Set<Int> = [index]
+        if let user = Self.rawSessionFields(lines[index]),
+           user.role == "user",
+           index + 1 < lines.count,
+           let assistant = Self.rawSessionFields(lines[index + 1]),
+           assistant.role == "assistant",
+           assistant.sessionID == user.sessionID {
+            drop.insert(index + 1)
         }
-        try database.setInvalidAt(id: ref.id, date: try timestamp())
-        if kept.isEmpty {
-            if AnchoredFiles.nodeExists(root: memoryRoot, relative: ref.path) {
+        let output = lines.enumerated().reduce(into: Data()) { partial, item in
+            if !drop.contains(item.offset) { partial.append(item.element) }
+        }
+        if output.isEmpty {
+            if AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: ref.path) {
                 try FileManager.default.removeItem(at: try fileURL(ref.path))
             }
+            try database.setInvalidAt(id: ref.id, date: try timestamp())
             return Self.absentFingerprint
         }
-        var output = Data()
-        for line in kept {
-            output.append(try lineData(line))
-        }
         try atomicWrite(output, to: try fileURL(ref.path))
+        try database.setInvalidAt(id: ref.id, date: try timestamp())
         return Self.sha256(output)
     }
 
     private func rollbackCoreSummary(_ change: StoredAIChange) throws {
+        guard let expected = change.fingerprint else { throw MemoryStoreError.rollbackConflict }
         let current = try readNoFollow(Self.coreDocumentID)
         guard let before = change.beforeMarkdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
-        let currentSummary = try Self.summaryRegion(current)
-        if let expected = change.fingerprint, expected != "summary:\(Self.sha256(currentSummary))" {
+        let restored: Data
+        if expected.hasPrefix("summary-new:") {
+            let currentSummary = try Self.summaryRegion(current)
+            guard expected == "summary-new:\(Self.sha256(currentSummary))" else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            let stripped = try Self.removeFirstSummary(current)
+            guard try Self.pinnedSkeleton(stripped) == Self.pinnedSkeleton(before) else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            let pinned = try Self.pinnedRange(current)
+            guard stripped.count >= pinned.upperBound, Data(stripped[pinned]) == Data(current[pinned]) else {
+                throw MemoryStoreError.pinnedBlockInvalid
+            }
+            restored = stripped
+        } else if expected.hasPrefix("summary:") {
+            let currentSummary = try Self.summaryRegion(current)
+            guard expected == "summary:\(Self.sha256(currentSummary))" else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            guard try Self.skeleton(current) == Self.skeleton(before) else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            restored = try Self.spliceSummary(current, summary: try Self.summaryInnerText(before))
+        } else {
             throw MemoryStoreError.rollbackConflict
         }
-        if try Self.skeleton(current) != Self.skeleton(before) {
-            throw MemoryStoreError.rollbackConflict
-        }
-        let restored = try Self.spliceSummary(current, summary: try Self.summaryInnerText(before))
         try atomicWrite(restored, to: try fileURL(Self.coreDocumentID))
         try indexMarkdown(relative: Self.coreDocumentID, data: restored)
         try database.markAIChangeReverted(id: change.id, at: try timestamp())
@@ -627,7 +646,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             }
             if values.isDirectory == true { continue }
             guard let relative = relativePath(of: url.standardizedFileURL) else { continue }
-            if AnchoredFiles.isSymlink(root: memoryRoot, relative: relative) { continue }
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
             let data: Data
             do {
                 data = try readNoFollow(relative)
@@ -742,7 +761,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         for name in names where name.hasSuffix(".jsonl") {
             let relative = "sessions/\(name)"
             guard Self.isValidSessionName(relative) else { continue }
-            if AnchoredFiles.isSymlink(root: memoryRoot, relative: relative) { continue }
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
             let lines: [StoredLine]
             do {
                 lines = Self.parseLines(try readNoFollow(relative))
@@ -778,7 +797,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temp = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
         if let relative = relativePath(of: url.standardizedFileURL),
-           AnchoredFiles.isSymlink(root: memoryRoot, relative: relative) {
+           AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) {
             throw MemoryStoreError.pathEscape
         }
         try data.write(to: temp)
@@ -814,7 +833,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     private func readNoFollow(_ relative: String) throws -> Data {
-        try AnchoredFiles.read(root: memoryRoot, relative: relative)
+        try AnchoredFiles.read(rootFD: memoryRootHandle.fd, relative: relative)
     }
 
     private func readText(relative: String) throws -> String {
@@ -1036,6 +1055,26 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return result
     }
 
+    private static func pinnedSkeleton(_ data: Data) throws -> Data {
+        let pinned = try pinnedRange(data)
+        var result = Data(data[..<pinned.lowerBound])
+        result.append(Data("PIN".utf8))
+        result.append(data[pinned.upperBound...])
+        return result
+    }
+
+    /// 首次生成摘要时多出来的那一块，连同前面补上的换行一起拿掉。
+    private static func removeFirstSummary(_ current: Data) throws -> Data {
+        let summary = try summaryRange(current)
+        var cut = summary.lowerBound
+        if cut > current.startIndex, current[current.index(before: cut)] == 0x0A {
+            cut = current.index(before: cut)
+        }
+        var result = Data(current[..<cut])
+        result.append(current[summary.upperBound...])
+        return result
+    }
+
     private static func spliceSummary(_ original: Data, summary: String) throws -> Data {
         let starts = ranges(of: Data(pinnedStart.utf8), in: original)
         let ends = ranges(of: Data(pinnedEnd.utf8), in: original)
@@ -1243,6 +1282,31 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return lines
     }
 
+    private static func rawLines(_ data: Data) -> [Data] {
+        var lines: [Data] = []
+        var current = Data()
+        for byte in data {
+            current.append(byte)
+            if byte == 0x0A {
+                lines.append(current)
+                current = Data()
+            }
+        }
+        if !current.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    private static func rawSessionFields(_ line: Data) -> (messageID: String, sessionID: String, role: String)? {
+        var body = line
+        while let last = body.last, last == 0x0A || last == 0x0D { body.removeLast() }
+        guard let record = try? JSONDecoder().decode(SessionLine.self, from: body),
+              safeMessageID(record.messageID),
+              safeMessageID(record.sessionID) else {
+            return nil
+        }
+        return (record.messageID, record.sessionID, record.role)
+    }
+
     private static func shortID() -> String {
         String(UUID().uuidString.prefix(8)).lowercased()
     }
@@ -1253,48 +1317,76 @@ private struct WriteFingerprint {
     var until: Date
 }
 
+private final class AnchoredRoot {
+    let fd: Int32
+
+    init(url: URL) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 { throw MemoryStoreError.pathEscape }
+        self.fd = fd
+    }
+
+    deinit {
+        Darwin.close(fd)
+    }
+}
+
 private enum AnchoredFiles {
-    static func read(root: URL, relative: String) throws -> Data {
-        let fd = try open(root: root, relative: relative, directory: false)
+    static func read(rootFD: Int32, relative: String) throws -> Data {
+        let fd = try open(rootFD: rootFD, relative: relative, directory: false)
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         return try handle.readToEnd() ?? Data()
     }
 
-    static func nodeExists(root: URL, relative: String) -> Bool {
-        nodeKind(root: root, relative: relative) != nil
+    static func nodeExists(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) != nil
     }
 
-    static func regularExists(root: URL, relative: String) -> Bool {
-        nodeKind(root: root, relative: relative) == S_IFREG
+    static func regularExists(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFREG
     }
 
-    static func isSymlink(root: URL, relative: String) -> Bool {
-        nodeKind(root: root, relative: relative) == S_IFLNK
+    static func isSymlink(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFLNK
     }
 
-    static func isDirectory(root: URL, relative: String) -> Bool {
-        nodeKind(root: root, relative: relative) == S_IFDIR
+    static func isDirectory(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFDIR
     }
 
-    private static func nodeKind(root: URL, relative: String) -> mode_t? {
+    private static func nodeKind(rootFD: Int32, relative: String) -> mode_t? {
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, parts.allSatisfy(safe) else { return nil }
-        var path = root.path
-        var kind: mode_t = S_IFDIR
-        for part in parts {
-            path += "/" + part
+        var fd = Darwin.dup(rootFD)
+        if fd < 0 { return nil }
+        for (index, part) in parts.enumerated() {
             var info = stat()
-            guard lstat(path, &info) == 0 else { return nil }
-            kind = info.st_mode & S_IFMT
-            if kind == S_IFLNK { return S_IFLNK }
+            let found = part.withCString { fstatat(fd, $0, &info, AT_SYMLINK_NOFOLLOW) }
+            if found != 0 {
+                Darwin.close(fd)
+                return nil
+            }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFLNK || index == parts.count - 1 {
+                Darwin.close(fd)
+                return kind
+            }
+            let next = part.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+            if next < 0 {
+                Darwin.close(fd)
+                return nil
+            }
+            Darwin.close(fd)
+            fd = next
         }
-        return kind
+        Darwin.close(fd)
+        return nil
     }
 
-    private static func open(root: URL, relative: String, directory: Bool) throws -> Int32 {
+    private static func open(rootFD: Int32, relative: String, directory: Bool) throws -> Int32 {
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, parts.allSatisfy(safe) else { throw MemoryStoreError.pathEscape }
-        var fd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        var fd = Darwin.dup(rootFD)
         if fd < 0 { throw MemoryStoreError.pathEscape }
         for (index, part) in parts.enumerated() {
             let last = index == parts.count - 1
@@ -1302,10 +1394,10 @@ private enum AnchoredFiles {
             if !last || directory { flags |= O_DIRECTORY }
             let next = part.withCString { openat(fd, $0, flags) }
             if next < 0 {
-                close(fd)
+                Darwin.close(fd)
                 throw MemoryStoreError.pathEscape
             }
-            close(fd)
+            Darwin.close(fd)
             fd = next
         }
         return fd

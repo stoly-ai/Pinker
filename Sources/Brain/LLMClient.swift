@@ -69,7 +69,7 @@ struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
         let scheme = components.scheme ?? "https"
         let host = components.host ?? ""
         let port = components.port.map { ":\($0)" } ?? ""
-        return "\(scheme)://\(host)\(port)\(components.path)"
+        return "\(scheme)://\(host)\(port)"
     }
 }
 
@@ -363,7 +363,7 @@ struct LLMClient: LLMClientProtocol {
     private static func redact(_ text: String, key: String?) -> String {
         var output = text
         let trimmed = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if trimmed.count >= 4 {
+        if !trimmed.isEmpty {
             output = output.replacingOccurrences(of: trimmed, with: "[redacted]")
         }
         return output
@@ -442,11 +442,11 @@ struct SSEAssembler {
             }
         }
         if failed { throw LLMClientError.invalidResponse }
+        if !cleanEnd {
+            toolCalls.removeAll()
+            throw LLMClientError.invalidResponse
+        }
         if !toolCalls.isEmpty {
-            guard cleanEnd else {
-                toolCalls.removeAll()
-                throw LLMClientError.invalidResponse
-            }
             output.append(contentsOf: emitCompleteTools())
         }
         if failed { throw LLMClientError.invalidResponse }
@@ -488,9 +488,11 @@ struct SSEAssembler {
                 output.append(contentsOf: consumeToolDelta(call))
             }
         }
-        if let finish = choice["finish_reason"] as? String, finish == "tool_calls" || finish == "stop" {
+        if let finish = choice["finish_reason"] as? String, !finish.isEmpty {
             cleanEnd = true
-            output.append(contentsOf: emitCompleteTools())
+            if finish == "tool_calls" || finish == "stop" {
+                output.append(contentsOf: emitCompleteTools())
+            }
         }
         return output
     }

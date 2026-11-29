@@ -385,8 +385,8 @@ final class MemoryIndexDB: Sendable {
             try db.execute(
                 sql: """
                 INSERT INTO ai_change_log
-                    (id, doc_id, action, snapshot_before, created_at, reverted_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, doc_id, action, snapshot_before, created_at, reverted_at, content_fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     change.id,
@@ -395,6 +395,7 @@ final class MemoryIndexDB: Sendable {
                     change.beforeMarkdown,
                     change.createdAt,
                     change.revertedAt,
+                    change.fingerprint,
                 ]
             )
         }
@@ -543,6 +544,14 @@ final class MemoryIndexDB: Sendable {
             table.column("snapshot_before", .text).notNull()
             table.column("created_at", .datetime).notNull()
             table.column("reverted_at", .datetime)
+            table.column("content_fingerprint", .text)
+        }
+        let fingerprintColumns = try String.fetchAll(
+            db,
+            sql: "SELECT name FROM pragma_table_info('ai_change_log')"
+        )
+        if !fingerprintColumns.contains("content_fingerprint") {
+            try db.execute(sql: "ALTER TABLE ai_change_log ADD COLUMN content_fingerprint TEXT")
         }
         let ftsExists = try Bool.fetchOne(
             db,
@@ -760,14 +769,24 @@ struct StoredAIChange: Equatable, Sendable {
     var beforeMarkdown: String
     var createdAt: Date
     var revertedAt: Date?
+    var fingerprint: String?
 
-    init(id: String, documentID: String, action: String, beforeMarkdown: String, createdAt: Date, revertedAt: Date? = nil) {
+    init(
+        id: String,
+        documentID: String,
+        action: String,
+        beforeMarkdown: String,
+        createdAt: Date,
+        revertedAt: Date? = nil,
+        fingerprint: String? = nil
+    ) {
         self.id = id
         self.documentID = documentID
         self.action = action
         self.beforeMarkdown = beforeMarkdown
         self.createdAt = createdAt
         self.revertedAt = revertedAt
+        self.fingerprint = fingerprint
     }
 
     init?(row: Row) {
@@ -784,6 +803,7 @@ struct StoredAIChange: Equatable, Sendable {
         self.beforeMarkdown = beforeMarkdown
         self.createdAt = createdAt
         self.revertedAt = row["reverted_at"]
+        self.fingerprint = row["content_fingerprint"]
     }
 }
 

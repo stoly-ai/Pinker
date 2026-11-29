@@ -1,61 +1,83 @@
 import CoreServices
 import Foundation
 
-/// 监听明文记忆目录。事件先做防抖，调用方自己忽略刚写过的路径。
+/// 监听明文记忆目录。启停和回调都走同一条串行队列，避免句柄被并发释放。
 final class MemoryDirectoryWatcher: @unchecked Sendable {
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "ai.stoly.pixelpet.memory.fsevents")
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private var stream: FSEventStreamRef?
-    private var queue: DispatchQueue?
     private var handler: (@Sendable (URL) -> Void)?
     private var pending = Set<String>()
     private var debounce: DispatchWorkItem?
     private var debounceInterval: TimeInterval = 0.3
 
-    func start(path: String, debounce: TimeInterval, handler: @escaping @Sendable (URL) -> Void) {
-        stop()
-        lock.lock()
-        debounceInterval = debounce
-        self.handler = handler
-        let queue = DispatchQueue(label: "ai.stoly.pixelpet.memory.fsevents")
-        self.queue = queue
-        lock.unlock()
+    init() {
+        queue.setSpecific(key: queueKey, value: 1)
+    }
 
-        var context = FSEventStreamContext(
-            version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
-            copyDescription: nil
-        )
-        let flags = FSEventStreamCreateFlags(
-            UInt32(kFSEventStreamCreateFlagFileEvents)
-                | UInt32(kFSEventStreamCreateFlagUseCFTypes)
-                | UInt32(kFSEventStreamCreateFlagNoDefer)
-        )
-        guard let stream = FSEventStreamCreate(
-            nil,
-            Self.callback,
-            &context,
-            [path] as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.05,
-            flags
-        ) else { return }
-        self.stream = stream
-        FSEventStreamSetDispatchQueue(stream, queue)
-        FSEventStreamStart(stream)
+    func start(path: String, debounce: TimeInterval, handler: @escaping @Sendable (URL) -> Void) {
+        sync {
+            stopOnQueue()
+            debounceInterval = debounce
+            self.handler = handler
+            let retained = Unmanaged.passRetained(self).toOpaque()
+            var context = FSEventStreamContext(
+                version: 0,
+                info: retained,
+                retain: nil,
+                release: { info in
+                    guard let info else { return }
+                    Unmanaged<MemoryDirectoryWatcher>.fromOpaque(info).release()
+                },
+                copyDescription: nil
+            )
+            let flags = FSEventStreamCreateFlags(
+                UInt32(kFSEventStreamCreateFlagFileEvents)
+                    | UInt32(kFSEventStreamCreateFlagUseCFTypes)
+                    | UInt32(kFSEventStreamCreateFlagNoDefer)
+            )
+            guard let stream = FSEventStreamCreate(
+                nil,
+                Self.callback,
+                &context,
+                [path] as CFArray,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                0.05,
+                flags
+            ) else {
+                Unmanaged<MemoryDirectoryWatcher>.fromOpaque(retained).release()
+                self.handler = nil
+                return
+            }
+            self.stream = stream
+            FSEventStreamSetDispatchQueue(stream, queue)
+            FSEventStreamStart(stream)
+        }
     }
 
     func stop() {
-        lock.lock()
+        sync { stopOnQueue() }
+    }
+
+    deinit {
+        sync { stopOnQueue() }
+    }
+
+    private func sync(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            body()
+        } else {
+            queue.sync(execute: body)
+        }
+    }
+
+    private func stopOnQueue() {
         debounce?.cancel()
         debounce = nil
         pending.removeAll()
         handler = nil
-        let stream = self.stream
-        self.stream = nil
-        lock.unlock()
         guard let stream else { return }
+        self.stream = nil
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
@@ -76,7 +98,6 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
     }
 
     private func enqueue(_ urls: [URL]) {
-        lock.lock()
         for url in urls {
             pending.insert(url.path)
         }
@@ -85,18 +106,12 @@ final class MemoryDirectoryWatcher: @unchecked Sendable {
             self?.flush()
         }
         debounce = work
-        let queue = queue
-        let delay = debounceInterval
-        lock.unlock()
-        queue?.asyncAfter(deadline: .now() + delay, execute: work)
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
     }
 
     private func flush() {
-        lock.lock()
         let paths = pending
         pending.removeAll()
-        let handler = handler
-        lock.unlock()
         guard let handler else { return }
         for path in paths {
             handler(URL(fileURLWithPath: path))

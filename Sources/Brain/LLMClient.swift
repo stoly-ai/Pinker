@@ -61,8 +61,15 @@ struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
     }
 
     var description: String {
-        let key = (apiKey?.isEmpty == false) ? "[redacted]" : "nil"
-        return "LLMClientConfiguration(baseURL: \(baseURL.absoluteString), model: \(model), requiresAPIKey: \(requiresAPIKey), apiKey: \(key))"
+        "LLMClientConfiguration(endpoint: \(Self.safeEndpoint(baseURL)), requiresAPIKey: \(requiresAPIKey))"
+    }
+
+    static func safeEndpoint(_ url: URL) -> String {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "invalid" }
+        let scheme = components.scheme ?? "https"
+        let host = components.host ?? ""
+        let port = components.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)\(components.path)"
     }
 }
 
@@ -163,22 +170,24 @@ struct LLMClient: LLMClientProtocol {
                     var assembler = SSEAssembler()
                     for try await chunk in response.body {
                         try Task.checkCancellation()
-                        for event in assembler.consume(chunk) {
+                        let events = assembler.consume(chunk)
+                        if assembler.failed { throw LLMClientError.invalidResponse }
+                        for event in events {
                             continuation.yield(event)
                         }
+                        if assembler.shouldStop { break }
                     }
-                    for event in assembler.finish() {
+                    if assembler.failed { throw LLMClientError.invalidResponse }
+                    for event in try assembler.finish() {
                         continuation.yield(event)
                     }
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: CancellationError())
                 } catch let error as LLMClientError {
-                    continuation.finish(throwing: error)
-                } catch let error as URLError {
-                    continuation.finish(throwing: Self.map(error))
+                    continuation.finish(throwing: Self.scrub(error, key: configuration.apiKey, url: configuration.baseURL))
                 } catch {
-                    continuation.finish(throwing: LLMClientError.unreachable(.network))
+                    continuation.finish(throwing: Self.publicError(error, key: configuration.apiKey, url: configuration.baseURL))
                 }
             }
             continuation.onTermination = { reason in
@@ -197,17 +206,19 @@ struct LLMClient: LLMClientProtocol {
         let response: LLMTransportResponse
         do {
             response = try await transport.fetch(request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError {
-            throw Self.map(error)
-        } catch let error as LLMClientError {
-            throw error
         } catch {
-            throw LLMClientError.unreachable(.network)
+            throw Self.publicError(error, key: configuration.apiKey, url: request.url)
         }
         try Self.validate(status: response.statusCode, model: configuration.model, key: configuration.apiKey)
-        for try await _ in response.body {}
+        var body = Data()
+        do {
+            for try await chunk in response.body {
+                body.append(chunk)
+            }
+        } catch {
+            throw Self.publicError(error, key: configuration.apiKey, url: request.url)
+        }
+        try Self.ensureModelListed(body, model: configuration.model, key: configuration.apiKey)
     }
 
     func detectLocalOllama() async throws -> URL? {
@@ -322,10 +333,57 @@ struct LLMClient: LLMClientProtocol {
         }
     }
 
+    private static func ensureModelListed(_ data: Data, model: String, key: String?) throws {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LLMClientError.invalidResponse
+        }
+        let rows = json["data"] as? [[String: Any]] ?? []
+        let names = Set(rows.compactMap { $0["id"] as? String })
+        guard names.contains(model) else {
+            throw LLMClientError.modelNotFound(redact(model, key: key))
+        }
+    }
+
+    private static func publicError(_ error: Error, key: String?, url: URL?) -> Error {
+        if error is CancellationError { return error }
+        if let urlError = error as? URLError { return map(urlError) }
+        if let client = error as? LLMClientError { return scrub(client, key: key, url: url) }
+        return LLMClientError.unreachable(.network)
+    }
+
+    private static func scrub(_ error: LLMClientError, key: String?, url: URL?) -> LLMClientError {
+        switch error {
+        case .modelNotFound(let model):
+            return .modelNotFound(redact(redactSensitive(model, url: url), key: key))
+        default:
+            return error
+        }
+    }
+
     private static func redact(_ text: String, key: String?) -> String {
+        var output = text
         let trimmed = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard trimmed.count >= 4, text.contains(trimmed) else { return text }
-        return text.replacingOccurrences(of: trimmed, with: "[redacted]")
+        if trimmed.count >= 4 {
+            output = output.replacingOccurrences(of: trimmed, with: "[redacted]")
+        }
+        return output
+    }
+
+    private static func redactSensitive(_ text: String, url: URL?) -> String {
+        guard let components = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) else {
+            return text
+        }
+        var output = text
+        for secret in [components.user, components.password, components.query, components.fragment].compactMap({ $0 }) where secret.count >= 4 {
+            output = output.replacingOccurrences(of: secret, with: "[redacted]")
+        }
+        if let items = components.queryItems {
+            for item in items {
+                guard let value = item.value, value.count >= 4 else { continue }
+                output = output.replacingOccurrences(of: value, with: "[redacted]")
+            }
+        }
+        return output
     }
 
     private static func map(_ error: URLError) -> LLMClientError {
@@ -345,16 +403,20 @@ struct SSEAssembler {
     private var lineBuffer = ""
     private var think = ThinkSplitter()
     private var toolCalls: [Int: ToolAssembly] = [:]
-    private var completed = Set<Int>()
+    private var flushed = false
+    private(set) var shouldStop = false
+    private(set) var failed = false
+    private var cleanEnd = false
 
     mutating func consume(_ data: Data) -> [LLMOutputChunk] {
+        if shouldStop { return [] }
         pendingBytes.append(data)
         let (text, remainder) = Self.validUTF8Prefix(pendingBytes)
         pendingBytes = remainder
         guard !text.isEmpty else { return [] }
         lineBuffer += text
         var output: [LLMOutputChunk] = []
-        while let newline = lineBuffer.firstIndex(of: "\n") {
+        while !shouldStop, let newline = lineBuffer.firstIndex(of: "\n") {
             var line = String(lineBuffer[..<newline])
             lineBuffer = String(lineBuffer[lineBuffer.index(after: newline)...])
             if line.hasSuffix("\r") { line.removeLast() }
@@ -363,18 +425,31 @@ struct SSEAssembler {
         return output
     }
 
-    mutating func finish() -> [LLMOutputChunk] {
+    mutating func finish() throws -> [LLMOutputChunk] {
+        if failed { throw LLMClientError.invalidResponse }
         var output: [LLMOutputChunk] = []
-        if !pendingBytes.isEmpty, let text = String(data: pendingBytes, encoding: .utf8) {
-            lineBuffer += text
-            pendingBytes.removeAll()
+        if !shouldStop {
+            if !pendingBytes.isEmpty, let text = String(data: pendingBytes, encoding: .utf8) {
+                lineBuffer += text
+                pendingBytes.removeAll()
+            }
+            if !lineBuffer.isEmpty {
+                output.append(contentsOf: consumeLine(lineBuffer))
+                lineBuffer = ""
+            }
+            if !shouldStop {
+                output.append(contentsOf: think.finish())
+            }
         }
-        if !lineBuffer.isEmpty {
-            output.append(contentsOf: consumeLine(lineBuffer))
-            lineBuffer = ""
+        if failed { throw LLMClientError.invalidResponse }
+        if !toolCalls.isEmpty {
+            guard cleanEnd else {
+                toolCalls.removeAll()
+                throw LLMClientError.invalidResponse
+            }
+            output.append(contentsOf: emitCompleteTools())
         }
-        output.append(contentsOf: think.finish())
-        output.append(contentsOf: flushToolCalls())
+        if failed { throw LLMClientError.invalidResponse }
         return output
     }
 
@@ -384,7 +459,12 @@ struct SSEAssembler {
         var payload = String(line.dropFirst(5))
         if payload.hasPrefix(" ") { payload.removeFirst() }
         if payload == "[DONE]" {
-            return flushToolCalls()
+            cleanEnd = true
+            shouldStop = true
+            var output: [LLMOutputChunk] = []
+            output.append(contentsOf: think.finish())
+            output.append(contentsOf: emitCompleteTools())
+            return output
         }
         guard let data = payload.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -409,7 +489,8 @@ struct SSEAssembler {
             }
         }
         if let finish = choice["finish_reason"] as? String, finish == "tool_calls" || finish == "stop" {
-            output.append(contentsOf: flushToolCalls())
+            cleanEnd = true
+            output.append(contentsOf: emitCompleteTools())
         }
         return output
     }
@@ -429,14 +510,33 @@ struct SSEAssembler {
         return [.toolCallDelta(LLMToolCallDelta(index: index, id: id, nameFragment: name, argumentsJSONFragment: arguments))]
     }
 
-    private mutating func flushToolCalls() -> [LLMOutputChunk] {
-        var output: [LLMOutputChunk] = []
-        for index in toolCalls.keys.sorted() where !completed.contains(index) {
-            guard let call = toolCalls[index], !call.id.isEmpty, !call.name.isEmpty else { continue }
-            completed.insert(index)
-            output.append(.toolCall(LLMToolCall(id: call.id, name: call.name, argumentsJSON: call.arguments)))
+    private mutating func emitCompleteTools() -> [LLMOutputChunk] {
+        guard !flushed else { return [] }
+        flushed = true
+        var ready: [LLMOutputChunk] = []
+        var incomplete = false
+        for index in toolCalls.keys.sorted() {
+            guard let call = toolCalls[index] else { continue }
+            if call.id.isEmpty || call.name.isEmpty || !Self.isJSONObject(call.arguments) {
+                incomplete = true
+                continue
+            }
+            ready.append(.toolCall(LLMToolCall(id: call.id, name: call.name, argumentsJSON: call.arguments)))
         }
-        return output
+        toolCalls.removeAll()
+        if incomplete {
+            failed = true
+            return []
+        }
+        return ready
+    }
+
+    private static func isJSONObject(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            return false
+        }
+        return object is [String: Any]
     }
 
     private func stringField(_ value: Any?) -> String? {

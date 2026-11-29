@@ -189,6 +189,96 @@ final class LLMClientAndRouterTests: XCTestCase {
         }
     }
 
+    func testDescriptionAndBodyErrorsNeverExposeTheMarker() async {
+        let marker = "MARK-9f3c-secret"
+        let url = URL(string: "https://alice:\(marker)@example.test/v1?token=\(marker)")!
+        let configuration = LLMClientConfiguration(baseURL: url, model: marker, apiKey: marker, requiresAPIKey: true)
+        let described = String(describing: configuration)
+        XCTAssertFalse(described.contains(marker))
+        XCTAssertFalse(described.contains("alice"))
+        XCTAssertFalse(described.contains("token="))
+        XCTAssertTrue(described.contains("example.test"))
+
+        let transport = LLMTransport { _ in
+            LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LeakyError(secret: marker))
+            })
+        }
+        let client = LLMClient(configuration: configuration, transport: transport)
+        do {
+            try await client.testConnection()
+            XCTFail("读响应体失败时应该报错")
+        } catch {
+            XCTAssertFalse(String(reflecting: error).contains(marker))
+            XCTAssertFalse(String(describing: error).contains(marker))
+        }
+    }
+
+    func testConnectionRejectsAMissingModelInASuccessfulList() async {
+        let transport = LLMTransport { _ in
+            LLMTransportResponse(statusCode: 200, body: Self.emptyBody(#"{"data":[{"id":"other-model"}]}"#))
+        }
+        let client = LLMClient(
+            configuration: LLMClientConfiguration(preset: .openAI, model: "gpt-4o-mini", apiKey: "sk-test"),
+            transport: transport
+        )
+        do {
+            try await client.testConnection()
+            XCTFail("列表里没有所选模型时应该失败")
+        } catch let error as LLMClientError {
+            XCTAssertEqual(error, .modelNotFound("gpt-4o-mini"))
+        } catch {
+            XCTFail("应该是模型不存在")
+        }
+    }
+
+    func testTruncatedToolCallIsNotExecutableAndDoneStopsTheStream() async throws {
+        let partial = try sseLine([
+            "tool_calls": [[
+                "index": 0,
+                "id": "call_1",
+                "function": ["name": "save_note", "arguments": "{\"title\":"],
+            ]],
+        ])
+        let broken = client(chunks: [partial])
+        var seen: [LLMOutputChunk] = []
+        do {
+            for try await chunk in broken.stream(LLMRequest(messages: [.user("记")], tools: [])) {
+                seen.append(chunk)
+            }
+            XCTFail("半截参数断流应该失败")
+        } catch let error as LLMClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+        XCTAssertFalse(seen.contains { if case .toolCall = $0 { return true } else { return false } })
+
+        let hung = Flag()
+        let transport = LLMTransport { _ in
+            LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                let producer = Task.detached {
+                    continuation.yield(Data("data: [DONE]\n".utf8))
+                    do {
+                        try await Task.sleep(nanoseconds: 2_000_000_000)
+                        hung.value = true
+                        continuation.finish()
+                    } catch is CancellationError {
+                        continuation.finish(throwing: CancellationError())
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { reason in
+                    if case .cancelled = reason { producer.cancel() }
+                }
+            })
+        }
+        let doneClient = LLMClient(configuration: LLMClientConfiguration(preset: .openAI, apiKey: "sk-test"), transport: transport)
+        let started = Date()
+        _ = try await collect(doneClient.stream(LLMRequest(messages: [.user("hi")], tools: [])))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.8)
+        XCTAssertFalse(hung.value)
+    }
+
     func testOllamaDetectionUsesAShortProbe() async throws {
         let seen = ProbeCapture()
         let up = LLMTransport { request in

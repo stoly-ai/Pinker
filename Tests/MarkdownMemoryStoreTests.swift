@@ -267,6 +267,139 @@ final class MarkdownMemoryStoreTests: XCTestCase {
         try await waitUntil(store: store, query: "监听改后的词", present: false)
     }
 
+    func testDeletingOneSessionTurnKeepsTheOther() async throws {
+        let store = try makeStore()
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-keep", text: "保留这轮", at: when))
+        try await store.recordTurn(turn(session: session, id: "u-drop", text: "删掉这轮", at: when.addingTimeInterval(1)))
+        let day = dayString(when, calendar: utcCalendar())
+        let proposal = try await store.submitProposal(
+            action: .delete(targetDocumentID: "sessions/\(day).jsonl#u-drop"),
+            reason: "只要一轮"
+        )
+        let approved = try await store.resolveProposal(id: proposal.id, decision: .approve)
+        XCTAssertEqual(approved.status, .approved)
+        let recent = try await store.recentContext(sessionID: session, maxTurns: 10, maxTokens: 2500)
+        XCTAssertEqual(recent.map(\.user.id), ["u-keep"])
+        let kept = try await store.search("保留这轮", limit: 3)
+        let dropped = try await store.search("删掉这轮", limit: 3)
+        XCTAssertEqual(kept.map(\.messageID), ["u-keep"])
+        XCTAssertTrue(dropped.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: memoryURL().appendingPathComponent("sessions/\(day).jsonl").path))
+
+        let core = try await store.submitProposal(action: .delete(targetDocumentID: "MEMORY.md"), reason: "不行")
+        do {
+            _ = try await store.resolveProposal(id: core.id, decision: .approve)
+            XCTFail("不能批准删掉核心印象")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .coreMemoryIsRestricted)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: memoryURL().appendingPathComponent("MEMORY.md").path))
+    }
+
+    func testRollbackRestoresSummaryWithoutErasingNewPinnedText() async throws {
+        let store = try makeStore()
+        let original = """
+        <!-- USER_PINNED_START -->
+        最初锁定
+        <!-- USER_PINNED_END -->
+
+        <!-- AI_SUMMARY_START -->
+        旧摘要
+        <!-- AI_SUMMARY_END -->
+        """
+        try await store.updateCoreMemoryByUser(original)
+        try await store.updateCoreMemorySummaryByAI("AI摘要")
+        let afterAI = try String(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"), encoding: .utf8)
+        try await store.updateCoreMemoryByUser(afterAI.replacingOccurrences(of: "最初锁定", with: "用户新锁定"))
+        let changes = try await store.recentAIChanges(limit: 5)
+        let change = try XCTUnwrap(changes.first { $0.documentID == "MEMORY.md" })
+        try await store.rollbackAIChange(id: change.changeID)
+        let rolled = try Data(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"))
+        let text = try XCTUnwrap(String(data: rolled, encoding: .utf8))
+        let pinned = Data("<!-- USER_PINNED_START -->\n用户新锁定\n<!-- USER_PINNED_END -->".utf8)
+        XCTAssertNotNil(rolled.range(of: pinned))
+        XCTAssertTrue(text.contains("旧摘要"))
+        XCTAssertFalse(text.contains("AI摘要"))
+        XCTAssertFalse(text.contains("最初锁定"))
+
+        try await store.updateCoreMemorySummaryByAI("第二版摘要")
+        let current = try String(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"), encoding: .utf8)
+        try await store.updateCoreMemoryByUser(current.replacingOccurrences(of: "第二版摘要", with: "用户又改了摘要"))
+        let later = try await store.recentAIChanges(limit: 5)
+        let second = try XCTUnwrap(later.first { $0.revertedAt == nil })
+        let beforeConflict = try Data(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"))
+        do {
+            try await store.rollbackAIChange(id: second.changeID)
+            XCTFail("后来改过的摘要不能被静默盖掉")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .rollbackConflict)
+        }
+        let afterConflict = try Data(contentsOf: memoryURL().appendingPathComponent("MEMORY.md"))
+        XCTAssertEqual(afterConflict, beforeConflict)
+        XCTAssertTrue(String(decoding: afterConflict, as: UTF8.self).contains("用户又改了摘要"))
+    }
+
+    func testImmediateExternalEditIsNotSwallowedAsSelfWrite() async throws {
+        let store = try makeStore()
+        let noteID = try await store.saveNote(MemoryNote(title: "立刻改", body: "原始词AAA", tags: []))
+        let url = memoryURL().appendingPathComponent(noteID)
+        try "外部新词BBB".write(to: url, atomically: false, encoding: .utf8)
+        try await store.syncExternalChange(at: url)
+        let fresh = try await store.search("外部新词BBB", limit: 3)
+        let stale = try await store.search("原始词AAA", limit: 3)
+        XCTAssertEqual(fresh.map(\.documentID), [noteID])
+        XCTAssertTrue(stale.isEmpty)
+    }
+
+    func testSessionSymlinkCannotEscapeTheMemoryDirectory() async throws {
+        let store = try makeStore()
+        let day = dayString(Date(timeIntervalSince1970: 1_796_000_000), calendar: utcCalendar())
+        let outside = root.appendingPathComponent("secret.jsonl")
+        let stamp = "\(day)T00:00:00.000Z"
+        let secret = """
+        {"message_id":"ext","session_id":"s-out","role":"user","text":"目录外机密词xyz","timestamp":"\(stamp)"}
+        {"message_id":"ext-a","session_id":"s-out","role":"assistant","text":"不该看见","timestamp":"\(stamp)"}
+        """
+        try secret.write(to: outside, atomically: true, encoding: .utf8)
+        let link = memoryURL().appendingPathComponent("sessions/\(day).jsonl")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let recent = try await store.recentContext(sessionID: "s-out", maxTurns: 10, maxTokens: 2500)
+        try await store.syncExternalChange(at: link)
+        try await store.rebuildIndex()
+        let hits = try await store.search("目录外机密词xyz", limit: 5)
+        XCTAssertTrue(recent.isEmpty)
+        XCTAssertTrue(hits.isEmpty)
+    }
+
+    func testWatcherSurvivesConcurrentStartStopAndRelease() {
+        let folder = root.appendingPathComponent("watch", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for _ in 0..<20 {
+            let watcher = MemoryDirectoryWatcher()
+            watcher.start(path: folder.path, debounce: 0.01) { _ in }
+            watcher.stop()
+        }
+        let watcher = MemoryDirectoryWatcher()
+        DispatchQueue.concurrentPerform(iterations: 24) { index in
+            if index.isMultiple(of: 2) {
+                watcher.start(path: folder.path, debounce: 0.01) { _ in }
+            } else {
+                watcher.stop()
+            }
+        }
+        watcher.stop()
+    }
+
+    private func turn(session: String, id: String, text: String, at date: Date) -> ConversationTurn {
+        ConversationTurn(
+            sessionID: session,
+            user: ConversationMessage(id: id, text: text, timestamp: date),
+            assistant: ConversationMessage(id: "\(id)-a", text: "好", timestamp: date.addingTimeInterval(0.001))
+        )
+    }
+
     private func waitUntil(store: MarkdownMemoryStore, query: String, present: Bool) async throws {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {

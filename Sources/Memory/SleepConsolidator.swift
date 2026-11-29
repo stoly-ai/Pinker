@@ -258,8 +258,6 @@ final class SleepConsolidator: @unchecked Sendable {
         defer { finish() }
         _ = manual
         let generation = try await store.consolidationClearGeneration()
-        store.armConsolidationGeneration(generation)
-        defer { store.disarmConsolidationGeneration() }
         if let saved = try await store.pendingConsolidationData() {
             guard let job = try? JSONDecoder().decode(ConsolidationJob.self, from: saved) else {
                 throw SleepConsolidationError.malformedPlan
@@ -302,7 +300,7 @@ final class SleepConsolidator: @unchecked Sendable {
         var job = initial
         for index in job.steps.indices where !job.steps[index].completed {
             try await checkpoint()
-            try await perform(job.steps[index])
+            try await perform(job.steps[index], generation: generation)
             job.steps[index].completed = true
             try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
         }
@@ -337,7 +335,8 @@ final class SleepConsolidator: @unchecked Sendable {
             if card.confidence >= policy.highConfidenceThreshold {
                 let creating = card.documentID == nil
                 if let existing = card.documentID {
-                    try await requireExistingTarget(existing)
+                    let updatable = try await store.isActiveOrdinaryMemoryCard(existing)
+                    if !updatable { throw SleepConsolidationError.malformedPlan }
                 }
                 steps.append(
                     ConsolidationStep(
@@ -449,11 +448,11 @@ final class SleepConsolidator: @unchecked Sendable {
         )
     }
 
-    private func perform(_ step: ConsolidationStep) async throws {
+    private func perform(_ step: ConsolidationStep, generation: Int) async throws {
         switch step.kind {
         case "summary":
             guard let summary = step.summary else { throw SleepConsolidationError.malformedPlan }
-            try await store.updateCoreMemorySummaryByAI(summary)
+            try await store.updateCoreMemorySummaryByAI(summary, expectedClearGeneration: generation)
         case "create", "update":
             guard let category = step.category, let title = step.title, let body = step.body else {
                 throw SleepConsolidationError.malformedPlan
@@ -463,7 +462,8 @@ final class SleepConsolidator: @unchecked Sendable {
                 category: category,
                 title: title,
                 body: body,
-                stableKey: step.kind == "create" ? step.stableKey : nil
+                stableKey: step.kind == "create" ? step.stableKey : nil,
+                expectedClearGeneration: generation
             )
         case "stage":
             guard let category = step.category,
@@ -477,7 +477,8 @@ final class SleepConsolidator: @unchecked Sendable {
                 category: category,
                 title: title,
                 body: body,
-                stableKey: key
+                stableKey: key,
+                expectedClearGeneration: generation
             )
             let action: MemoryProposalAction
             if step.proposalOp == "merge" {
@@ -485,7 +486,7 @@ final class SleepConsolidator: @unchecked Sendable {
             } else {
                 action = .supersede(targetDocumentID: target, replacementDocumentID: replacement)
             }
-            _ = try await fileProposal(action, reason: step.reason ?? "把握不够，先等你确认")
+            _ = try await fileProposal(action, reason: step.reason ?? "把握不够，先等你确认", generation: generation)
         case "proposal":
             guard let op = step.proposalOp, let target = step.targetDocumentID else {
                 throw SleepConsolidationError.malformedPlan
@@ -507,12 +508,12 @@ final class SleepConsolidator: @unchecked Sendable {
             default:
                 throw SleepConsolidationError.malformedPlan
             }
-            _ = try await fileProposal(action, reason: step.reason ?? "睡眠整理建议")
+            _ = try await fileProposal(action, reason: step.reason ?? "睡眠整理建议", generation: generation)
         case "journal":
             guard let day = step.journalDay, let body = step.journalBody else {
                 throw SleepConsolidationError.malformedPlan
             }
-            _ = try await store.writeConsolidationJournal(day: day, body: body)
+            _ = try await store.writeConsolidationJournal(day: day, body: body, expectedClearGeneration: generation)
         default:
             throw SleepConsolidationError.malformedPlan
         }
@@ -528,10 +529,10 @@ final class SleepConsolidator: @unchecked Sendable {
         if state == .missing { throw SleepConsolidationError.malformedPlan }
     }
 
-    private func fileProposal(_ action: MemoryProposalAction, reason: String) async throws -> Bool {
+    private func fileProposal(_ action: MemoryProposalAction, reason: String, generation: Int) async throws -> Bool {
         let pending = try await store.proposals(status: .pending, limit: 100)
         if pending.contains(where: { $0.action == action }) { return false }
-        _ = try await store.submitProposal(action: action, reason: reason)
+        _ = try await store.submitProposal(action: action, reason: reason, expectedClearGeneration: generation)
         return true
     }
 

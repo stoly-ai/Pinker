@@ -69,8 +69,6 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let calendar: Calendar
     private let lock = NSLock()
-    private let generationLock = NSLock()
-    private var armedClearGeneration: Int?
     private var sessionID: String?
     private var lastActivity: Date?
     private var selfWrites: [String: WriteFingerprint] = [:]
@@ -200,8 +198,16 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
+        try writeCoreSummary(summaryMarkdown, expectedClearGeneration: nil)
+    }
+
+    func updateCoreMemorySummaryByAI(_ summaryMarkdown: String, expectedClearGeneration: Int) async throws {
+        try writeCoreSummary(summaryMarkdown, expectedClearGeneration: expectedClearGeneration)
+    }
+
+    private func writeCoreSummary(_ summaryMarkdown: String, expectedClearGeneration: Int?) throws {
         try withLock {
-            try enforceArmedGeneration()
+            try requireClearGeneration(expectedClearGeneration)
             let url = try fileURL(Self.coreDocumentID)
             let original = try readNoFollow(Self.coreDocumentID)
             guard let before = String(data: original, encoding: .utf8) else { throw MemoryStoreError.invalidText }
@@ -322,12 +328,18 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     func savePendingConsolidation(_ data: Data, expectedClearGeneration: Int) async throws {
-        try database.savePendingConsolidation(data, expectedClearGeneration: expectedClearGeneration)
+        try withLock {
+            try requireClearGeneration(expectedClearGeneration)
+            try database.savePendingConsolidation(data, expectedClearGeneration: expectedClearGeneration)
+        }
     }
 
     func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark, expectedClearGeneration: Int) async throws {
         guard MemoryRanking.isUsable(now()) else { throw MemoryStoreError.invalidDate }
-        try database.finishConsolidation(processedIDs: processedIDs, watermark: watermark, expectedClearGeneration: expectedClearGeneration)
+        try withLock {
+            try requireClearGeneration(expectedClearGeneration)
+            try database.finishConsolidation(processedIDs: processedIDs, watermark: watermark, expectedClearGeneration: expectedClearGeneration)
+        }
     }
 
     func discardPendingConsolidation() async throws {
@@ -336,18 +348,6 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
 
     func consolidationClearGeneration() async throws -> Int {
         try database.clearGeneration()
-    }
-
-    func armConsolidationGeneration(_ generation: Int) {
-        generationLock.lock()
-        armedClearGeneration = generation
-        generationLock.unlock()
-    }
-
-    func disarmConsolidationGeneration() {
-        generationLock.lock()
-        armedClearGeneration = nil
-        generationLock.unlock()
     }
 
     func consolidationTargetState(_ id: String) async throws -> ConsolidationTargetState {
@@ -383,6 +383,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 for name in names where name.hasSuffix(".md") && !Self.shouldIgnoreName(name) {
                     let path = "\(relative)/\(name)"
                     if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: path) { continue }
+                    guard isActiveOrdinaryMemoryCardLocked(path) else { continue }
                     guard let data = try? readNoFollow(path),
                           let text = String(data: data, encoding: .utf8) else { continue }
                     let title = Self.frontmatterValue("title", in: text) ?? name
@@ -400,8 +401,44 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         body: String,
         stableKey: String? = nil
     ) async throws -> String {
+        try writeHighConfidenceCard(
+            existingDocumentID: existingDocumentID,
+            category: category,
+            title: title,
+            body: body,
+            stableKey: stableKey,
+            expectedClearGeneration: nil
+        )
+    }
+
+    func applyHighConfidenceCard(
+        existingDocumentID: String?,
+        category: String,
+        title: String,
+        body: String,
+        stableKey: String? = nil,
+        expectedClearGeneration: Int
+    ) async throws -> String {
+        try writeHighConfidenceCard(
+            existingDocumentID: existingDocumentID,
+            category: category,
+            title: title,
+            body: body,
+            stableKey: stableKey,
+            expectedClearGeneration: expectedClearGeneration
+        )
+    }
+
+    private func writeHighConfidenceCard(
+        existingDocumentID: String?,
+        category: String,
+        title: String,
+        body: String,
+        stableKey: String?,
+        expectedClearGeneration: Int?
+    ) throws -> String {
         try withLock {
-            try enforceArmedGeneration()
+            try requireClearGeneration(expectedClearGeneration)
             let allowed = ["preferences", "plans", "thoughts", "life"]
             if let existingDocumentID {
                 try rewriteCard(existingDocumentID, category: category, title: title, body: body)
@@ -426,8 +463,34 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
 
     /// 低把握替换先写成失效的候选卡，批准前不会出现在搜索里。
     func stageReplacementCard(category: String, title: String, body: String, stableKey: String) async throws -> String {
+        try stageReplacementLocked(category: category, title: title, body: body, stableKey: stableKey, expectedClearGeneration: nil)
+    }
+
+    func stageReplacementCard(
+        category: String,
+        title: String,
+        body: String,
+        stableKey: String,
+        expectedClearGeneration: Int
+    ) async throws -> String {
+        try stageReplacementLocked(
+            category: category,
+            title: title,
+            body: body,
+            stableKey: stableKey,
+            expectedClearGeneration: expectedClearGeneration
+        )
+    }
+
+    private func stageReplacementLocked(
+        category: String,
+        title: String,
+        body: String,
+        stableKey: String,
+        expectedClearGeneration: Int?
+    ) throws -> String {
         try withLock {
-            try enforceArmedGeneration()
+            try requireClearGeneration(expectedClearGeneration)
             let allowed = ["preferences", "plans", "thoughts", "life"]
             guard allowed.contains(category), let key = Self.safeStableKey(stableKey) else {
                 throw MemoryStoreError.invalidText
@@ -448,8 +511,16 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     func writeConsolidationJournal(day: String, body: String) async throws -> String {
+        try writeJournal(day: day, body: body, expectedClearGeneration: nil)
+    }
+
+    func writeConsolidationJournal(day: String, body: String, expectedClearGeneration: Int) async throws -> String {
+        try writeJournal(day: day, body: body, expectedClearGeneration: expectedClearGeneration)
+    }
+
+    private func writeJournal(day: String, body: String, expectedClearGeneration: Int?) throws -> String {
         try withLock {
-            try enforceArmedGeneration()
+            try requireClearGeneration(expectedClearGeneration)
             guard day.count == 10, let created = Self.parseDay(day) else { throw MemoryStoreError.invalidDate }
             let relative = "journal/\(day).md"
             let text = frontmatter(id: relative, title: "日记 \(day)", tags: ["日记"], created: created, extra: []) + body
@@ -462,8 +533,16 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal {
+        try fileProposal(action: action, reason: reason, expectedClearGeneration: nil)
+    }
+
+    func submitProposal(action: MemoryProposalAction, reason: String, expectedClearGeneration: Int) async throws -> MemoryChangeProposal {
+        try fileProposal(action: action, reason: reason, expectedClearGeneration: expectedClearGeneration)
+    }
+
+    private func fileProposal(action: MemoryProposalAction, reason: String, expectedClearGeneration: Int?) throws -> MemoryChangeProposal {
         try withLock {
-            try enforceArmedGeneration()
+            try requireClearGeneration(expectedClearGeneration)
             let proposal = MemoryChangeProposal(
                 id: UUID().uuidString,
                 action: action,
@@ -555,13 +634,30 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return try body()
     }
 
-    private func enforceArmedGeneration() throws {
-        generationLock.lock()
-        let expected = armedClearGeneration
-        generationLock.unlock()
+    private func requireClearGeneration(_ expected: Int?) throws {
         guard let expected else { return }
         let current = try database.clearGeneration()
         if current != expected { throw MemoryStoreError.consolidationCleared }
+    }
+
+    /// 只有 memories/ 下、没有待审或失效标记的普通记忆卡可以原地更新。
+    private func isActiveOrdinaryMemoryCardLocked(_ relative: String) -> Bool {
+        let parts = relative.split(separator: "/").map(String.init)
+        guard parts.count == 3, parts[0] == "memories" else { return false }
+        guard ["preferences", "plans", "thoughts", "life"].contains(parts[1]) else { return false }
+        guard parts[2].hasSuffix(".md"), !relative.contains("..") else { return false }
+        if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { return false }
+        guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) else { return false }
+        guard let data = try? readNoFollow(relative),
+              let text = String(data: data, encoding: .utf8) else { return false }
+        let status = Self.frontmatterValue("proposal_status", in: text)
+        if status == "pending" || status == "rejected" { return false }
+        if let invalid = Self.frontmatterValue("invalid_at", in: text), !invalid.isEmpty { return false }
+        return true
+    }
+
+    func isActiveOrdinaryMemoryCard(_ id: String) async throws -> Bool {
+        try withLock { isActiveOrdinaryMemoryCardLocked(id) }
     }
 
     private func timestamp() throws -> Date {
@@ -771,6 +867,9 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
         guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) else {
             throw MemoryStoreError.documentNotFound
+        }
+        guard isActiveOrdinaryMemoryCardLocked(relative) else {
+            throw MemoryStoreError.pathEscape
         }
         let before = try readNoFollow(relative)
         guard let beforeText = String(data: before, encoding: .utf8) else { throw MemoryStoreError.invalidText }

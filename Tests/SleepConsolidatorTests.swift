@@ -803,6 +803,190 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertTrue(saved.contains("锁住"))
     }
 
+    func testPausedConsolidatorCannotWriteAfterAnotherInstanceRuns() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-old", text: "清空前的对话", at: when))
+        let oldPlan = """
+        {"summary": "清空前的旧摘要", "cards": [
+          {"category": "thoughts", "title": "旧卡", "body": "清空前的旧卡片", "confidence": 0.95}
+        ], "proposals": [], "journal": "清空前的旧日记"}
+        """
+        let hold = Hold()
+        let older = SleepConsolidator(
+            store: store,
+            client: ScriptedLLM { _ in oldPlan },
+            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
+            policy: policy(enabled: true, journal: true, localOnly: false),
+            conditions: FixedConsolidationCondition(ready: true)
+        )
+        older.onBeforeMutation = { await hold.wait() }
+        let paused = Task { try await older.runNow() }
+        for _ in 0..<50 where !hold.started {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(hold.started)
+        try await store.clearAllMemories()
+        let freshSession = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: freshSession, id: "u-new", text: "清空后的新对话", at: when))
+        let newer = consolidator(
+            store: store,
+            llm: ScriptedLLM { _ in #"{"summary":"清空后的新摘要","cards":[],"proposals":[],"journal":null}"# },
+            enabled: true,
+            ready: true
+        )
+        let finished = try await newer.runNow()
+        guard case .completed = finished else {
+            XCTFail("清空后的新整理应该能写完")
+            return
+        }
+        hold.open()
+        do {
+            _ = try await paused.value
+            XCTFail("清空前暂停的整理不该在新整理之后写回")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .consolidationCleared)
+        }
+        let core = try await store.coreMemoryMarkdown()
+        XCTAssertTrue(core.contains("清空后的新摘要"))
+        XCTAssertFalse(core.contains("清空前的旧摘要"))
+        let cards = try memoryFiles(under: "memories")
+        XCTAssertTrue(cards.isEmpty)
+        let journals = try journalFiles()
+        XCTAssertTrue(journals.isEmpty)
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(parked)
+    }
+
+    func testUpdatingANoteIsRejectedBeforeThePlanIsSaved() async throws {
+        let store = try makeStore()
+        let noteID = try await store.saveNote(MemoryNote(title: "记事", body: "笔记原文", tags: []))
+        XCTAssertTrue(noteID.hasPrefix("notes/"))
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-note", text: "不要改笔记", at: when))
+        let plan = """
+        {"summary": null, "cards": [
+          {"documentID": "\(noteID)", "category": "thoughts", "title": "改笔记", "body": "不该写进笔记", "confidence": 0.95}
+        ], "proposals": [], "journal": null}
+        """
+        let engine = consolidator(store: store, llm: ScriptedLLM { _ in plan }, enabled: true, ready: true)
+        do {
+            _ = try await engine.runNow()
+            XCTFail("指向笔记的更新应该在落盘前被拒绝")
+        } catch let error as SleepConsolidationError {
+            XCTAssertEqual(error, .malformedPlan)
+        }
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(parked)
+        let mark = try await store.distillationWatermark()
+        XCTAssertNil(mark)
+        let note = try await store.documentMarkdown(id: noteID)
+        XCTAssertTrue(note.contains("笔记原文"))
+        XCTAssertFalse(note.contains("不该写进笔记"))
+        do {
+            _ = try await store.applyHighConfidenceCard(
+                existingDocumentID: noteID,
+                category: "thoughts",
+                title: "改笔记",
+                body: "不该写进笔记"
+            )
+            XCTFail("直接更新笔记也应该被拒绝")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .pathEscape)
+        }
+        try await store.recordTurn(turn(session: session, id: "u-after-note", text: "后面的新对话", at: when.addingTimeInterval(2)))
+        let done = try await consolidator(
+            store: store,
+            llm: ScriptedLLM { _ in Self.quietPlan() },
+            enabled: true,
+            ready: true
+        ).runNow()
+        guard case .completed(let report) = done else {
+            XCTFail("拒绝笔记更新后，新对话应该还能整理")
+            return
+        }
+        XCTAssertEqual(report.watermarkMessageID, "u-after-note")
+        let kept = try await store.documentMarkdown(id: noteID)
+        XCTAssertTrue(kept.contains("笔记原文"))
+    }
+
+    func testHighConfidenceUpdateCannotPublishAPendingCandidate() async throws {
+        let store = try makeStore()
+        let ordinary = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "普通卡",
+            body: "普通可更新正文",
+            stableKey: String(repeating: "b", count: 64)
+        )
+        let candidate = try await store.stageReplacementCard(
+            category: "thoughts",
+            title: "待审候选",
+            body: "不该被搜到的候选正文",
+            stableKey: String(repeating: "a", count: 64)
+        )
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-candidate", text: "不要提前发布候选", at: when))
+        let plan = """
+        {"summary": null, "cards": [
+          {"documentID": "\(candidate)", "category": "thoughts", "title": "待审候选", "body": "偷偷改成可搜索", "confidence": 0.99}
+        ], "proposals": [], "journal": null}
+        """
+        let llm = ScriptedLLM { _ in plan }
+        let engine = consolidator(store: store, llm: llm, enabled: true, ready: true)
+        do {
+            _ = try await engine.runNow()
+            XCTFail("高把握更新待审候选应该被拒绝")
+        } catch let error as SleepConsolidationError {
+            XCTAssertEqual(error, .malformedPlan)
+        }
+        let prompt = llm.prompts.joined(separator: "\n")
+        XCTAssertTrue(prompt.contains(ordinary))
+        XCTAssertFalse(prompt.contains(candidate))
+        let hidden = try await store.search("不该被搜到的候选正文", limit: 5)
+        XCTAssertTrue(hidden.isEmpty)
+        let visible = try await store.search("普通可更新正文", limit: 3)
+        XCTAssertEqual(visible.map(\.documentID), [ordinary])
+        do {
+            _ = try await store.applyHighConfidenceCard(
+                existingDocumentID: candidate,
+                category: "thoughts",
+                title: "待审候选",
+                body: "偷偷改成可搜索"
+            )
+            XCTFail("直接重写待审候选也应该被拒绝")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .pathEscape)
+        }
+        try await store.rebuildIndex()
+        let after = try await store.search("不该被搜到的候选正文", limit: 5)
+        XCTAssertTrue(after.isEmpty)
+        let stillOrdinary = try await store.search("普通可更新正文", limit: 3)
+        XCTAssertEqual(stillOrdinary.map(\.documentID), [ordinary])
+        let text = try String(contentsOf: memoryURL().appendingPathComponent(candidate), encoding: .utf8)
+        XCTAssertTrue(text.contains("proposal_status"))
+        XCTAssertTrue(text.contains("pending"))
+        XCTAssertTrue(text.contains("invalid_at"))
+        XCTAssertFalse(text.contains("偷偷改成可搜索"))
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(parked)
+        try await store.recordTurn(turn(session: session, id: "u-after-candidate", text: "候选被拒后继续聊", at: when.addingTimeInterval(2)))
+        let done = try await consolidator(
+            store: store,
+            llm: ScriptedLLM { _ in Self.quietPlan() },
+            enabled: true,
+            ready: true
+        ).runNow()
+        guard case .completed(let report) = done else {
+            XCTFail("拒绝候选更新后，新对话应该还能整理")
+            return
+        }
+        XCTAssertEqual(report.watermarkMessageID, "u-after-candidate")
+    }
+
     func testClearAllMemoriesDropsThePendingPlanAndStopsAnInFlightWrite() async throws {
         let store = try makeStore()
         let when = stamp()

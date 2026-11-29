@@ -148,6 +148,148 @@ final class PetPackLoaderTests: XCTestCase {
         }
     }
 
+    func testLooseFramesPlayFoldersAndDoNotMirrorRuns() throws {
+        try inTemporaryDirectory { directory in
+            let counts = [
+                "idle": 2, "walk_left": 2, "run_left": 1, "run_right": 1, "waving": 1,
+                "jumping": 1, "review": 1, "watch_tv": 1, "waiting": 1, "eat": 1,
+                "play_phone": 1, "failed": 2
+            ]
+            var states: [String: Any] = [:]
+            for (offset, entry) in counts.sorted(by: { $0.key < $1.key }).enumerated() {
+                let folder = directory.appendingPathComponent("frames/\(entry.key)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for number in 1...entry.value {
+                    try png(width: 4, height: 4, at: folder.appendingPathComponent(String(format: "%02d.png", number))) { image in
+                        image.setFillColor(red: CGFloat(offset + 1) / 20, green: CGFloat(number) / 5, blue: 0.3, alpha: 1)
+                        image.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+                    }
+                }
+                states[entry.key] = [
+                    "dir": "frames/\(entry.key)", "frames": entry.value, "fps": 8,
+                    "loop": entry.key != "failed"
+                ]
+            }
+            try json([
+                "schemaVersion": "1.0", "id": "loose-fox", "name": "Loose Fox",
+                "frameSize": [4, 4], "baselineRatio": 0.88, "states": states
+            ], at: directory.appendingPathComponent("pet.json"))
+
+            let pack = try PetPackLoader.load(directory: directory)
+            XCTAssertEqual(pack.id, "loose-fox")
+            XCTAssertEqual(pack.name, "Loose Fox")
+            XCTAssertNil(pack.atlas)
+            XCTAssertFalse(pack.usesSpriteDirections)
+            XCTAssertEqual(pack.frameWidth, 4)
+            XCTAssertEqual(pack.frameHeight, 4)
+            XCTAssertEqual(pack.anchor.x, 0.5, accuracy: 0.001)
+            XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
+            XCTAssertEqual(pack.looseFrames.count, 15)
+            XCTAssertEqual(pack.clips[.idle]?.loop.count, 2)
+            XCTAssertEqual(pack.clips[.idle]?.frameDuration, .milliseconds(125))
+            XCTAssertEqual(pack.clip(.walk, facingRight: false).clip.loop, pack.stateClips["walk_left"]?.loop)
+            XCTAssertFalse(pack.clip(.walk, facingRight: false).flipped)
+            XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
+            XCTAssertNotEqual(pack.clip(.walk, facingRight: true).clip.loop, pack.standardClips[.runningRight]?.loop)
+            XCTAssertNotEqual(pack.standardClips[.runningLeft]?.loop, pack.standardClips[.runningRight]?.loop)
+            XCTAssertEqual(pack.clips[.talk]?.loop, pack.stateClips["waving"]?.loop)
+            XCTAssertEqual(pack.clips[.media]?.loop, pack.stateClips["watch_tv"]?.loop)
+            XCTAssertEqual(pack.clips[.work]?.loop, pack.stateClips["review"]?.loop)
+            XCTAssertEqual(pack.clips[.drag]?.loop, pack.stateClips["jumping"]?.loop)
+            XCTAssertEqual(pack.clips[.sidePeek]?.loop, pack.stateClips["waiting"]?.loop)
+            XCTAssertTrue(pack.clip(.sidePeek, facingRight: true).flipped)
+            XCTAssertEqual(pack.clip(.media, facingRight: false, reaction: .waiting).clip.loop,
+                           pack.stateClips["waiting"]?.loop)
+            XCTAssertEqual(pack.stateClips["failed"]?.start.count, 1)
+            XCTAssertEqual(pack.stateClips["failed"]?.loop.count, 1)
+            XCTAssertEqual(pack.stateClips["eat"]?.loop.count, 1)
+            XCTAssertEqual(pack.stateClips["play_phone"]?.loop.count, 1)
+            XCTAssertNotNil(pack.frame(0))
+            XCTAssertNil(pack.frame(15))
+        }
+    }
+
+    func testLooseFramesRejectEscapeSymlinkBlankIdleAndBadCounts() throws {
+        try inTemporaryDirectory { directory in
+            func write(_ states: [String: Any]) throws {
+                try json(["id": "bad", "name": "Bad", "states": states],
+                         at: directory.appendingPathComponent("pet.json"))
+            }
+            try write(["idle": ["dir": "../outside", "frames": 1, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .unsafePath("../outside/01.png"))
+            }
+            try write(["idle": ["dir": "frames/idle", "frames": 65, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .invalidFrames("idle"))
+            }
+            try write(["walk": ["dir": "frames/walk", "frames": 1, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .missingIdle)
+            }
+
+            let idle = directory.appendingPathComponent("frames/idle")
+            try FileManager.default.createDirectory(at: idle, withIntermediateDirectories: true)
+            try png(width: 4, height: 4, at: idle.appendingPathComponent("01.png")) { image in
+                image.clear(CGRect(x: 0, y: 0, width: 4, height: 4))
+            }
+            try write(["idle": ["dir": "frames/idle", "frames": 1, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .missingIdle)
+            }
+
+            try png(width: 4, height: 4, at: idle.appendingPathComponent("01.png"))
+            try write(["idle": ["dir": "frames/idle", "frames": 2, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .missing("frames/idle/02.png"))
+            }
+
+            try png(width: 2, height: 2, at: idle.appendingPathComponent("02.png"))
+            try write([
+                "idle": ["dir": "frames/idle", "frames": 2, "fps": 8, "frameSize": [4, 4]]
+            ])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .invalidFrames("idle"))
+            }
+
+            let outside = directory.appendingPathComponent("outside.png")
+            try png(width: 4, height: 4, at: outside)
+            try FileManager.default.removeItem(at: idle.appendingPathComponent("01.png"))
+            try FileManager.default.createSymbolicLink(at: idle.appendingPathComponent("01.png"),
+                                                       withDestinationURL: outside)
+            try write(["idle": ["dir": "frames/idle", "frames": 1, "fps": 8]])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .unsafePath("frames/idle/01.png"))
+            }
+        }
+    }
+
+    func testBocchiGuitarPackLoadsEveryLooseStateWhenPresent() throws {
+        let directory = URL(fileURLWithPath: "/Users/fx/Desktop/bocchi-guitar-v2")
+        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("pet.json").path) else {
+            throw XCTSkip("桌面上没有 bocchi-guitar-v2")
+        }
+        let pack = try PetPackLoader.load(directory: directory)
+        XCTAssertEqual(pack.id, "bocchi-guitar-v2")
+        XCTAssertEqual(pack.looseFrames.count, 13 * 24)
+        XCTAssertEqual(pack.frameWidth, 256)
+        XCTAssertEqual(pack.frameHeight, 256)
+        XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
+        XCTAssertEqual(pack.stateClips.count, 13)
+        for name in ["idle", "walk_left", "run_left", "run_right", "waving", "eat", "play_phone"] {
+            let clip = try XCTUnwrap(pack.stateClips[name], name)
+            XCTAssertEqual(clip.loop.count, 24, name)
+            XCTAssertEqual(clip.frameDuration, .milliseconds(125), name)
+        }
+        XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
+        XCTAssertFalse(pack.clip(.walk, facingRight: false).flipped)
+        XCTAssertNotEqual(pack.clip(.walk, facingRight: false).clip.loop, pack.standardClips[.runningLeft]?.loop)
+        XCTAssertNotEqual(pack.clip(.walk, facingRight: true).clip.loop, pack.standardClips[.runningRight]?.loop)
+        XCTAssertEqual(pack.clips[.sidePeek]?.loop, pack.stateClips["waiting"]?.loop)
+        XCTAssertNotNil(pack.frame(0))
+        XCTAssertNil(pack.frame(13 * 24))
+    }
+
     @MainActor
     func testImportRemembersFolderAndInvalidReplacementRestoresBuiltInFox() throws {
         try inTemporaryDirectory { directory in

@@ -88,7 +88,8 @@ final class PixelSpriteLayerView: NSView {
         if index == 0, let first = prefix.first { display(first) }
         playback = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(140)) }
+                let interval = self?.selection?.clip.frameDuration ?? .milliseconds(140)
+                do { try await Task.sleep(for: interval) }
                 catch { return }
                 self?.step()
             }

@@ -377,7 +377,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         settings.persistSleepOptions()
         XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepLocalOnly), true)
         XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepJournal), true)
-        settings.runSleepNow()
+        await settings.runSleepNow()
         XCTAssertEqual(ran, 1)
         let report = DiagnosticReport.make(
             microphone: .authorized, speech: .denied, route: .blocked(.permission),
@@ -913,6 +913,158 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(kept.contains("不该覆盖"))
     }
 
+    @MainActor
+    func testManualConsolidationUsesTheConfiguredLocalModelAndThenFindsNothingNew() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-wire-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let traffic = RequestLog()
+        let plan = #"{"summary":"今天记得想出门","cards":[{"category":"plans","title":"周末出门","body":"想出门走走","confidence":0.95}],"proposals":[],"journal":"记下了出门的打算"}"#
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
+            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
+            keys: InMemoryAPIKeyStore(),
+            defaults: defaults,
+            transport: traffic.transport(body: plan),
+            startWatcher: false
+        )
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await container.memory.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        let spoken = "周末想去散步"
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: session,
+            user: ConversationMessage(id: "u-wire", text: spoken, timestamp: when),
+            assistant: ConversationMessage(id: "a-wire", text: "好", timestamp: when.addingTimeInterval(1))
+        ))
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let wired = experience.connect(container)
+        await experience.refreshSleepHint()
+        XCTAssertTrue(wired.settings.sleepHint.contains("1 轮"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("Token"))
+        XCTAssertTrue(wired.settings.privacyNotice.contains("Token"))
+        let hostPrivacy = UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepPrivacy)
+        let hostEnabled = UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepEnabled)
+        wired.settings.acknowledgePrivacyAndEnable()
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepPrivacy), hostPrivacy)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepEnabled), hostEnabled)
+        XCTAssertTrue(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        wired.settings.models.apply(preset: .openAI)
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 0)
+        XCTAssertTrue(wired.settings.sleepHint.contains("没有发送"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+        let blocked = try await container.memory.search("周末出门", limit: 5)
+        XCTAssertTrue(blocked.isEmpty)
+
+        wired.settings.models.apply(preset: .ollama)
+        wired.settings.models.modelName = "pixel-pet-local"
+        wired.settings.writeDailyJournal = true
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertEqual(traffic.hosts, ["127.0.0.1"])
+        let body = try XCTUnwrap(traffic.bodies.first)
+        let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
+        XCTAssertTrue(posted.contains("pixel-pet-local"))
+        XCTAssertFalse(posted.contains("sk-"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("写入 1 张记忆卡"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("0 条待确认"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("写了一篇短日记"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+        let found = try await container.memory.search("周末出门", limit: 5)
+        XCTAssertEqual(found.count, 1)
+        XCTAssertFalse(wired.memory.changes.isEmpty)
+        XCTAssertTrue(wired.memory.proposals.isEmpty)
+
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertTrue(wired.settings.sleepHint.contains("没有新的对话"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+    }
+
+    @MainActor
+    func testSecondConsolidationWhileTheFirstIsRunningStaysBusy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-busy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let traffic = HoldingTransport()
+        let plan = #"{"summary":null,"cards":[],"proposals":[],"journal":null}"#
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
+            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
+            keys: InMemoryAPIKeyStore(),
+            defaults: defaults,
+            transport: traffic.transport(body: plan),
+            startWatcher: false
+        )
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await container.memory.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: session,
+            user: ConversationMessage(id: "u-busy", text: "先等一下", timestamp: when),
+            assistant: ConversationMessage(id: "a-busy", text: "好", timestamp: when.addingTimeInterval(1))
+        ))
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let wired = experience.connect(container)
+        wired.settings.acknowledgePrivacyAndEnable()
+        wired.settings.models.apply(preset: .ollama)
+        let first = Task { await wired.settings.runSleepNow() }
+        var spins = 0
+        while !traffic.waiting && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(traffic.waiting)
+        XCTAssertTrue(wired.settings.consolidating)
+        XCTAssertEqual(traffic.calls, 1)
+        let second = try await container.consolidateNow(enabled: true, localOnly: true, journal: false)
+        XCTAssertEqual(second, .busy)
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(wired.settings.sleepHint, "正在整理，请稍等。")
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertTrue(wired.settings.consolidating)
+        traffic.release()
+        await first.value
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertFalse(wired.settings.consolidating)
+    }
+
+    @MainActor
+    func testWiredCoreSaveConflictsInsideTheStoreLock() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-core-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
+            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
+            keys: InMemoryAPIKeyStore(),
+            defaults: defaults,
+            startWatcher: false
+        )
+        let pinned = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
+        let original = "前言\n\(pinned)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
+        try await container.memory.updateCoreMemoryByUser(original)
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let book = experience.connect(container).memory
+        await book.openCore()
+        book.summaryText = "不该覆盖"
+        let external = original + "外部\n"
+        try await container.memory.updateCoreMemoryByUser(external)
+        await book.save()
+        XCTAssertTrue(book.status.contains("没有覆盖"))
+        let kept = try await container.memory.coreMemoryMarkdown()
+        XCTAssertEqual(kept, external)
+        XCTAssertFalse(kept.contains("不该覆盖"))
+    }
+
     private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             continuation.yield(Data(text.utf8))
@@ -1120,6 +1272,57 @@ private final class FakeRecognizer: SpeechToTextProvider {
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+private final class HoldingTransport: @unchecked Sendable {
+    private(set) var calls = 0
+    private(set) var waiting = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    func transport(body: String) -> LLMTransport {
+        LLMTransport { _ in
+            self.calls += 1
+            await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
+                self.gate = gate
+                self.waiting = true
+            }
+            let escaped = body
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
+            return LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                continuation.yield(Data(payload.utf8))
+                continuation.finish()
+            })
+        }
+    }
+
+    func release() {
+        gate?.resume()
+        gate = nil
+    }
+}
+
+private final class RequestLog: @unchecked Sendable {
+    private(set) var calls = 0
+    private(set) var hosts: [String] = []
+    private(set) var bodies: [Data] = []
+
+    func transport(body: String) -> LLMTransport {
+        LLMTransport { request in
+            self.calls += 1
+            self.hosts.append(request.url?.host ?? "")
+            self.bodies.append(request.httpBody ?? Data())
+            let escaped = body
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
+            return LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                continuation.yield(Data(payload.utf8))
+                continuation.finish()
+            })
         }
     }
 }

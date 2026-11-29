@@ -44,6 +44,12 @@ final class M0DesktopVoiceController {
         self?.inputStatus = "已提交 \(text.count) 个字符"
     }
     private let hotkeys = HotkeyManager()
+    private let sharedHotkeys: HotkeyHub?
+    private var diagnosticListener: UUID?
+
+    init(sharedHotkeys: HotkeyHub? = nil) {
+        self.sharedHotkeys = sharedHotkeys
+    }
     private var presses = 0
     private var releases = 0
     private var textPresses = 0
@@ -90,6 +96,25 @@ final class M0DesktopVoiceController {
     }
 
     func toggleHotkeys() {
+        if let sharedHotkeys {
+            if let diagnosticListener {
+                sharedHotkeys.removeListener(diagnosticListener)
+                self.diagnosticListener = nil
+                hotkeysEnabled = false
+                hotkeyStatus = "诊断计数已停止 · 正式快捷键仍为：\(sharedHotkeys.statusText)"
+                return
+            }
+            presses = 0
+            releases = 0
+            textPresses = 0
+            duplicateStatus = "与正式快捷键共用同一次注册"
+            diagnosticListener = sharedHotkeys.addListener { [weak self] shortcut, edge in
+                self?.handle(shortcut, edge)
+            }
+            hotkeysEnabled = true
+            hotkeyStatus = "正在计数正式快捷键 · \(sharedHotkeys.statusText)"
+            return
+        }
         if hotkeysEnabled {
             hotkeys.unregister()
             hotkeysEnabled = false

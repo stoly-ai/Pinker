@@ -1,11 +1,19 @@
 import AppKit
 
+final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    private let input = HUDInputView(frame: NSRect(x: 12, y: 12, width: 336, height: 34))
+    private let input = HUDInputView(frame: NSRect(x: 12, y: 12, width: 276, height: 34))
+    private let instructions = NSTextField(labelWithString: "中文输入法验证 · Return 提交 · Esc 关闭")
+    private let reply = NSTextField(wrappingLabelWithString: "")
+    private let cancel = FirstMouseButton(title: "停止", target: nil, action: nil)
     private let onSubmit: (String) -> Void
+    var onCancel: (() -> Void)?
 
     init(onSubmit: @escaping (String) -> Void) {
         self.onSubmit = onSubmit
@@ -20,8 +28,6 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         isFloatingPanel = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-        let instructions = NSTextField(labelWithString: "中文输入法验证 · Return 提交 · Esc 关闭")
         instructions.frame = NSRect(x: 12, y: 54, width: 336, height: 18)
         instructions.textColor = .secondaryLabelColor
         input.setAccessibilityLabel("PixelPet 快捷输入")
@@ -29,25 +35,46 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         input.font = .systemFont(ofSize: 16)
         input.textContainerInset = NSSize(width: 6, height: 6)
         input.delegate = self
+        reply.frame = NSRect(x: 12, y: 54, width: 270, height: 18)
+        reply.isHidden = true
+        reply.maximumNumberOfLines = 6
+        cancel.frame = NSRect(x: 292, y: 50, width: 56, height: 24)
+        cancel.target = self
+        cancel.action = #selector(cancelClicked)
+        cancel.isHidden = true
         contentView?.addSubview(instructions)
+        contentView?.addSubview(reply)
+        contentView?.addSubview(cancel)
         contentView?.addSubview(input)
     }
 
     func present(above overlay: PetOverlayPanel) {
-        if overlay.isVisible, let screen = overlay.screen {
-            let bounds = screen.visibleFrame
-            let x = max(bounds.minX, min(overlay.frame.midX - frame.width / 2, bounds.maxX - frame.width))
-            let y = overlay.frame.maxY + 8
-            setFrameOrigin(NSPoint(x: x, y: min(y, bounds.maxY - frame.height)))
-        } else {
-            center()
-        }
+        input.isHidden = false
+        instructions.isHidden = false
+        place(above: overlay, height: 80)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(input)
     }
 
+    func presentReply(above overlay: PetOverlayPanel) {
+        input.isHidden = true
+        instructions.isHidden = true
+        reply.isHidden = false
+        cancel.isHidden = false
+        place(above: overlay, height: max(80, reply.frame.height + 48))
+        orderFrontRegardless()
+    }
+
+    func setReply(_ text: String) {
+        reply.stringValue = text
+        reply.isHidden = text.isEmpty
+        cancel.isHidden = text.isEmpty
+        let bounds = NSRect(x: 0, y: 0, width: 270, height: 1_000)
+        let height = min(120, max(18, reply.cell?.cellSize(forBounds: bounds).height ?? 18))
+        reply.frame = NSRect(x: 12, y: 40, width: 270, height: height)
+    }
+
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        // Let the native text system handle keys for an active IME composition.
         guard !textView.hasMarkedText() else { return false }
         switch commandSelector {
         case #selector(NSResponder.insertNewline(_:)):
@@ -68,6 +95,25 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         input.unmarkText()
         input.string = ""
         orderOut(nil)
+    }
+
+    @objc private func cancelClicked() {
+        onCancel?()
+        dismiss()
+    }
+
+    private func place(above overlay: PetOverlayPanel, height: CGFloat) {
+        var frame = frame
+        frame.size = NSSize(width: 360, height: height)
+        setFrame(frame, display: true)
+        if overlay.isVisible, let screen = overlay.screen {
+            let bounds = screen.visibleFrame
+            let x = max(bounds.minX, min(overlay.frame.midX - frame.width / 2, bounds.maxX - frame.width))
+            let y = overlay.frame.maxY + 8
+            setFrameOrigin(NSPoint(x: x, y: min(y, bounds.maxY - height)))
+        } else {
+            center()
+        }
     }
 }
 

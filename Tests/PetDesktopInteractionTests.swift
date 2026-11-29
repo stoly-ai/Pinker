@@ -212,6 +212,8 @@ final class PetDesktopInteractionTests: XCTestCase {
         try await waitUntil(originOf: desktop, equals: secondStop)
         XCTAssertEqual(overlay.frame.origin.x, secondStop.x, accuracy: 1)
         XCTAssertNotEqual(overlay.frame.origin.x, firstStop.x, accuracy: 1)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "waving")
+        XCTAssertEqual(desktop.summonWaveCountForTests, 1)
     }
 
     @MainActor
@@ -233,6 +235,8 @@ final class PetDesktopInteractionTests: XCTestCase {
         try await waitUntil(originOf: desktop, equals: stop)
         XCTAssertEqual(overlay.frame.origin.x, stop.x, accuracy: 1)
         XCTAssertGreaterThan(overlay.frame.origin.x, start.x - 16)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "waving")
+        XCTAssertEqual(desktop.summonWaveCountForTests, 1)
     }
 
     @MainActor

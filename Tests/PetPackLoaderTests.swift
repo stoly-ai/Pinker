@@ -234,6 +234,28 @@ final class PetPackLoaderTests: XCTestCase {
         }
     }
 
+    func testDecodedBytesPerPixelChargesSixteenBitAsEightBytes() {
+        XCTAssertEqual(PetPackLoader.decodedBytesPerPixel(depth: 8, bitsPerPixel: 32), 4)
+        XCTAssertEqual(PetPackLoader.decodedBytesPerPixel(depth: 16, bitsPerPixel: 64), 8)
+        XCTAssertEqual(PetPackLoader.decodedBytesPerPixel(depth: 16, bitsPerPixel: nil), 8)
+    }
+
+    func testLooseFramesRejectSixteenBitByteBudgetBeforeDecode() throws {
+        try inTemporaryDirectory { directory in
+            let idle = directory.appendingPathComponent("frames/idle")
+            try FileManager.default.createDirectory(at: idle, withIntermediateDirectories: true)
+            try png(width: 4096, height: 4096, bitsPerComponent: 16, at: idle.appendingPathComponent("01.png"))
+            try png(width: 4096, height: 4096, bitsPerComponent: 16, at: idle.appendingPathComponent("02.png"))
+            try json([
+                "id": "bad", "name": "Bad",
+                "states": ["idle": ["dir": "frames/idle", "frames": 2, "fps": 8]]
+            ], at: directory.appendingPathComponent("pet.json"))
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
+            }
+        }
+    }
+
     func testLooseFramesWithoutDeclaredSizeRejectPixelBudgetBeforeDecode() throws {
         try inTemporaryDirectory { directory in
             let idle = directory.appendingPathComponent("frames/idle")
@@ -432,11 +454,17 @@ final class PetPackLoaderTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: value).write(to: url)
     }
 
-    private func png(width: Int, height: Int, at url: URL, draw: ((CGContext) -> Void)? = nil) throws {
+    private func png(width: Int, height: Int, bitsPerComponent: Int = 8, at url: URL,
+                     draw: ((CGContext) -> Void)? = nil) throws {
+        let bytesPerPixel = bitsPerComponent == 16 ? 8 : 4
+        let bitmap: UInt32 = bitsPerComponent == 16
+            ? CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            : CGImageAlphaInfo.premultipliedLast.rawValue
         let image = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
-                                           bitsPerComponent: 8, bytesPerRow: 0,
+                                           bitsPerComponent: bitsPerComponent,
+                                           bytesPerRow: width * bytesPerPixel,
                                            space: CGColorSpaceCreateDeviceRGB(),
-                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                                           bitmapInfo: bitmap))
         image.setFillColor(red: 1, green: 0.4, blue: 0.1, alpha: 1)
         if let draw { draw(image) }
         else { image.fill(CGRect(x: 0, y: 0, width: width, height: height)) }

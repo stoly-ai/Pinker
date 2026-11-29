@@ -16,18 +16,23 @@ final class AppContainer {
     let runtimeDirectory: URL
     let memory: MarkdownMemoryStore
     let settings: ModelSettingsModel
-    private let transport: LLMTransport
+    let defaults: UserDefaults
+    /// 测试注入的传输。生产路径保持 nil，本机整理才走带跳转拦截的会话。
+    private let customTransport: LLMTransport?
     private var orchestrator: ChatOrchestrator
+    private var consolidating = false
 
     init(memoryDirectory: URL, runtimeDirectory: URL, keys: any APIKeyStoreProtocol,
-         defaults: UserDefaults = .standard, transport: LLMTransport = .urlSession(), startWatcher: Bool = true) throws {
+         defaults: UserDefaults = .standard, transport: LLMTransport? = nil, startWatcher: Bool = true) throws {
         self.memoryDirectory = memoryDirectory
         self.runtimeDirectory = runtimeDirectory
-        self.transport = transport
+        self.defaults = defaults
+        self.customTransport = transport
+        let clientTransport = transport ?? .urlSession()
         memory = try MarkdownMemoryStore(memoryDirectory: memoryDirectory, runtimeDirectory: runtimeDirectory)
-        settings = ModelSettingsModel(keys: keys, defaults: defaults, transport: transport)
+        settings = ModelSettingsModel(keys: keys, defaults: defaults, transport: clientTransport)
         orchestrator = ChatOrchestrator(
-            llm: LLMClient(configuration: try settings.configuration(), transport: transport),
+            llm: LLMClient(configuration: try settings.configuration(), transport: clientTransport),
             router: IntentRouter(),
             memory: memory
         )
@@ -50,7 +55,7 @@ final class AppContainer {
     func reloadModel() {
         guard let configuration = try? settings.configuration() else { return }
         orchestrator = ChatOrchestrator(
-            llm: LLMClient(configuration: configuration, transport: transport),
+            llm: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
             router: IntentRouter(),
             memory: memory
         )
@@ -73,7 +78,10 @@ final class AppContainer {
     }
 
     func consolidateNow(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationResult {
-        try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
+        if consolidating { return .busy }
+        consolidating = true
+        defer { consolidating = false }
+        return try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
     }
 
     private func makeConsolidator(enabled: Bool, localOnly: Bool, journal: Bool) throws -> SleepConsolidator {
@@ -88,10 +96,10 @@ final class AppContainer {
         )
         return SleepConsolidator(
             store: memory,
-            client: LLMClient(configuration: configuration, transport: transport),
+            client: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
             endpoint: configuration.baseURL,
             policy: policy,
-            localTransport: transport
+            localTransport: customTransport
         )
     }
 }

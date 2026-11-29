@@ -10,6 +10,7 @@ final class SettingsModel {
     var writeDailyJournal: Bool
     var showPrivacyNotice = false
     var sleepHint = ""
+    var consolidating = false
     var diagnostics: DiagnosticReport
     var petName: () -> String
     var loginEnabled: () -> Bool
@@ -100,7 +101,7 @@ struct SettingsToolsView: View {
                 Toggle("生成桌宠每日简短日记", isOn: $model.writeDailyJournal)
                     .onChange(of: model.writeDailyJournal) { _, _ in model.persistSleepOptions() }
                 Button("现在整理") { Task { await model.runSleepNow() } }
-                    .disabled(!model.sleepEnabled)
+                    .disabled(!model.sleepEnabled || model.consolidating)
                 Text(model.sleepHint.isEmpty ? "空闲且插电时才会自动整理。" : model.sleepHint)
                     .font(.caption)
             }

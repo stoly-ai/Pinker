@@ -159,6 +159,7 @@ final class ChatExperience {
         memory.reveal = { NSWorkspace.shared.open($0) }
         let settings = SettingsModel(
             models: container.settings,
+            defaults: container.defaults,
             petName: { [weak self] in self?.desktop.petName ?? "" },
             loginEnabled: { [weak self] in self?.desktop.loginEnabled ?? false },
             setLoginEnabled: { [weak self] in self?.desktop.setLoginEnabled($0) },
@@ -199,6 +200,14 @@ final class ChatExperience {
 
     private func consolidateNow() async {
         guard let container, let settingsModel else { return }
+        if settingsModel.consolidating {
+            let text = Self.sleepMessage(.busy)
+            settingsModel.sleepHint = text
+            showReply(text)
+            return
+        }
+        settingsModel.consolidating = true
+        defer { settingsModel.consolidating = false }
         await refreshSleepHint()
         do {
             let result = try await container.consolidateNow(

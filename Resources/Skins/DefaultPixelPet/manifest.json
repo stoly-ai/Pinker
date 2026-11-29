@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "id": "default-pixel-fox",
+  "displayName": "绿围巾小狐狸",
+  "description": "PixelPet 原创像素小狐狸，参照本项目自有 M0 原型绘制。",
+  "license": "CC0-1.0",
+  "spritesheetPath": "spritesheet.png",
+  "grid": {
+    "columns": 8,
+    "rows": 7
+  },
+  "anchor": {
+    "x": 0.5,
+    "y": 0.90625
+  },
+  "flipHorizontal": true,
+  "animations": {
+    "idle": {
+      "loop": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    },
+    "walk": {
+      "loop": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ]
+    },
+    "work": {
+      "loop": [
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ]
+    },
+    "media": {
+      "loop": [
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ]
+    },
+    "talk": {
+      "loop": [
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
+      ]
+    },
+    "drag": {
+      "start": [
+        40,
+        41
+      ],
+      "loop": [
+        42,
+        43,
+        44,
+        45
+      ],
+      "end": [
+        46,
+        47
+      ]
+    },
+    "side_peek": {
+      "start": [
+        48,
+        49
+      ],
+      "loop": [
+        50,
+        51,
+        52,
+        53
+      ],
+      "end": [
+        54,
+        55
+      ]
+    }
+  },
+  "fallbacks": {}
+}

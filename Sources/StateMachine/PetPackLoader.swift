@@ -1,0 +1,342 @@
+import Darwin
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+enum PetAction: String, CaseIterable, Codable {
+    case idle, walk, work, media, talk, drag
+    case sidePeek = "side_peek"
+}
+
+enum PetStandardAction: String, CaseIterable {
+    case idle
+    case runningRight = "running-right"
+    case runningLeft = "running-left"
+    case waving, jumping, failed, waiting, running, review
+}
+
+struct PetClip: Equatable {
+    var start: [Int] = []
+    var loop: [Int]
+    var end: [Int] = []
+}
+
+struct PetPack {
+    let name: String
+    let id: String
+    let license: String?
+    let atlas: CGImage
+    let columns: Int
+    let rows: Int
+    /// Normalized frame coordinate, measured from the top left.
+    let anchor: CGPoint
+    let flipHorizontal: Bool
+    let clips: [PetAction: PetClip]
+    let standardClips: [PetStandardAction: PetClip]
+
+    var frameWidth: Int { atlas.width / columns }
+    var frameHeight: Int { atlas.height / rows }
+
+    func frame(_ index: Int) -> CGImage? {
+        guard (0..<(columns * rows)).contains(index) else { return nil }
+        return atlas.cropping(to: CGRect(
+            x: (index % columns) * frameWidth, y: (index / columns) * frameHeight,
+            width: frameWidth, height: frameHeight
+        ))
+    }
+
+    func clip(_ action: PetAction, facingRight: Bool, reaction: PetStandardAction? = nil)
+        -> (clip: PetClip, flipped: Bool) {
+        if let reaction, let clip = standardClips[reaction] {
+            return (clip, false)
+        }
+        if action == .walk, !standardClips.isEmpty {
+            let direction: PetStandardAction = facingRight ? .runningRight : .runningLeft
+            let opposite: PetStandardAction = facingRight ? .runningLeft : .runningRight
+            if let clip = standardClips[direction] { return (clip, false) }
+            if let clip = standardClips[opposite] { return (clip, true) }
+        }
+        // Native walk and peek art faces left. Flip only for directional actions.
+        let directional = action == .walk || action == .sidePeek
+        return (clips[action] ?? clips[.idle] ?? PetClip(loop: []),
+                (directional && facingRight && flipHorizontal))
+    }
+}
+
+enum PetPackLoader {
+    static let maximumDimension = 4096
+    static let maximumFrames = 128
+    private static let maximumImageBytes = 24 * 1024 * 1024
+    private static let maximumManifestBytes = 64 * 1024
+
+    enum Error: LocalizedError, Equatable {
+        case missing(String), unsafePath(String), tooLarge(String)
+        case invalidManifest(String), invalidImage(String), invalidGrid, missingIdle
+        case invalidFrames(String), invalidFallback(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missing(let item): "宠物包缺少或无法读取「\(item)」。"
+            case .unsafePath(let item): "宠物包包含不安全的文件路径「\(item)」。"
+            case .tooLarge(let item): "宠物包文件或图像超过大小限制「\(item)」。"
+            case .invalidManifest(let reason): "宠物包声明无效：\(reason)。"
+            case .invalidImage(let item): "无法解码单帧 PNG 或 WebP 精灵图「\(item)」。"
+            case .invalidGrid: "精灵图网格无效或超过 \(PetPackLoader.maximumFrames) 帧。"
+            case .missingIdle: "宠物包必须包含至少一张可用的待机帧。"
+            case .invalidFrames(let action): "动作「\(action)」的帧索引或总数无效。"
+            case .invalidFallback(let action): "动作「\(action)」的回退无效或形成循环。"
+            }
+        }
+    }
+
+    private struct Native: Decodable {
+        struct Grid: Decodable { let columns: Int; let rows: Int }
+        struct Anchor: Decodable { let x: Double; let y: Double }
+        struct Animation: Decodable { let start: [Int]?; let loop: [Int]; let end: [Int]? }
+        let schemaVersion: Int
+        let id: String
+        let displayName: String
+        let license: String
+        let spritesheetPath: String
+        let grid: Grid
+        let anchor: Anchor
+        let flipHorizontal: Bool?
+        let animations: [String: Animation]
+        let fallbacks: [String: String]
+    }
+
+    private struct Standard: Decodable {
+        let id: String?
+        let slug: String?
+        let displayName: String?
+        let name: String?
+        let spritesheetPath: String?
+        let spriteVersionNumber: Int?
+    }
+
+    static func bundled(in bundle: Bundle = .main) throws -> PetPack {
+        guard let root = bundle.resourceURL?.appendingPathComponent("Skins/DefaultPixelPet") else {
+            throw Error.missing("DefaultPixelPet")
+        }
+        return try load(directory: root)
+    }
+
+    static func load(directory: URL) throws -> PetPack {
+        guard directory.isFileURL else { throw Error.unsafePath(directory.absoluteString) }
+        let root = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard root >= 0 else { throw Error.missing(directory.lastPathComponent) }
+        defer { close(root) }
+
+        if let data = try read("manifest.json", root: root, limit: maximumManifestBytes, optional: true) {
+            return try loadNative(decode(Native.self, from: data, file: "manifest.json"), root: root)
+        }
+        guard let data = try read("pet.json", root: root, limit: maximumManifestBytes) else {
+            throw Error.missing("pet.json")
+        }
+        return try loadStandard(decode(Standard.self, from: data, file: "pet.json"), root: root)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from data: Data, file: String) throws -> T {
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch { throw Error.invalidManifest(file) }
+    }
+
+    private static func loadNative(_ manifest: Native, root: Int32) throws -> PetPack {
+        guard manifest.schemaVersion == 1, let id = label(manifest.id),
+              let name = label(manifest.displayName), let license = label(manifest.license),
+              (0...1).contains(manifest.anchor.x), (0...1).contains(manifest.anchor.y) else {
+            throw Error.invalidManifest("schemaVersion、名称、许可或基线")
+        }
+        let columns = manifest.grid.columns
+        let rows = manifest.grid.rows
+        guard columns > 0, rows > 0, columns <= maximumFrames / rows else { throw Error.invalidGrid }
+        let frameCount = columns * rows
+        var clips: [PetAction: PetClip] = [:]
+        var totalFrames = 0
+        for (name, animation) in manifest.animations {
+            guard let action = PetAction(rawValue: name) else { throw Error.invalidFrames(name) }
+            let clip = PetClip(start: animation.start ?? [], loop: animation.loop, end: animation.end ?? [])
+            let frames = clip.start + clip.loop + clip.end
+            totalFrames += frames.count
+            guard !clip.loop.isEmpty, totalFrames <= maximumFrames,
+                  frames.allSatisfy({ (0..<frameCount).contains($0) }) else { throw Error.invalidFrames(name) }
+            clips[action] = clip
+        }
+        guard clips[.idle] != nil else { throw Error.missingIdle }
+        var fallbacks: [PetAction: PetAction] = [:]
+        for (key, value) in manifest.fallbacks {
+            guard let from = PetAction(rawValue: key), let to = PetAction(rawValue: value) else {
+                throw Error.invalidFallback(key)
+            }
+            fallbacks[from] = to
+        }
+        let declared = clips
+        for action in PetAction.allCases {
+            var target = action
+            var visited: Set<PetAction> = [action]
+            var resolved = declared[action]
+            while let next = fallbacks[target] {
+                guard visited.insert(next).inserted else { throw Error.invalidFallback(action.rawValue) }
+                target = next
+                resolved = resolved ?? declared[target]
+            }
+            clips[action] = resolved ?? declared[.idle]
+        }
+        guard let atlas = try image(manifest.spritesheetPath, root: root) else {
+            throw Error.missing(manifest.spritesheetPath)
+        }
+        guard atlas.width.isMultiple(of: columns), atlas.height.isMultiple(of: rows) else {
+            throw Error.invalidGrid
+        }
+        let pack = PetPack(name: name, id: id, license: license, atlas: atlas, columns: columns, rows: rows,
+                           anchor: CGPoint(x: manifest.anchor.x, y: manifest.anchor.y),
+                           flipHorizontal: manifest.flipHorizontal ?? false, clips: clips, standardClips: [:])
+        let idleFrames = declared[.idle]?.loop ?? []
+        guard idleFrames.contains(where: { pack.frame($0).map(hasVisiblePixels) == true }) else {
+            throw Error.missingIdle
+        }
+        return pack
+    }
+
+    private static func loadStandard(_ manifest: Standard, root: Int32) throws -> PetPack {
+        guard let id = label(manifest.id) ?? label(manifest.slug),
+              let name = label(manifest.displayName) ?? label(manifest.name) ?? label(id) else {
+            throw Error.invalidManifest("pet.json 缺少 id 或 slug")
+        }
+        let atlas: CGImage
+        if let path = manifest.spritesheetPath {
+            guard let declared = try image(path, root: root) else { throw Error.missing(path) }
+            atlas = declared
+        } else {
+            guard let discovered = try image("spritesheet.webp", root: root, optional: true)
+                ?? image("spritesheet.png", root: root, optional: true) else {
+                throw Error.missing("spritesheet.webp / spritesheet.png")
+            }
+            atlas = discovered
+        }
+
+        // Prefer canonical 192×208 cells. Also accept proportionally scaled atlases.
+        let rows: Int
+        switch (manifest.spriteVersionNumber, atlas.height) {
+        case (nil, 1872), (1, _): rows = 9
+        case (nil, 2288), (2, _): rows = 11
+        case (nil, _):
+            let candidates = [9, 11].filter { atlas.height.isMultiple(of: $0) }
+            guard candidates.count == 1 else { throw Error.invalidGrid }
+            rows = candidates[0]
+        default: throw Error.invalidManifest("spriteVersionNumber")
+        }
+        guard atlas.width.isMultiple(of: 8), atlas.height.isMultiple(of: rows) else {
+            throw Error.invalidGrid
+        }
+        let width = atlas.width / 8
+        let height = atlas.height / rows
+        // The standard reserves unused trailing cells, including the V2 neutral pose.
+        let usedColumns = [6, 8, 8, 4, 5, 8, 6, 6, 6]
+        var standard: [PetStandardAction: PetClip] = [:]
+        for (row, action) in PetStandardAction.allCases.enumerated() {
+            let populated = (0..<usedColumns[row]).compactMap { column -> Int? in
+                let rect = CGRect(x: column * width, y: row * height, width: width, height: height)
+                guard let frame = atlas.cropping(to: rect), hasVisiblePixels(frame) else { return nil }
+                return row * 8 + column
+            }
+            if !populated.isEmpty { standard[action] = PetClip(loop: populated) }
+        }
+        guard let idle = standard[.idle] else { throw Error.missingIdle }
+        let clips: [PetAction: PetClip] = [
+            .idle: idle, .walk: standard[.runningLeft] ?? standard[.runningRight] ?? idle,
+            .work: standard[.running] ?? standard[.review] ?? idle,
+            .media: standard[.waiting] ?? standard[.review] ?? idle,
+            .talk: standard[.waving] ?? standard[.waiting] ?? idle,
+            .drag: standard[.jumping] ?? standard[.failed] ?? idle,
+            .sidePeek: standard[.review] ?? standard[.waiting] ?? idle
+        ]
+        return PetPack(name: name, id: id, license: nil, atlas: atlas, columns: 8, rows: rows,
+                       anchor: CGPoint(x: 0.5, y: 1), flipHorizontal: false, clips: clips,
+                       standardClips: standard)
+    }
+
+    private static func label(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
+        return trimmed
+    }
+
+    private static func hasVisiblePixels(_ image: CGImage) -> Bool {
+        let layout = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: layout),
+              let data = context.data else { return false }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.clear(bounds)
+        context.draw(image, in: bounds)
+        let bytes = UnsafeRawBufferPointer(start: data, count: context.bytesPerRow * image.height)
+        for row in 0..<image.height {
+            let offset = row * context.bytesPerRow
+            for column in 0..<image.width where bytes[offset + column * 4 + 3] != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func image(_ path: String, root: Int32, optional: Bool = false) throws -> CGImage? {
+        guard let data = try read(path, root: root, limit: maximumImageBytes, optional: optional) else {
+            return nil
+        }
+        let ext = (path as NSString).pathExtension.lowercased()
+        let expected = ext == "png" ? UTType.png.identifier : ext == "webp" ? "org.webmproject.webp" : nil
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let expected, let source = CGImageSourceCreateWithData(data as CFData, options),
+              CGImageSourceGetType(source) as String? == expected, CGImageSourceGetCount(source) == 1,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else {
+            throw Error.invalidImage(path)
+        }
+        guard width <= maximumDimension, height <= maximumDimension else { throw Error.tooLarge(path) }
+        let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let atlas = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions),
+              atlas.width == width, atlas.height == height,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            throw Error.invalidImage(path)
+        }
+        return atlas
+    }
+
+    /// Open relative to an already-open directory. O_NOFOLLOW applies to every component,
+    /// so a path cannot escape even if a component is replaced while we read the pack.
+    private static func read(_ path: String, root: Int32, limit: Int, optional: Bool = false) throws -> Data? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard path.utf8.count <= 1024, !path.contains("\\"), !path.contains("\0"), !path.contains(":"),
+              !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw Error.unsafePath(path)
+        }
+        var parent = root
+        defer { if parent != root { close(parent) } }
+        for part in parts.dropLast() {
+            let next = openat(parent, String(part), O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+            guard next >= 0 else { throw Error.unsafePath(path) }
+            if parent != root { close(parent) }
+            parent = next
+        }
+        let fd = openat(parent, String(parts[parts.count - 1]), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw Error.unsafePath(path) }
+            if optional && errno == ENOENT { return nil }
+            throw Error.missing(path)
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var statInfo = stat()
+        guard fstat(fd, &statInfo) == 0, statInfo.st_mode & S_IFMT == S_IFREG else {
+            throw Error.unsafePath(path)
+        }
+        guard statInfo.st_size <= limit else { throw Error.tooLarge(path) }
+        let data: Data
+        do { data = try file.read(upToCount: limit + 1) ?? Data() }
+        catch { throw Error.missing(path) }
+        guard data.count <= limit else { throw Error.tooLarge(path) }
+        return data
+    }
+}

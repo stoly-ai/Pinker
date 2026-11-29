@@ -37,6 +37,7 @@ final class PetDesktopController {
     @ObservationIgnored private var contextSignal: PetContextSignal?
     @ObservationIgnored private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var windowSize = PetWindowGeometry.desktopSize
     @ObservationIgnored var onPause: ((Bool) -> Void)?
     @ObservationIgnored var onFocusHidden: ((Bool) -> Void)?
     @ObservationIgnored var onDoubleClick: (() -> Void)? {
@@ -165,7 +166,7 @@ final class PetDesktopController {
     func restorePosition() {
         send(.returnToDesktop)
         guard let bounds = mainScreen?.visibleFrame else { return }
-        desktopOrigin = PetWindowGeometry.defaultOrigin(in: bounds)
+        desktopOrigin = PetWindowGeometry.defaultOrigin(in: bounds, window: windowSize)
         persistPosition()
         synchronize(force: true)
     }
@@ -210,6 +211,11 @@ final class PetDesktopController {
     private func install(_ pack: PetPack, isBuiltIn: Bool) {
         petName = pack.name
         isUsingBuiltIn = isBuiltIn
+        windowSize = PetWindowGeometry.windowSize(frameWidth: pack.frameWidth, frameHeight: pack.frameHeight,
+                                                  anchorY: pack.anchor.y)
+        if let bounds = screenForDesktop()?.visibleFrame, let origin = desktopOrigin {
+            desktopOrigin = PetWindowGeometry.origin(origin, for: windowSize, in: bounds)
+        }
         overlay?.install(pack)
         synchronize(force: true)
     }
@@ -258,18 +264,20 @@ final class PetDesktopController {
         }
         guard let screen = screenForDesktop() else { return }
         let bounds = screen.visibleFrame
-        let origin = desktopOrigin ?? PetWindowGeometry.defaultOrigin(in: bounds)
+        let origin = desktopOrigin ?? PetWindowGeometry.defaultOrigin(in: bounds, window: windowSize)
         if let edge = state.edge {
             let peeking = state == .sidePeek(edge)
-            let dock = PetWindowGeometry.dock(edge, peeking: peeking, y: origin.y, in: bounds)
+            let dock = PetWindowGeometry.dock(edge, peeking: peeking, y: origin.y, in: bounds, window: windowSize)
             overlay.setPlacement(.edge(edge, peeking: peeking), frame: dock)
         } else {
             if state == .reaction(.returned), let edge = previous?.edge {
-                desktopOrigin = PetWindowGeometry.returnOrigin(from: overlay.frame, edge: edge, in: bounds)
+                desktopOrigin = PetWindowGeometry.returnOrigin(from: overlay.frame, edge: edge, in: bounds,
+                                                               window: windowSize)
                 persistPosition()
             }
-            let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, in: bounds)
-            overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: PetWindowGeometry.desktopSize))
+            let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, for: windowSize, in: bounds)
+            desktopOrigin = desktop
+            overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: windowSize))
         }
 
         switch state {
@@ -321,12 +329,12 @@ final class PetDesktopController {
         else { return }
         let proposed = CGPoint(x: pointer.x - offset.x, y: pointer.y - offset.y)
         let bounds = screen.visibleFrame
-        let origin = PetWindowGeometry.origin(proposed, in: bounds)
+        let origin = PetWindowGeometry.origin(proposed, for: windowSize, in: bounds)
         desktopOrigin = origin
         overlay.setFrameOrigin(origin)
         if ending {
             dragOffset = nil
-            if let edge = PetWindowGeometry.edge(for: proposed, pointer: pointer, in: bounds) {
+            if let edge = PetWindowGeometry.edge(for: proposed, pointer: pointer, in: bounds, window: windowSize) {
                 arbiter.handle(.sideHide(edge: edge))
             }
             persistPosition()
@@ -348,7 +356,7 @@ final class PetDesktopController {
         guard let origin = desktopOrigin, let bounds = screenForDesktop()?.visibleFrame,
               let overlay else { return false }
         let proposed = CGPoint(x: origin.x + (right ? 2 : -2), y: origin.y)
-        let next = PetWindowGeometry.origin(proposed, in: bounds)
+        let next = PetWindowGeometry.origin(proposed, for: windowSize, in: bounds)
         guard origin != next else { return false }
         desktopOrigin = next
         overlay.setFrameOrigin(next)
@@ -365,7 +373,7 @@ final class PetDesktopController {
 
     private func screenForDesktop() -> NSScreen? {
         guard let origin = desktopOrigin else { return mainScreen }
-        let size = PetWindowGeometry.desktopSize
+        let size = windowSize
         let center = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
         return NSScreen.screens.first(where: { $0.visibleFrame.contains(center) }) ?? mainScreen
     }
@@ -373,9 +381,9 @@ final class PetDesktopController {
     private func rehome() {
         guard let bounds = screenForDesktop()?.visibleFrame else { return }
         if let saved = desktopOrigin {
-            desktopOrigin = PetWindowGeometry.origin(saved, in: bounds)
+            desktopOrigin = PetWindowGeometry.origin(saved, for: windowSize, in: bounds)
         } else {
-            desktopOrigin = PetWindowGeometry.defaultOrigin(in: bounds)
+            desktopOrigin = PetWindowGeometry.defaultOrigin(in: bounds, window: windowSize)
         }
     }
 

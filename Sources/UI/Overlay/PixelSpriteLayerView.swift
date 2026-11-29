@@ -123,10 +123,7 @@ final class PixelSpriteLayerView: NSView {
 
     private func positionSprite() {
         guard let pack else { return }
-        let scale = min(104 / CGFloat(pack.frameWidth), 104 / CGFloat(pack.frameHeight))
-        let pixelScale = scale >= 1 ? floor(scale) : scale
-        let size = CGSize(width: CGFloat(pack.frameWidth) * pixelScale,
-                          height: CGFloat(pack.frameHeight) * pixelScale)
+        let size = PetWindowGeometry.spriteSize(frameWidth: pack.frameWidth, frameHeight: pack.frameHeight)
         let flipped = selection?.flipped == true
         let anchorX = flipped ? 1 - pack.anchor.x : pack.anchor.x
         let centerX: CGFloat
@@ -138,7 +135,7 @@ final class PixelSpriteLayerView: NSView {
         case .edge(.right, let peeking):
             centerX = peeking ? size.width * 0.43 : bounds.width + size.width * 0.13
         }
-        let ground = CGFloat(17)
+        let ground = PetWindowGeometry.ground
         let centerY = ground + size.height * (pack.anchor.y - 0.5)
         CATransaction.begin()
         CATransaction.setDisableActions(true)

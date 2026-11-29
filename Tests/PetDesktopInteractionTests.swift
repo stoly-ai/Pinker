@@ -61,6 +61,21 @@ final class PetDesktopInteractionTests: XCTestCase {
         XCTAssertEqual(events, [.tapped])
     }
 
+    func testLargeFramesStayAtNativePixelsWhileTheFoxWindowStaysCompact() {
+        XCTAssertEqual(PetWindowGeometry.spriteSize(frameWidth: 32, frameHeight: 32), CGSize(width: 96, height: 96))
+        XCTAssertEqual(PetWindowGeometry.windowSize(frameWidth: 32, frameHeight: 32, anchorY: 0.875),
+                       CGSize(width: 128, height: 128))
+        XCTAssertEqual(PetWindowGeometry.spriteSize(frameWidth: 256, frameHeight: 256), CGSize(width: 256, height: 256))
+        XCTAssertEqual(PetWindowGeometry.windowSize(frameWidth: 256, frameHeight: 256, anchorY: 0.88),
+                       CGSize(width: 256, height: 256))
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let peek = PetWindowGeometry.dock(.right, peeking: true, y: 40, in: screen,
+                                          window: CGSize(width: 256, height: 256))
+        XCTAssertEqual(peek.width, 124)
+        XCTAssertEqual(peek.height, 256)
+        XCTAssertEqual(peek.maxX, screen.maxX)
+    }
+
     func testDockAndWalkUseVisibleFrameIncludingNegativeDisplayCoordinates() {
         let screen = CGRect(x: -1600, y: 52, width: 1600, height: 800)
         let aboveRight = CGPoint(x: 40, y: 950)

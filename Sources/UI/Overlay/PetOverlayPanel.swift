@@ -127,7 +127,8 @@ private final class PetPointerView: NSView {
         guard let window else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
         downPoint = point
-        let localHead = CGRect(x: 16, y: 58, width: bounds.width - 32, height: 54)
+        let localHead = CGRect(x: bounds.width * 0.125, y: bounds.height * 0.45,
+                               width: bounds.width * 0.75, height: bounds.height * 0.42)
         let screenHead = localHead.offsetBy(dx: window.frame.minX, dy: window.frame.minY)
         gesture = PetPointerGesture(start: point, at: event.timestamp,
                                     head: !isDocked && screenHead.contains(point) ? screenHead : nil)

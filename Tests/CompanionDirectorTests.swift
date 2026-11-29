@@ -160,22 +160,35 @@ final class CompanionDirectorTests: XCTestCase {
         try inTemporaryDirectory { directory in
             try writeDialogues(["click": ["甲", "乙"]], at: directory)
             let first = DialogueCatalog.book(forImported: directory)
-            let firstKey = DialogueCatalog.rotationKey(directory: directory, book: first)
+            XCTAssertTrue(DialogueCatalog.shouldResetRotation(previousDirectory: nil, previousBook: .fallback,
+                                                              directory: directory, book: first))
             var rotator = DialogueRotator()
             XCTAssertTrue(["甲", "乙"].contains(rotator.next(.click, from: first) { $0 - 1 }))
 
             try writeDialogues(["click": ["丙"]], at: directory)
             let replaced = DialogueCatalog.book(forImported: directory)
-            let replacedKey = DialogueCatalog.rotationKey(directory: directory, book: replaced)
-            XCTAssertNotEqual(firstKey, replacedKey)
+            XCTAssertTrue(DialogueCatalog.shouldResetRotation(previousDirectory: directory, previousBook: first,
+                                                              directory: directory, book: replaced))
             rotator.reset()
             XCTAssertEqual(rotator.next(.click, from: replaced) { $0 - 1 }, "丙")
 
             try FileManager.default.removeItem(at: directory.appendingPathComponent("dialogues.json"))
             let deleted = DialogueCatalog.book(forImported: directory)
             XCTAssertEqual(deleted, .fallback)
-            XCTAssertNotEqual(DialogueCatalog.rotationKey(directory: directory, book: deleted), replacedKey)
+            XCTAssertTrue(DialogueCatalog.shouldResetRotation(previousDirectory: directory, previousBook: replaced,
+                                                              directory: directory, book: deleted))
         }
+    }
+
+    func testDialogueBookEqualityDoesNotCollideOnUnitSeparator() {
+        let split = DialogueBook(lines: [.click: ["甲", "乙"]])
+        let joined = DialogueBook(lines: [.click: ["甲\u{1F}乙"]])
+        XCTAssertNotEqual(split, joined)
+        let directory = URL(fileURLWithPath: "/tmp/pixelpet-pack")
+        XCTAssertTrue(DialogueCatalog.shouldResetRotation(previousDirectory: directory, previousBook: split,
+                                                          directory: directory, book: joined))
+        XCTAssertFalse(DialogueCatalog.shouldResetRotation(previousDirectory: directory, previousBook: split,
+                                                           directory: directory, book: split))
     }
 
     private func inTemporaryDirectory(_ work: (URL) throws -> Void) throws {

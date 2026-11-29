@@ -66,12 +66,9 @@ enum DialogueCatalog {
         return .fallback
     }
 
-    static func rotationKey(directory: URL?, book: DialogueBook) -> String {
-        let path = directory?.path ?? "fallback"
-        let body = DialogueScene.allCases.map { scene in
-            (book.lines[scene] ?? []).joined(separator: "\u{1f}")
-        }.joined(separator: "\u{1e}")
-        return path + "\n" + body
+    static func shouldResetRotation(previousDirectory: URL?, previousBook: DialogueBook,
+                                    directory: URL?, book: DialogueBook) -> Bool {
+        previousDirectory?.path != directory?.path || previousBook != book
     }
 
     static func bundled(in bundle: Bundle = .main) -> DialogueBook {

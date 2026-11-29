@@ -100,6 +100,8 @@ enum PetPackLoader {
     static let maximumSequenceFrames = 1_024
     private static let maximumFramesPerState = 64
     private static let maximumSequencePixels = 64_000_000
+    /// 64M pixels at 8-bit RGBA. 16-bit RGBA is 8 bytes/pixel and must still fit this cap.
+    private static let maximumSequenceBytes = 64_000_000 * 4
     private static let maximumImageBytes = 24 * 1024 * 1024
     private static let maximumManifestBytes = 64 * 1024
 
@@ -344,6 +346,7 @@ enum PetPackLoader {
         }
         var loose: [CGImage] = []
         var decodedPixels = 0
+        var decodedBytes = 0
         var stateClips: [String: PetClip] = [:]
         for stateName in states.keys.sorted() {
             let state = states[stateName]!
@@ -359,11 +362,19 @@ enum PetPackLoader {
                     throw Error.invalidFrames(stateName)
                 }
                 let pixels = inspected.width * inspected.height
-                guard pixels >= 0, decodedPixels <= maximumSequencePixels - pixels else {
+                let bytesPerPixel = inspected.bytesPerPixel
+                guard pixels >= 0, bytesPerPixel > 0,
+                      pixels <= Int.max / bytesPerPixel,
+                      decodedPixels <= maximumSequencePixels - pixels else {
+                    throw Error.tooLarge(stateName)
+                }
+                let bytes = pixels * bytesPerPixel
+                guard decodedBytes <= maximumSequenceBytes - bytes else {
                     throw Error.tooLarge(stateName)
                 }
                 let decoded = try decodeImage(inspected, path: relative)
                 decodedPixels += pixels
+                decodedBytes += bytes
                 indices.append(loose.count)
                 loose.append(decoded)
             }
@@ -444,6 +455,12 @@ enum PetPackLoader {
         let source: CGImageSource
         let width: Int
         let height: Int
+        let bytesPerPixel: Int
+    }
+
+    static func decodedBytesPerPixel(depth: Int, bitsPerPixel: Int?) -> Int {
+        let fromBits = bitsPerPixel.map { max(4, ($0 + 7) / 8) } ?? 4
+        return depth > 8 ? max(fromBits, 8) : fromBits
     }
 
     private static func inspectImage(_ path: String, root: Int32, optional: Bool = false) throws -> InspectedImage? {
@@ -461,7 +478,9 @@ enum PetPackLoader {
             throw Error.invalidImage(path)
         }
         guard width <= maximumDimension, height <= maximumDimension else { throw Error.tooLarge(path) }
-        return InspectedImage(source: source, width: width, height: height)
+        let depth = (info[kCGImagePropertyDepth] as? Int) ?? 8
+        return InspectedImage(source: source, width: width, height: height,
+                              bytesPerPixel: decodedBytesPerPixel(depth: depth, bitsPerPixel: depth * 4))
     }
 
     private static func decodeImage(_ inspected: InspectedImage, path: String) throws -> CGImage {

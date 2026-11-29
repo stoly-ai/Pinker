@@ -9,7 +9,7 @@ final class CompanionScheduler {
     private var director: CompanionDirector
     private var rotator = DialogueRotator()
     private var book = DialogueBook.fallback
-    private var bookIdentity: String?
+    private var bookDirectory: URL?
     private var silenced = false
     private var task: Task<Void, Never>?
     private let idleSeconds: () -> TimeInterval
@@ -51,10 +51,10 @@ final class CompanionScheduler {
     func reloadBook() {
         let directory = desktop.activePackDirectory
         let next = DialogueCatalog.book(forImported: directory)
-        let identity = DialogueCatalog.rotationKey(directory: directory, book: next)
-        if identity != bookIdentity {
+        if DialogueCatalog.shouldResetRotation(previousDirectory: bookDirectory, previousBook: book,
+                                               directory: directory, book: next) {
             rotator.reset()
-            bookIdentity = identity
+            bookDirectory = directory
         }
         book = next
     }

@@ -8,8 +8,10 @@ struct M0DesktopVoiceMenu: View {
 
     var body: some View {
         Button(probe.overlayVisible ? "隐藏桌宠悬浮窗" : "显示桌宠悬浮窗") { probe.toggleOverlay() }
+            .disabled(probe.suspended)
         Toggle("试验录屏避让（sharingType）", isOn: $probe.captureExclusion)
         Button("打开中文输入面板") { probe.showInput() }
+            .disabled(probe.suspended)
 
         Divider()
         Button(probe.hotkeysEnabled ? "停止快捷键验证" : "开始快捷键验证并检查冲突") {
@@ -47,6 +49,7 @@ final class M0DesktopVoiceController {
     private var textPresses = 0
     private var duplicateStatus = ""
     private(set) var overlayVisible = false
+    private(set) var suspended = false
     private(set) var hotkeysEnabled = false
     private(set) var hotkeyStatus = "快捷键验证未启动"
     private(set) var inputStatus = "等待输入"
@@ -61,6 +64,7 @@ final class M0DesktopVoiceController {
     }
 
     func toggleOverlay() {
+        guard !suspended else { return }
         overlayVisible.toggle()
         if overlayVisible {
             overlay.orderFrontRegardless()
@@ -70,7 +74,19 @@ final class M0DesktopVoiceController {
     }
 
     func showInput() {
+        guard !suspended else { return }
         input.present(above: overlay)
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        guard self.suspended != suspended else { return }
+        self.suspended = suspended
+        guard suspended else { return }
+        if overlayVisible {
+            overlay.orderOut(nil)
+            overlayVisible = false
+        }
+        input.dismiss()
     }
 
     func toggleHotkeys() {

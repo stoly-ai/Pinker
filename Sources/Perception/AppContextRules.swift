@@ -1,0 +1,52 @@
+import Foundation
+
+struct AppContextRules {
+    var work: Set<String> = [
+        "com.apple.dt.xcode", "com.microsoft.vscode", "com.todesktop.230313mzl4w4u92",
+        "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
+        "notion.id", "md.obsidian", "com.apple.iwork.pages", "com.apple.iwork.numbers",
+        "com.apple.iwork.keynote", "com.microsoft.word", "com.microsoft.excel",
+        "com.microsoft.powerpoint", "com.bytedance.ee.lark", "com.bytedance.macos.feishu",
+        "com.laiwang.dingtalk", "com.figma.desktop"
+    ]
+    var video: Set<String> = [
+        "com.colliderli.iina", "org.videolan.vlc", "com.apple.quicktimeplayerx", "com.apple.tv",
+        "com.bilibili.bilimac", "com.iqiyi.iqiyi-mac", "com.tencent.qqlive"
+    ]
+    var music: Set<String> = [
+        "com.apple.music", "com.spotify.client", "com.netease.163music", "com.tencent.qqmusicmac",
+        "com.kugou.kugoumac"
+    ]
+    var browsers: Set<String> = [
+        "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
+        "com.microsoft.edgemac", "org.mozilla.firefox"
+    ]
+    var videoKeywords = ["bilibili", "哔哩哔哩", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
+    var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
+
+    func appSignal(bundleID: String?) -> PetContextSignal? {
+        guard let id = bundleID?.lowercased() else { return nil }
+        if work.contains(id) { return .working }
+        if video.contains(id) { return .watchingVideo }
+        if music.contains(id) { return .listeningToMusic }
+        return nil
+    }
+
+    func isSupportedBrowser(_ bundleID: String?) -> Bool {
+        bundleID.map { browsers.contains($0.lowercased()) } ?? false
+    }
+
+    func browserSignal(title: String?, idleSeconds: TimeInterval,
+                       audioActive: @autoclosure () -> Bool) -> PetContextSignal? {
+        guard let title else { return nil }
+        let normalized = title.lowercased()
+        func matches(_ keyword: String) -> Bool {
+            !keyword.isEmpty && normalized.contains(keyword.lowercased())
+        }
+        if musicKeywords.contains(where: matches) { return .listeningToMusic }
+        if videoKeywords.contains(where: matches), idleSeconds > 30 || audioActive() {
+            return .watchingVideo
+        }
+        return nil
+    }
+}

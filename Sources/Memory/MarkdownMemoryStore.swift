@@ -273,6 +273,99 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         try database.setDistillationWatermark(watermark)
     }
 
+    /// 按时间正序返回水位之后的对话。定位用消息编号和内容哈希，不看文件里的行号。
+    func turnsPendingConsolidation() async throws -> [ConsolidationTurn] {
+        try withLock {
+            let turns = try chronologicalTurns()
+            guard let mark = try database.distillationWatermark() else { return turns }
+            if let index = turns.firstIndex(where: { $0.turn.user.id == mark.messageID && $0.contentHash == mark.contentHash }) {
+                return Array(turns.dropFirst(index + 1))
+            }
+            if let index = turns.firstIndex(where: { $0.turn.user.id == mark.messageID }) {
+                return Array(turns.dropFirst(index))
+            }
+            return turns
+        }
+    }
+
+    func consolidationCardCatalog() async throws -> [ConsolidationCardRef] {
+        try withLock {
+            var cards: [ConsolidationCardRef] = []
+            let folders = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: "memories")
+            for folder in folders where !Self.shouldIgnoreName(folder) {
+                let relative = "memories/\(folder)"
+                if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
+                guard AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: relative) else { continue }
+                let names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: relative)
+                for name in names where name.hasSuffix(".md") && !Self.shouldIgnoreName(name) {
+                    let path = "\(relative)/\(name)"
+                    if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: path) { continue }
+                    guard let data = try? readNoFollow(path),
+                          let text = String(data: data, encoding: .utf8) else { continue }
+                    let title = Self.frontmatterValue("title", in: text) ?? name
+                    cards.append(ConsolidationCardRef(documentID: path, title: title))
+                }
+            }
+            return cards
+        }
+    }
+
+    func applyHighConfidenceCard(existingDocumentID: String?, category: String, title: String, body: String) async throws -> String {
+        try withLock {
+            let allowed = ["preferences", "plans", "thoughts", "life"]
+            if let existingDocumentID {
+                guard existingDocumentID.hasPrefix("memories/"),
+                      !existingDocumentID.contains(".."),
+                      existingDocumentID != Self.coreDocumentID else {
+                    throw MemoryStoreError.pathEscape
+                }
+                guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: existingDocumentID) else {
+                    throw MemoryStoreError.documentNotFound
+                }
+                let before = try readNoFollow(existingDocumentID)
+                guard let beforeText = String(data: before, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+                let parsedCreated = Self.frontmatterValue("created", in: beforeText).flatMap(Self.parseDate)
+                let created = try parsedCreated ?? timestamp()
+                let text = frontmatter(id: existingDocumentID, title: title, tags: [category], created: created, extra: []) + body
+                guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+                try atomicWrite(data, to: try fileURL(existingDocumentID))
+                try indexMarkdown(relative: existingDocumentID, data: data)
+                try database.insertAIChange(
+                    StoredAIChange(
+                        id: UUID().uuidString,
+                        documentID: existingDocumentID,
+                        action: "update",
+                        beforeMarkdown: beforeText,
+                        createdAt: try timestamp(),
+                        fingerprint: Self.sha256(data)
+                    )
+                )
+                return existingDocumentID
+            }
+            guard allowed.contains(category) else { throw MemoryStoreError.invalidText }
+            let created = try timestamp()
+            guard let day = dayString(created) else { throw MemoryStoreError.invalidDate }
+            let relative = "memories/\(category)/\(day)-\(slug(title))-\(Self.shortID()).md"
+            let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: []) + body
+            guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            try atomicWrite(data, to: try fileURL(relative))
+            try indexMarkdown(relative: relative, data: data)
+            return relative
+        }
+    }
+
+    func writeConsolidationJournal(day: String, body: String) async throws -> String {
+        try withLock {
+            guard day.count == 10, let created = Self.parseDay(day) else { throw MemoryStoreError.invalidDate }
+            let relative = "journal/\(day).md"
+            let text = frontmatter(id: relative, title: "日记 \(day)", tags: ["日记"], created: created, extra: []) + body
+            guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            try atomicWrite(data, to: try fileURL(relative))
+            try indexMarkdown(relative: relative, data: data)
+            return relative
+        }
+    }
+
     func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal {
         try withLock {
             let proposal = MemoryChangeProposal(
@@ -748,6 +841,79 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         guard replaced else { throw MemoryStoreError.documentNotFound }
         try atomicWrite(output, to: url)
         try indexSession(relative: path, data: output)
+    }
+
+    private func chronologicalTurns() throws -> [ConsolidationTurn] {
+        let names: [String]
+        do {
+            names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: "sessions")
+        } catch {
+            return []
+        }
+        var turns: [ConsolidationTurn] = []
+        for name in names where name.hasSuffix(".jsonl") {
+            let relative = "sessions/\(name)"
+            guard Self.isValidSessionName(relative) else { continue }
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
+            let lines: [StoredLine]
+            do {
+                lines = Self.parseLines(try readNoFollow(relative))
+            } catch {
+                continue
+            }
+            let day = String(name.dropLast(".jsonl".count))
+            var index = 0
+            while index < lines.count {
+                let line = lines[index]
+                if line.role == "user",
+                   index + 1 < lines.count,
+                   lines[index + 1].role == "assistant",
+                   lines[index + 1].sessionID == line.sessionID {
+                    let assistant = lines[index + 1]
+                    let turn = ConversationTurn(
+                        sessionID: line.sessionID,
+                        user: ConversationMessage(id: line.messageID, text: line.text, timestamp: line.timestamp),
+                        assistant: ConversationMessage(id: assistant.messageID, text: assistant.text, timestamp: assistant.timestamp)
+                    )
+                    turns.append(ConsolidationTurn(turn: turn, contentHash: Self.turnHash(turn), day: day))
+                    index += 2
+                } else {
+                    index += 1
+                }
+            }
+        }
+        turns.sort { lhs, rhs in
+            if lhs.turn.user.timestamp != rhs.turn.user.timestamp {
+                return lhs.turn.user.timestamp < rhs.turn.user.timestamp
+            }
+            return lhs.turn.user.id < rhs.turn.user.id
+        }
+        return turns
+    }
+
+    private static func turnHash(_ turn: ConversationTurn) -> String {
+        let text = "\(turn.user.id)\n\(turn.user.text)\n\(turn.assistant.id)\n\(turn.assistant.text)"
+        return sha256(Data(text.utf8))
+    }
+
+    private static func frontmatterValue(_ key: String, in text: String) -> String? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.first == "---" else { return nil }
+        for line in lines.dropFirst() {
+            if line == "---" { break }
+            let parts = line.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == key else { continue }
+            return unquote(parts[1].trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+
+    private static func parseDay(_ day: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withFullDate]
+        guard let date = formatter.date(from: day), MemoryRanking.isUsable(date) else { return nil }
+        return date
     }
 
     private func loadTurns() throws -> [ConversationTurn] {

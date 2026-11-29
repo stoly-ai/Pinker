@@ -12,6 +12,9 @@ struct PixelPetApp: App {
             ))
             Toggle("无痕对话模式", isOn: Binding(get: { desktop.incognito }, set: desktop.setIncognito))
             Text("无痕对话不写入本地记忆库。使用云端模型时，消息仍会发送给模型提供商。")
+            Button("和桌宠聊天 (⌃⌥K)") { appDelegate.experience.openTextInput() }
+            Button("记忆本与设置…") { appDelegate.experience.openManagement() }
+            Button("在 Finder 中打开记忆目录") { appDelegate.experience.revealMemory() }
             Divider()
             Menu("切换 / 导入宠物包") {
                 Text("当前角色  \(desktop.petName)")
@@ -37,8 +40,20 @@ struct PixelPetApp: App {
 
 @MainActor
 private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
-    let desktop = PetDesktopController()
-    let m0Probe = M0DesktopVoiceController()
+    let desktop: PetDesktopController
+    let hotkeys: HotkeyHub
+    let m0Probe: M0DesktopVoiceController
+    let experience: ChatExperience
+
+    override init() {
+        let desktop = PetDesktopController()
+        let hotkeys = HotkeyHub()
+        self.desktop = desktop
+        self.hotkeys = hotkeys
+        m0Probe = M0DesktopVoiceController(sharedHotkeys: hotkeys)
+        experience = ChatExperience(desktop: desktop, hotkeys: hotkeys)
+        super.init()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -92,6 +107,9 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
         desktop.start()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            experience.start()
+        }
     }
 
     #if DEBUG

@@ -38,6 +38,10 @@ final class PetDesktopController {
     @ObservationIgnored private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @ObservationIgnored private var started = false
     @ObservationIgnored var onPause: ((Bool) -> Void)?
+    @ObservationIgnored var onDoubleClick: (() -> Void)? {
+        didSet { overlay?.onDoubleClick = { [weak self] in self?.onDoubleClick?() } }
+    }
+    var overlayPanel: PetOverlayPanel? { overlay }
 
     private(set) var focusHidden = false
     private(set) var incognito: Bool
@@ -81,7 +85,12 @@ final class PetDesktopController {
             desktopOrigin = CGPoint(x: x, y: y)
         }
         rehome()
+        overlay?.onDoubleClick = { [weak self] in self?.onDoubleClick?() }
         synchronize(force: true)
+    }
+
+    func suppressMonitorAudio(_ suppressed: Bool) {
+        monitor.suppressAudio(suppressed)
     }
 
     func setFocusHidden(_ hidden: Bool) {

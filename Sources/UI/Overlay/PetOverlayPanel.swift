@@ -19,6 +19,11 @@ final class PetOverlayPanel: NSPanel {
         set { petView.onDragGrab = newValue }
     }
 
+    var onDoubleClick: (() -> Void)? {
+        get { petView.onDoubleClick }
+        set { petView.onDoubleClick = newValue }
+    }
+
     init(pack: PetPack? = nil) {
         petView = PetPointerView(frame: NSRect(origin: .zero, size: PetWindowGeometry.desktopSize))
         super.init(contentRect: petView.frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -96,6 +101,7 @@ private final class PetPointerView: NSView {
     let sprite: PixelSpriteLayerView
     var onEvent: ((PetStateEvent) -> Void)?
     var onDragGrab: ((CGPoint) -> Void)?
+    var onDoubleClick: (() -> Void)?
     var isDocked = false
 
     private var gesture: PetPointerGesture?
@@ -147,7 +153,9 @@ private final class PetPointerView: NSView {
         guard let window else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
         switch gesture?.end(at: point, time: event.timestamp) {
-        case .tap?: onEvent?(.tapped)
+        case .tap?:
+            onEvent?(.tapped)
+            if event.clickCount >= 2 { onDoubleClick?() }
         case .endDrag?: onEvent?(.dragEnded(screenLocation: point))
         default: break
         }

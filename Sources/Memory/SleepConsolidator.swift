@@ -169,7 +169,7 @@ final class SleepConsolidator: @unchecked Sendable {
     private let localTransport: LLMTransport?
     private let gate = NSLock()
     private var running = false
-    var onBeforeMutation: (@Sendable () async -> Void)?
+    var onBeforeMutation: (@Sendable () async throws -> Void)?
 
     init(
         store: MarkdownMemoryStore,
@@ -219,6 +219,11 @@ final class SleepConsolidator: @unchecked Sendable {
         Task { try? await runAutomatically() }
     }
 
+    /// 丢掉还没做完的整理计划。下一轮会重新问模型，不会把旧计划写回来。
+    func discardPendingPlan() async throws {
+        try await store.discardPendingConsolidation()
+    }
+
     private struct ConsolidationJob: Codable, Equatable, Sendable {
         var messageIDs: [String]
         var watermarkMessageID: String
@@ -252,11 +257,14 @@ final class SleepConsolidator: @unchecked Sendable {
         guard begin() else { return .busy }
         defer { finish() }
         _ = manual
+        let generation = try await store.consolidationClearGeneration()
+        store.armConsolidationGeneration(generation)
+        defer { store.disarmConsolidationGeneration() }
         if let saved = try await store.pendingConsolidationData() {
             guard let job = try? JSONDecoder().decode(ConsolidationJob.self, from: saved) else {
                 throw SleepConsolidationError.malformedPlan
             }
-            return .completed(try await resume(job))
+            return .completed(try await resume(job, generation: generation))
         }
         let active: any LLMClientProtocol
         if policy.localOllamaOnly {
@@ -277,7 +285,7 @@ final class SleepConsolidator: @unchecked Sendable {
         do {
             let raw = try await Self.collectText(active.stream(Self.request(turns: turns, cards: try await store.consolidationCardCatalog())))
             guard let parsed = ConsolidationPlan.parse(raw) else { throw SleepConsolidationError.malformedPlan }
-            job = try makeJob(plan: parsed, turns: turns)
+            job = try await makeJob(plan: parsed, turns: turns)
         } catch is CancellationError {
             throw CancellationError()
         } catch is SleepConsolidationError {
@@ -286,22 +294,23 @@ final class SleepConsolidator: @unchecked Sendable {
             throw SleepConsolidationError.modelFailed
         }
         try Task.checkCancellation()
-        try await store.savePendingConsolidation(try JSONEncoder().encode(job))
-        return .completed(try await resume(job))
+        try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
+        return .completed(try await resume(job, generation: generation))
     }
 
-    private func resume(_ initial: ConsolidationJob) async throws -> SleepConsolidationReport {
+    private func resume(_ initial: ConsolidationJob, generation: Int) async throws -> SleepConsolidationReport {
         var job = initial
         for index in job.steps.indices where !job.steps[index].completed {
             try await checkpoint()
             try await perform(job.steps[index])
             job.steps[index].completed = true
-            try await store.savePendingConsolidation(try JSONEncoder().encode(job))
+            try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
         }
         try await checkpoint()
         try await store.finishConsolidation(
             processedIDs: job.messageIDs,
-            watermark: MemoryDistillationWatermark(messageID: job.watermarkMessageID, contentHash: job.watermarkHash)
+            watermark: MemoryDistillationWatermark(messageID: job.watermarkMessageID, contentHash: job.watermarkHash),
+            expectedClearGeneration: generation
         )
         return SleepConsolidationReport(
             summarized: job.summarized,
@@ -312,7 +321,7 @@ final class SleepConsolidator: @unchecked Sendable {
         )
     }
 
-    private func makeJob(plan: ConsolidationPlan, turns: [ConsolidationTurn]) throws -> ConsolidationJob {
+    private func makeJob(plan: ConsolidationPlan, turns: [ConsolidationTurn]) async throws -> ConsolidationJob {
         guard let last = turns.last else { throw SleepConsolidationError.malformedPlan }
         var steps: [ConsolidationStep] = []
         var summarized = false
@@ -327,6 +336,9 @@ final class SleepConsolidator: @unchecked Sendable {
             if card.documentID == MarkdownMemoryStore.coreDocumentID { continue }
             if card.confidence >= policy.highConfidenceThreshold {
                 let creating = card.documentID == nil
+                if let existing = card.documentID {
+                    try await requireExistingTarget(existing)
+                }
                 steps.append(
                     ConsolidationStep(
                         id: "card-\(index)",
@@ -341,6 +353,7 @@ final class SleepConsolidator: @unchecked Sendable {
                 )
                 cardsWritten += 1
             } else if let target = card.documentID, Self.allowsProposal(target) {
+                try await requireExistingTarget(target)
                 steps.append(
                     ConsolidationStep(
                         id: "stage-\(index)",
@@ -358,28 +371,58 @@ final class SleepConsolidator: @unchecked Sendable {
             }
         }
         for (index, proposal) in plan.proposals.enumerated() where Self.allowsProposal(proposal.targetDocumentID) {
-            let replacement: String?
-            if proposal.op == "merge" || proposal.op == "supersede" {
-                guard let candidate = proposal.replacementDocumentID,
-                      !candidate.isEmpty,
-                      candidate != proposal.targetDocumentID else {
+            if proposal.op == "delete" {
+                try await requireExistingTarget(proposal.targetDocumentID)
+                steps.append(
+                    ConsolidationStep(
+                        id: "proposal-\(index)",
+                        kind: "proposal",
+                        completed: false,
+                        proposalOp: proposal.op,
+                        targetDocumentID: proposal.targetDocumentID,
+                        reason: proposal.reason
+                    )
+                )
+            } else if proposal.op == "merge" || proposal.op == "supersede" {
+                try await requireExistingTarget(proposal.targetDocumentID)
+                if let body = proposal.body, !body.isEmpty {
+                    let category = proposal.category ?? "thoughts"
+                    guard ["preferences", "plans", "thoughts", "life"].contains(category) else {
+                        throw SleepConsolidationError.malformedPlan
+                    }
+                    steps.append(
+                        ConsolidationStep(
+                            id: "proposal-\(index)",
+                            kind: "stage",
+                            completed: false,
+                            category: category,
+                            title: proposal.title ?? "候选",
+                            body: body,
+                            stableKey: Self.proposalKey(turns: turns, index: index, op: proposal.op, target: proposal.targetDocumentID, body: body),
+                            proposalOp: proposal.op,
+                            targetDocumentID: proposal.targetDocumentID,
+                            reason: proposal.reason
+                        )
+                    )
+                } else if let candidate = proposal.replacementDocumentID,
+                          try await store.consolidationTargetState(candidate) == .pendingCandidate {
+                    steps.append(
+                        ConsolidationStep(
+                            id: "proposal-\(index)",
+                            kind: "proposal",
+                            completed: false,
+                            proposalOp: proposal.op,
+                            targetDocumentID: proposal.targetDocumentID,
+                            replacementDocumentID: candidate,
+                            reason: proposal.reason
+                        )
+                    )
+                } else {
                     throw SleepConsolidationError.malformedPlan
                 }
-                replacement = candidate
             } else {
-                replacement = nil
+                throw SleepConsolidationError.malformedPlan
             }
-            steps.append(
-                ConsolidationStep(
-                    id: "proposal-\(index)",
-                    kind: "proposal",
-                    completed: false,
-                    proposalOp: proposal.op,
-                    targetDocumentID: proposal.targetDocumentID,
-                    replacementDocumentID: replacement,
-                    reason: proposal.reason
-                )
-            )
             proposalsFiled += 1
         }
         if policy.writeDailyJournal, let journal = plan.journal, !journal.isEmpty {
@@ -436,10 +479,13 @@ final class SleepConsolidator: @unchecked Sendable {
                 body: body,
                 stableKey: key
             )
-            _ = try await fileProposal(
-                .supersede(targetDocumentID: target, replacementDocumentID: replacement),
-                reason: step.reason ?? "把握不够，先等你确认"
-            )
+            let action: MemoryProposalAction
+            if step.proposalOp == "merge" {
+                action = .merge(targetDocumentID: target, replacementDocumentID: replacement)
+            } else {
+                action = .supersede(targetDocumentID: target, replacementDocumentID: replacement)
+            }
+            _ = try await fileProposal(action, reason: step.reason ?? "把握不够，先等你确认")
         case "proposal":
             guard let op = step.proposalOp, let target = step.targetDocumentID else {
                 throw SleepConsolidationError.malformedPlan
@@ -473,8 +519,13 @@ final class SleepConsolidator: @unchecked Sendable {
     }
 
     private func checkpoint() async throws {
-        await onBeforeMutation?()
+        try await onBeforeMutation?()
         try Task.checkCancellation()
+    }
+
+    private func requireExistingTarget(_ id: String) async throws {
+        let state = try await store.consolidationTargetState(id)
+        if state == .missing { throw SleepConsolidationError.malformedPlan }
     }
 
     private func fileProposal(_ action: MemoryProposalAction, reason: String) async throws -> Bool {
@@ -504,6 +555,12 @@ final class SleepConsolidator: @unchecked Sendable {
 
     static func isLoopback(_ url: URL) -> Bool {
         LoopbackOllama.accepts(url)
+    }
+
+    private static func proposalKey(turns: [ConsolidationTurn], index: Int, op: String, target: String, body: String) -> String {
+        let batch = turns.map { "\($0.turn.user.id):\($0.contentHash)" }.joined(separator: "|")
+        let raw = "\(batch)#proposal#\(index)#\(op)#\(target)#\(body)"
+        return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func stableKey(turns: [ConsolidationTurn], index: Int, card: ConsolidationPlan.Card) -> String {
@@ -550,6 +607,9 @@ private struct ConsolidationPlan {
         var targetDocumentID: String
         var replacementDocumentID: String?
         var reason: String
+        var title: String?
+        var body: String?
+        var category: String?
     }
 
     var summary: String?
@@ -625,10 +685,26 @@ private struct ConsolidationPlan {
         } else {
             reason = "睡眠整理建议"
         }
-        if op == "merge" || op == "supersede" {
-            guard let replacement, !replacement.isEmpty, replacement != target else { return nil }
+        guard let titleField = optionalString(item["title"]),
+              let bodyField = optionalString(item["body"]),
+              let categoryField = optionalString(item["category"]) else { return nil }
+        if let category = categoryField.text, !["preferences", "plans", "thoughts", "life"].contains(category) {
+            return nil
         }
-        return Proposal(op: op, targetDocumentID: target, replacementDocumentID: replacement, reason: reason)
+        let hasBody = !(bodyField.text ?? "").isEmpty
+        if op == "merge" || op == "supersede" {
+            let distinct = replacement != nil && !replacement!.isEmpty && replacement != target
+            if !hasBody && !distinct { return nil }
+        }
+        return Proposal(
+            op: op,
+            targetDocumentID: target,
+            replacementDocumentID: replacement,
+            reason: reason,
+            title: titleField.text,
+            body: bodyField.text,
+            category: categoryField.text
+        )
     }
 
     private struct OptionalText {

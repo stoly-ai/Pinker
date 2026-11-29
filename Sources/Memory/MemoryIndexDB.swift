@@ -271,9 +271,22 @@ final class MemoryIndexDB: Sendable {
             try db.execute(sql: "DELETE FROM memory_proposals")
             try db.execute(sql: "DELETE FROM ai_change_log")
             try db.execute(
-                sql: "DELETE FROM meta WHERE key IN (?, ?)",
-                arguments: [Self.distilledMessageKey, Self.distilledHashKey]
+                sql: "DELETE FROM meta WHERE key IN (?, ?, ?, ?)",
+                arguments: [
+                    Self.distilledMessageKey,
+                    Self.distilledHashKey,
+                    Self.processedMessagesKey,
+                    Self.pendingJobKey,
+                ]
             )
+            let next = try Self.generation(db) + 1
+            try Self.setMeta(db, key: Self.clearGenerationKey, value: String(next))
+        }
+    }
+
+    func clearGeneration() throws -> Int {
+        try queue.read { db in
+            try Self.generation(db)
         }
     }
 
@@ -355,17 +368,27 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
-    func savePendingConsolidation(_ data: Data) throws {
+    func savePendingConsolidation(_ data: Data, expectedClearGeneration: Int) throws {
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
         try queue.write { db in
+            let current = try Self.generation(db)
+            if current != expectedClearGeneration { throw MemoryStoreError.consolidationCleared }
             try Self.setMeta(db, key: Self.pendingJobKey, value: text)
         }
     }
 
-    /// 已处理编号、水位和待执行计划在同一次写入里提交。
-    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark) throws {
+    func discardPendingConsolidation() throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM meta WHERE key = ?", arguments: [Self.pendingJobKey])
+        }
+    }
+
+    /// 已处理编号、水位和待执行计划在同一次写入里提交。清空代数变了就整笔取消。
+    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark, expectedClearGeneration: Int) throws {
         let fresh = processedIDs.filter { !$0.isEmpty }
         try queue.write { db in
+            let current = try Self.generation(db)
+            if current != expectedClearGeneration { throw MemoryStoreError.consolidationCleared }
             let existing: Set<String>
             if let raw = try String.fetchOne(
                 db,
@@ -521,6 +544,16 @@ final class MemoryIndexDB: Sendable {
     private static let distilledHashKey = "last_distilled_hash"
     private static let processedMessagesKey = "consolidation_processed_ids"
     private static let pendingJobKey = "consolidation_pending_plan"
+    private static let clearGenerationKey = "consolidation_clear_generation"
+
+    private static func generation(_ db: Database) throws -> Int {
+        guard let raw = try String.fetchOne(
+            db,
+            sql: "SELECT value FROM meta WHERE key = ?",
+            arguments: [clearGenerationKey]
+        ), let value = Int(raw) else { return 0 }
+        return value
+    }
 
     private static func setMeta(_ db: Database, key: String, value: String) throws {
         try db.execute(

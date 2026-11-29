@@ -175,7 +175,7 @@ final class SleepConsolidatorTests: XCTestCase {
               "proposals": [
                 {"op": "delete", "targetDocumentID": "\(noteID)", "reason": "删掉笔记"},
                 {"op": "delete", "targetDocumentID": "MEMORY.md", "reason": "删核心"},
-                {"op": "merge", "targetDocumentID": "\(noteID)", "replacementDocumentID": "\(cardID)", "reason": "合并"}
+                {"op": "merge", "targetDocumentID": "\(noteID)", "title": "合并候选", "body": "单独的合并候选", "category": "thoughts", "reason": "合并"}
               ],
               "journal": "不该写日记"
             }
@@ -393,13 +393,14 @@ final class SleepConsolidatorTests: XCTestCase {
         for _ in 0..<2 {
             do {
                 _ = try await engine.runNow()
-                XCTFail("更新不存在的卡应该失败")
-            } catch let error as MemoryStoreError {
-                XCTAssertEqual(error, .documentNotFound)
+                XCTFail("不存在的目标应该在落盘前拒绝")
+            } catch let error as SleepConsolidationError {
+                XCTAssertEqual(error, .malformedPlan)
             }
         }
-        let cards = try memoryFiles(under: "memories")
-        XCTAssertEqual(cards.count, 1)
+        XCTAssertTrue(try memoryFiles(under: "memories").isEmpty)
+        let pending = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(pending)
         let unset = try await store.distillationWatermark()
         XCTAssertNil(unset)
 
@@ -603,13 +604,21 @@ final class SleepConsolidatorTests: XCTestCase {
     func testRetryResumesTheSavedPlanWithoutCallingTheModelAgain() async throws {
         let store = try makeStore()
         let when = stamp()
+        let existing = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "thoughts",
+            title: "已有",
+            body: "原来的正文",
+            stableKey: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        )
         let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
         try await store.recordTurn(turn(session: session, id: "u-resume", text: "第一轮原话", at: when))
         let calls = CallCount()
+        let gate = FailGate(failAt: 2)
         let failing = """
         {"summary": null, "cards": [
           {"category": "thoughts", "title": "第一张", "body": "只该有一张", "confidence": 0.95},
-          {"documentID": "memories/thoughts/missing.md", "category": "thoughts", "title": "没有", "body": "不存在", "confidence": 0.99}
+          {"documentID": "\(existing)", "category": "thoughts", "title": "已有", "body": "更新后的正文", "confidence": 0.99}
         ], "proposals": [], "journal": null}
         """
         let llm = ScriptedLLM { _ in
@@ -620,30 +629,38 @@ final class SleepConsolidatorTests: XCTestCase {
             return failing
         }
         let engine = consolidator(store: store, llm: llm, enabled: true, ready: true)
+        engine.onBeforeMutation = { try gate.check() }
         do {
             _ = try await engine.runNow()
-            XCTFail("更新不存在的卡应该失败")
-        } catch let error as MemoryStoreError {
-            XCTAssertEqual(error, .documentNotFound)
-        }
-        XCTAssertEqual(llm.calls, 1)
-        XCTAssertEqual(try memoryFiles(under: "memories").count, 1)
-        try await store.recordTurn(turn(session: session, id: "u-extra", text: "失败后又聊了一轮", at: when.addingTimeInterval(3)))
-        do {
-            _ = try await engine.runNow()
-            XCTFail("续做时仍应该停在原来的失败步骤")
-        } catch let error as MemoryStoreError {
-            XCTAssertEqual(error, .documentNotFound)
+            XCTFail("第二次写入应该瞬时失败")
+        } catch is TransientWriteFailure {
         }
         XCTAssertEqual(llm.calls, 1)
         XCTAssertEqual(calls.value, 1)
-        let cards = try memoryFiles(under: "memories")
-        XCTAssertEqual(cards.count, 1)
-        let text = try String(contentsOf: cards[0], encoding: .utf8)
-        XCTAssertTrue(text.contains("只该有一张"))
-        XCTAssertFalse(text.contains("不该出现的新卡"))
-        let unset = try await store.distillationWatermark()
-        XCTAssertNil(unset)
+        let created = try memoryFiles(under: "memories").filter { url in
+            (try? String(contentsOf: url, encoding: .utf8))?.contains("只该有一张") == true
+        }
+        XCTAssertEqual(created.count, 1)
+        try await store.recordTurn(turn(session: session, id: "u-extra", text: "失败后又聊了一轮", at: when.addingTimeInterval(3)))
+        let resumed = try await engine.runNow()
+        guard case .completed(let report) = resumed else {
+            XCTFail("瞬时失败后应该续做原来的计划")
+            return
+        }
+        XCTAssertEqual(report.watermarkMessageID, "u-resume")
+        XCTAssertEqual(llm.calls, 1)
+        XCTAssertEqual(calls.value, 1)
+        let again = try memoryFiles(under: "memories").filter { url in
+            (try? String(contentsOf: url, encoding: .utf8))?.contains("只该有一张") == true
+        }
+        XCTAssertEqual(again.count, 1)
+        let updated = try String(contentsOf: memoryURL().appendingPathComponent(existing), encoding: .utf8)
+        XCTAssertTrue(updated.contains("更新后的正文"))
+        XCTAssertFalse(updated.contains("不该出现的新卡"))
+        let mark = try await store.distillationWatermark()
+        XCTAssertEqual(mark?.messageID, "u-resume")
+        let stillPending = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(stillPending)
     }
 
     func testFinishedBatchCommitsWatermarkAndProcessedIDsTogether() async throws {
@@ -784,6 +801,180 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertTrue(saved.contains("对上了"))
         XCTAssertTrue(saved.contains("别人先改了"))
         XCTAssertTrue(saved.contains("锁住"))
+    }
+
+    func testClearAllMemoriesDropsThePendingPlanAndStopsAnInFlightWrite() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-clear", text: "清空前的对话", at: when))
+        let plan = """
+        {"summary": "清空前的摘要", "cards": [
+          {"category": "thoughts", "title": "旧卡", "body": "清空前的卡片", "confidence": 0.95}
+        ], "proposals": [], "journal": "清空前的日记"}
+        """
+        let llm = ScriptedLLM { _ in plan }
+        let engine = SleepConsolidator(
+            store: store,
+            client: llm,
+            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
+            policy: policy(enabled: true, journal: true, localOnly: false),
+            conditions: FixedConsolidationCondition(ready: true)
+        )
+        let gate = FailGate(failAt: 1)
+        engine.onBeforeMutation = { try gate.check() }
+        do {
+            _ = try await engine.runNow()
+            XCTFail("应该在落盘前停住，把计划留在库里")
+        } catch is TransientWriteFailure {
+        }
+        XCTAssertEqual(llm.calls, 1)
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertTrue(parked)
+        try await store.clearAllMemories()
+        let cleared = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(cleared)
+        let idle = try await engine.runNow()
+        XCTAssertEqual(idle, .nothingToConsolidate)
+        XCTAssertEqual(llm.calls, 1)
+        let core = try await store.coreMemoryMarkdown()
+        XCTAssertFalse(core.contains("清空前的摘要"))
+        XCTAssertTrue(try memoryFiles(under: "memories").isEmpty)
+        XCTAssertTrue(try journalFiles().isEmpty)
+
+        let liveSession = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: liveSession, id: "u-live", text: "清空后又说了一句", at: when))
+        let hold = Hold()
+        let live = SleepConsolidator(
+            store: store,
+            client: ScriptedLLM { _ in plan },
+            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
+            policy: policy(enabled: true, journal: true, localOnly: false),
+            conditions: FixedConsolidationCondition(ready: true)
+        )
+        live.onBeforeMutation = { await hold.wait() }
+        let task = Task { try await live.runNow() }
+        for _ in 0..<50 where !hold.started {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await store.clearAllMemories()
+        hold.open()
+        do {
+            _ = try await task.value
+            XCTFail("清空之后正在进行的整理不应该写回")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .consolidationCleared)
+        }
+        let after = try await store.coreMemoryMarkdown()
+        XCTAssertFalse(after.contains("清空前的摘要"))
+        XCTAssertTrue(try memoryFiles(under: "memories").isEmpty)
+        XCTAssertTrue(try journalFiles().isEmpty)
+    }
+
+    func testDiscardPendingPlanLetsTheNextRunAskTheModelAgain() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-drop", text: "先停住", at: when))
+        let calls = CallCount()
+        let llm = ScriptedLLM { _ in
+            calls.value += 1
+            if calls.value == 1 {
+                return #"{"summary":"不该写回来的摘要","cards":[],"proposals":[],"journal":null}"#
+            }
+            return Self.quietPlan()
+        }
+        let engine = consolidator(store: store, llm: llm, enabled: true, ready: true)
+        let gate = FailGate(failAt: 1)
+        engine.onBeforeMutation = { try gate.check() }
+        do {
+            _ = try await engine.runNow()
+            XCTFail("第一次应该停在落盘前")
+        } catch is TransientWriteFailure {
+        }
+        try await engine.discardPendingPlan()
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(parked)
+        engine.onBeforeMutation = nil
+        let done = try await engine.runNow()
+        guard case .completed = done else {
+            XCTFail("丢掉旧计划后应该重新整理")
+            return
+        }
+        XCTAssertEqual(llm.calls, 2)
+        let core = try await store.coreMemoryMarkdown()
+        XCTAssertFalse(core.contains("不该写回来的摘要"))
+    }
+
+    func testRejectingAProposalDoesNotHideOrdinaryCards() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let first = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "甲",
+            body: "普通卡甲",
+            stableKey: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        )
+        let second = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "乙",
+            body: "普通卡乙",
+            stableKey: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        )
+        let merge = try await store.submitProposal(
+            action: .merge(targetDocumentID: first, replacementDocumentID: second),
+            reason: "误把普通卡当候选"
+        )
+        _ = try await store.resolveProposal(id: merge.id, decision: .reject)
+        let supersede = try await store.submitProposal(
+            action: .supersede(targetDocumentID: second, replacementDocumentID: first),
+            reason: "再误用一次"
+        )
+        _ = try await store.resolveProposal(id: supersede.id, decision: .reject)
+        let before = [
+            try await store.search("普通卡甲", limit: 3).map(\.documentID),
+            try await store.search("普通卡乙", limit: 3).map(\.documentID),
+        ]
+        XCTAssertEqual(before, [[first], [second]])
+        try await store.rebuildIndex()
+        let after = [
+            try await store.search("普通卡甲", limit: 3).map(\.documentID),
+            try await store.search("普通卡乙", limit: 3).map(\.documentID),
+        ]
+        XCTAssertEqual(after, before)
+        let firstText = try String(contentsOf: memoryURL().appendingPathComponent(first), encoding: .utf8)
+        let secondText = try String(contentsOf: memoryURL().appendingPathComponent(second), encoding: .utf8)
+        XCTAssertFalse(firstText.contains("proposal_status"))
+        XCTAssertFalse(secondText.contains("proposal_status"))
+
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-ordinary", text: "不要误伤", at: when))
+        let bad = """
+        {"summary": null, "cards": [], "proposals": [
+          {"op": "supersede", "targetDocumentID": "\(first)", "replacementDocumentID": "\(second)", "reason": "冒充候选"}
+        ], "journal": null}
+        """
+        let engine = consolidator(store: store, llm: ScriptedLLM { _ in bad }, enabled: true, ready: true)
+        do {
+            _ = try await engine.runNow()
+            XCTFail("把普通卡当成替换候选应该拒绝")
+        } catch let error as SleepConsolidationError {
+            XCTAssertEqual(error, .malformedPlan)
+        }
+        let mark = try await store.distillationWatermark()
+        XCTAssertNil(mark)
+        let still = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(still)
+        let quiet = consolidator(store: store, llm: ScriptedLLM { _ in Self.quietPlan() }, enabled: true, ready: true)
+        let done = try await quiet.runNow()
+        guard case .completed = done else {
+            XCTFail("拒绝冒充候选后，后面的对话应该还能整理")
+            return
+        }
+        let stillThere = try await store.search("普通卡甲", limit: 3)
+        XCTAssertEqual(stillThere.map(\.documentID), [first])
     }
 
     private func consolidator(store: MarkdownMemoryStore, llm: ScriptedLLM, enabled: Bool, ready: Bool) -> SleepConsolidator {
@@ -935,6 +1126,26 @@ private final class DataBox: @unchecked Sendable {
 
 private final class CallCount: @unchecked Sendable {
     var value = 0
+}
+
+private struct TransientWriteFailure: Error {}
+
+private final class FailGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen = 0
+    private let failAt: Int
+
+    init(failAt: Int) {
+        self.failAt = failAt
+    }
+
+    func check() throws {
+        lock.lock()
+        seen += 1
+        let hit = seen == failAt
+        lock.unlock()
+        if hit { throw TransientWriteFailure() }
+    }
 }
 
 private final class SSETransport: @unchecked Sendable {

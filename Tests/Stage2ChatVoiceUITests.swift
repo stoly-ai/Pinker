@@ -95,7 +95,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let provider = FakeRecognizer(result: "今天喝热茶")
         let voice = VoiceChatCoordinator(provider: provider, capture: capture, clock: clock, cue: cue, tts: queue)
         var transcript = ""
-        voice.onTranscript = { transcript = $0 }
+        voice.onTranscript = { text, _ in transcript = text }
         speaker.onStop = { order.events.append("mute") }
         await voice.beginTalking()
         XCTAssertEqual(Array(order.events.prefix(2)), ["mute", "cue"])
@@ -137,7 +137,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let capture = FakeCapture()
         let voice = VoiceChatCoordinator(provider: provider, capture: capture, clock: RecordingClock(),
                                          cue: OrderCue(log: EventLog()), tts: queue)
-        voice.onTranscript = { chat.submit($0) }
+        voice.onTranscript = { text, _ in chat.submit(text) }
         await voice.beginTalking()
         await voice.endTalking()
         await chat.waitUntilIdle()
@@ -485,7 +485,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             cue: OrderCue(log: EventLog()), tts: StreamingTTSQueue(speaker: RecordingSpeaker())
         )
         var transcript = ""
-        voice.onTranscript = { transcript = $0 }
+        voice.onTranscript = { text, _ in transcript = text }
         let begin = Task { await voice.beginTalking() }
         while !capture.entered { await Task.yield() }
         await voice.endTalking()
@@ -613,7 +613,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         )
         var transcript = ""
         var fallback = ""
-        voice.onTranscript = { transcript = $0 }
+        voice.onTranscript = { text, _ in transcript = text }
         voice.onFallback = { fallback = $0 }
         await voice.beginTalking()
         await voice.endTalking()
@@ -712,7 +712,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             if arbiter.state == .ai(.listening) { sawListening = true }
         }
         chat.send = { arbiter.handle($0) }
-        voice.onTranscript = { chat.submit($0) }
+        voice.onTranscript = { text, _ in chat.submit(text) }
         await voice.beginTalking()
         await voice.endTalking()
         XCTAssertTrue(sawListening)
@@ -812,8 +812,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             provider: FakeRecognizer(result: "迟到的一句"), capture: FakeCapture(), clock: RecordingClock(),
             cue: OrderCue(log: EventLog()), tts: queue
         )
-        voice.onTranscript = { text in
-            guard !surface.focusHidden else { return }
+        voice.onTranscript = { text, serial in
+            guard !surface.focusHidden, voice.canSubmit(serial) else { return }
             chat.submit(text)
         }
         surface.onEnterStealth = { Task { await voice.cancelTalking() } }
@@ -825,6 +825,63 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertTrue(speaker.spoken.isEmpty)
         XCTAssertTrue(shown.isEmpty)
         XCTAssertNil(surface.bubbleText)
+    }
+
+    @MainActor
+    func testReleasedRoundIsDiscardedIfStealthOpensBeforeTheTranscript() async throws {
+        let speaker = RecordingSpeaker()
+        let queue = StreamingTTSQueue(speaker: speaker)
+        let surface = ChatSurface()
+        let recognizer = HeldFinalRecognizer(result: "隐身之后才回来")
+        var requests: [String] = []
+        let chat = ChatTurnController(tts: queue) { text, _ in
+            requests.append(text)
+            return AsyncThrowingStream { continuation in
+                continuation.yield(.text("不该播报。"))
+                continuation.finish()
+            }
+        }
+        chat.needsOnboarding = { false }
+        var shown = ""
+        chat.onVisibleText = { text in
+            guard !text.isEmpty, surface.showReply(text) else { return }
+            shown = text
+        }
+        var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
+        arbiter.handle(.sideHide(edge: .left))
+        let voice = VoiceChatCoordinator(
+            provider: recognizer, capture: FakeCapture(), clock: RecordingClock(),
+            cue: OrderCue(log: EventLog()), tts: queue
+        )
+        voice.send = { arbiter.handle($0) }
+        chat.send = { arbiter.handle($0) }
+        voice.onTranscript = { text, serial in
+            guard !surface.focusHidden, voice.canSubmit(serial) else { return }
+            chat.submit(text)
+        }
+        surface.onEnterStealth = { Task { await voice.cancelTalking() } }
+        await voice.beginTalking()
+        let ending = Task { await voice.endTalking() }
+        var spins = 0
+        while !recognizer.readyToFinish && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(recognizer.readyToFinish)
+        XCTAssertEqual(arbiter.state, .ai(.listening))
+        surface.setFocusHidden(true)
+        await voice.cancelTalking()
+        XCTAssertNotEqual(arbiter.state, .ai(.listening))
+        surface.setFocusHidden(false)
+        recognizer.release()
+        await ending.value
+        await chat.waitUntilIdle()
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertTrue(speaker.spoken.isEmpty)
+        XCTAssertTrue(shown.isEmpty)
+        XCTAssertNil(surface.bubbleText)
+        XCTAssertNotEqual(arbiter.state, .ai(.listening))
+        XCTAssertEqual(arbiter.state, .sideHide(.left))
     }
 
     @MainActor
@@ -1008,6 +1065,38 @@ private final class PartialThenFailRecognizer: SpeechToTextProvider {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+}
+
+@MainActor
+private final class HeldFinalRecognizer: SpeechToTextProvider {
+    let result: String
+    private(set) var readyToFinish = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    init(result: String) { self.result = result }
+
+    func availability() async -> SpeechAvailability { .ready(.legacyOnDevice) }
+
+    func transcribe(_ audio: AsyncStream<SpeechAudioBuffer>) -> AsyncThrowingStream<SpeechCaptureEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { @MainActor in
+                for await _ in audio {}
+                let released: Void = await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
+                    self.gate = gate
+                    self.readyToFinish = true
+                }
+                _ = released
+                continuation.yield(.final(self.result))
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func release() {
+        gate?.resume()
+        gate = nil
     }
 }
 

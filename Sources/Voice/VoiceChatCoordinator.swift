@@ -58,7 +58,7 @@ enum MicCueTone {
 @MainActor
 final class VoiceChatCoordinator {
     var preRoll: Duration = .milliseconds(400)
-    var onTranscript: (String) -> Void = { _ in }
+    var onTranscript: (String, Int) -> Void = { _, _ in }
     var onFallback: (String) -> Void = { _ in }
     var onBargeIn: () -> Void = {}
     var send: (PetStateEvent) -> Void = { _ in }
@@ -74,6 +74,7 @@ final class VoiceChatCoordinator {
     private var captureOwner: Int?
     private var pressSerial = 0
     private var heldSerial: Int?
+    private var discardThroughSerial = 0
 
     init(provider: any SpeechToTextProvider, capture: any SpeechAudioCapturing, clock: any VoiceClock,
          cue: any MicCuePlaying, tts: StreamingTTSQueue) {
@@ -163,11 +164,11 @@ final class VoiceChatCoordinator {
             } catch {
                 buffer.record(text: nil, isFinal: false, error: true)
             }
-            let discarded = self.rounds[serial]?.discard == true
+            let discarded = serial <= self.discardThroughSerial || self.rounds[serial]?.discard == true
             self.finishListening(serial)
-            guard !discarded else { return }
+            guard !discarded, self.canSubmit(serial) else { return }
             if let cleaned = buffer.deliverable {
-                self.onTranscript(cleaned)
+                self.onTranscript(cleaned, serial)
             } else {
                 self.onFallback(buffer.failed
                     ? (SpeechCaptureFailure.recognitionFailed.errorDescription ?? "没有听清，已改用文字输入。")
@@ -182,9 +183,26 @@ final class VoiceChatCoordinator {
         await closeHeld(discard: false)
     }
 
-    /// 取消并丢弃：停掉这一轮采集，迟到的转写不再发送。
+    /// 取消并丢弃：无论手指是否还按着，所有还没送出的轮次都不再发送。
     func cancelTalking() async {
-        await closeHeld(discard: true)
+        discardPendingTalk()
+    }
+
+    /// 进入彻底隐身时同步调用：已松键、仍在等转写的轮次也一并丢弃。
+    func discardPendingTalk() {
+        discardThroughSerial = max(discardThroughSerial, pressSerial)
+        heldSerial = nil
+        let pending = rounds.keys.filter { $0 <= discardThroughSerial }
+        for serial in pending {
+            rounds[serial]?.discard = true
+            releaseCapture(ownedBy: serial)
+            finishListening(serial)
+            rounds[serial]?.recognition?.cancel()
+        }
+    }
+
+    func canSubmit(_ serial: Int) -> Bool {
+        serial > discardThroughSerial
     }
 
     private func closeHeld(discard: Bool) async {

@@ -93,8 +93,8 @@ final class ChatExperience {
             provider: provider, capture: capture, clock: SystemVoiceClock(), cue: ToneMicCue(), tts: tts
         )
         voice.onBargeIn = { [weak turn] in turn?.cancel() }
-        voice.onTranscript = { [weak self] text in
-            guard let self, !self.surface.focusHidden else { return }
+        voice.onTranscript = { [weak self] text, serial in
+            guard let self, !self.surface.focusHidden, self.voice?.canSubmit(serial) == true else { return }
             self.chat?.submit(text)
         }
         voice.onFallback = { [weak self] message in
@@ -120,7 +120,7 @@ final class ChatExperience {
     }
 
     private func silenceForStealth() {
-        Task { await voice?.cancelTalking() }
+        voice?.discardPendingTalk()
         chat?.cancel()
         hud?.dismiss()
     }

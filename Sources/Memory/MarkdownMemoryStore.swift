@@ -263,8 +263,9 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
 
     func rebuildIndex() async throws {
         try withLock {
+            let preserved = try database.invalidationStamps()
             try database.removeAllDocuments()
-            try scanFiles()
+            try scanFiles(preservedInvalidAt: preserved)
             try database.rebuild()
         }
     }
@@ -383,7 +384,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 for name in names where name.hasSuffix(".md") && !Self.shouldIgnoreName(name) {
                     let path = "\(relative)/\(name)"
                     if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: path) { continue }
-                    guard isActiveOrdinaryMemoryCardLocked(path) else { continue }
+                    guard try isActiveOrdinaryMemoryCardLocked(path) else { continue }
                     guard let data = try? readNoFollow(path),
                           let text = String(data: data, encoding: .utf8) else { continue }
                     let title = Self.frontmatterValue("title", in: text) ?? name
@@ -640,8 +641,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         if current != expected { throw MemoryStoreError.consolidationCleared }
     }
 
-    /// 只有 memories/ 下、没有待审或失效标记的普通记忆卡可以原地更新。
-    private func isActiveOrdinaryMemoryCardLocked(_ relative: String) -> Bool {
+    /// 只有 memories/ 下、文件头和索引都没有待审或失效标记的普通记忆卡可以原地更新。
+    private func isActiveOrdinaryMemoryCardLocked(_ relative: String) throws -> Bool {
         let parts = relative.split(separator: "/").map(String.init)
         guard parts.count == 3, parts[0] == "memories" else { return false }
         guard ["preferences", "plans", "thoughts", "life"].contains(parts[1]) else { return false }
@@ -653,11 +654,17 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         let status = Self.frontmatterValue("proposal_status", in: text)
         if status == "pending" || status == "rejected" { return false }
         if let invalid = Self.frontmatterValue("invalid_at", in: text), !invalid.isEmpty { return false }
+        if let indexed = try database.lookup(id: relative), indexed.invalidAt != nil { return false }
         return true
     }
 
+    /// 造出旧版「只在索引里失效、文件头没写」的卡片。正式失效路径会尽量同时写文件头。
+    func markIndexInvalidWithoutFile(id: String, at date: Date) async throws {
+        try database.setInvalidAt(id: id, date: date)
+    }
+
     func isActiveOrdinaryMemoryCard(_ id: String) async throws -> Bool {
-        try withLock { isActiveOrdinaryMemoryCardLocked(id) }
+        try withLock { try isActiveOrdinaryMemoryCardLocked(id) }
     }
 
     private func timestamp() throws -> Date {
@@ -835,6 +842,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             )
             return
         }
+        let when = try timestamp()
         let fingerprint: String
         if removeFile {
             if AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: ref.path),
@@ -843,8 +851,9 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 try FileManager.default.removeItem(at: url)
             }
             fingerprint = Self.absentFingerprint
+            try database.setInvalidAt(id: target, date: when)
         } else {
-            fingerprint = currentFingerprint(ref.path)
+            fingerprint = try persistInvalidation(ref, at: when)
         }
         try database.insertAIChange(
             StoredAIChange(
@@ -852,11 +861,30 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 documentID: target,
                 action: action,
                 beforeMarkdown: snapshot,
-                createdAt: try timestamp(),
+                createdAt: when,
                 fingerprint: fingerprint
             )
         )
-        try database.setInvalidAt(id: target, date: try timestamp())
+    }
+
+    /// 失效尽量写进文件头。写不进去时仍保留索引里的失效时间，避免旧卡被重新搜到。
+    private func persistInvalidation(_ ref: StoredDocumentRef, at when: Date) throws -> String {
+        let original = currentFingerprint(ref.path)
+        let canWrite = ref.path.hasSuffix(".md")
+            && !AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: ref.path)
+            && AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: ref.path)
+        if canWrite {
+            do {
+                let data = try proposalBytes(relative: ref.path, status: nil, invalidAt: when, clearInvalid: false)
+                try writeAnchored(relative: ref.path, data: data)
+                return Self.sha256(data)
+            } catch {
+                try database.setInvalidAt(id: ref.id, date: when)
+                return original
+            }
+        }
+        try database.setInvalidAt(id: ref.id, date: when)
+        return original
     }
 
     private func rewriteCard(_ relative: String, category: String, title: String, body: String) throws {
@@ -868,7 +896,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) else {
             throw MemoryStoreError.documentNotFound
         }
-        guard isActiveOrdinaryMemoryCardLocked(relative) else {
+        guard try isActiveOrdinaryMemoryCardLocked(relative) else {
             throw MemoryStoreError.pathEscape
         }
         let before = try readNoFollow(relative)
@@ -1064,17 +1092,17 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return Self.sha256(data)
     }
 
-    private func scanFiles() throws {
-        try scanDirectory(relative: "")
+    private func scanFiles(preservedInvalidAt: [String: Date] = [:]) throws {
+        try scanDirectory(relative: "", preservedInvalidAt: preservedInvalidAt)
     }
 
-    private func scanDirectory(relative: String) throws {
+    private func scanDirectory(relative: String, preservedInvalidAt: [String: Date]) throws {
         let names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: relative)
         for name in names where !Self.shouldIgnoreName(name) {
             let child = relative.isEmpty ? name : "\(relative)/\(name)"
             if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: child) { continue }
             if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: child) {
-                try scanDirectory(relative: child)
+                try scanDirectory(relative: child, preservedInvalidAt: preservedInvalidAt)
                 continue
             }
             let data: Data
@@ -1086,18 +1114,19 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             if child.hasSuffix(".jsonl") {
                 try indexSession(relative: child, data: data)
             } else if child.hasSuffix(".md") {
-                try indexMarkdown(relative: child, data: data)
+                try indexMarkdown(relative: child, data: data, preservedInvalidAt: preservedInvalidAt[child])
             }
         }
     }
 
-    private func indexMarkdown(relative: String, data: Data) throws {
+    private func indexMarkdown(relative: String, data: Data, preservedInvalidAt: Date? = nil) throws {
         guard let text = String(data: data, encoding: .utf8) else { throw MemoryStoreError.invalidText }
         let parsed = Self.parse(text)
         let created = parsed.created ?? fileDate(relative) ?? now()
         guard MemoryRanking.isUsable(created) else { throw MemoryStoreError.invalidDate }
         let updated = try timestamp()
         let content = parsed.body.isEmpty ? text : parsed.body
+        let fromFile = Self.hiddenDate(status: parsed.proposalStatus, invalidAt: parsed.invalidAt, fallback: created)
         try database.upsert(
             MemoryDocument(
                 id: relative,
@@ -1109,7 +1138,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 tags: parsed.tags,
                 createdAt: created,
                 updatedAt: updated,
-                invalidAt: Self.hiddenDate(status: parsed.proposalStatus, invalidAt: parsed.invalidAt, fallback: created)
+                invalidAt: fromFile ?? preservedInvalidAt
             )
         )
     }

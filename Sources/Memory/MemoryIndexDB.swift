@@ -254,6 +254,23 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    /// 重建索引前抄下已有失效时间。键同时覆盖文档编号和路径。
+    func invalidationStamps() throws -> [String: Date] {
+        try queue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, path, invalid_at FROM documents WHERE invalid_at IS NOT NULL"
+            )
+            var stamps: [String: Date] = [:]
+            for row in rows {
+                guard let date: Date = row["invalid_at"] else { continue }
+                if let id: String = row["id"], !id.isEmpty { stamps[id] = date }
+                if let path: String = row["path"], !path.isEmpty { stamps[path] = date }
+            }
+            return stamps
+        }
+    }
+
     func removeAllDocuments() throws {
         try queue.write { db in
             try db.execute(sql: "DELETE FROM documents")

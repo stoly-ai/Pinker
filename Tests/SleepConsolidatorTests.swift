@@ -987,6 +987,74 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertEqual(report.watermarkMessageID, "u-after-candidate")
     }
 
+    func testLegacyIndexOnlyInvalidCardStaysOutOfTheCatalogAndSearch() async throws {
+        let store = try makeStore()
+        let ordinary = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "普通卡",
+            body: "还能看见的普通卡",
+            stableKey: String(repeating: "c", count: 64)
+        )
+        let legacy = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "thoughts",
+            title: "旧卡",
+            body: "只在索引里失效的旧卡",
+            stableKey: String(repeating: "d", count: 64)
+        )
+        let visible = try await store.search("只在索引里失效的旧卡", limit: 3)
+        XCTAssertEqual(visible.map(\.documentID), [legacy])
+        try await store.markIndexInvalidWithoutFile(id: legacy, at: stamp())
+        let before = try String(contentsOf: memoryURL().appendingPathComponent(legacy), encoding: .utf8)
+        XCTAssertFalse(before.contains("invalid_at"))
+        XCTAssertFalse(before.contains("proposal_status"))
+        let hidden = try await store.search("只在索引里失效的旧卡", limit: 3)
+        XCTAssertTrue(hidden.isEmpty)
+
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-legacy", text: "不要改旧卡", at: when))
+        let plan = """
+        {"summary": null, "cards": [
+          {"documentID": "\(legacy)", "category": "thoughts", "title": "旧卡", "body": "不该写回来", "confidence": 0.95}
+        ], "proposals": [], "journal": null}
+        """
+        let llm = ScriptedLLM { _ in plan }
+        do {
+            _ = try await consolidator(store: store, llm: llm, enabled: true, ready: true).runNow()
+            XCTFail("只在索引里失效的旧卡不应该被高把握更新")
+        } catch let error as SleepConsolidationError {
+            XCTAssertEqual(error, .malformedPlan)
+        }
+        let prompt = llm.prompts.joined(separator: "\n")
+        XCTAssertTrue(prompt.contains(ordinary))
+        XCTAssertFalse(prompt.contains(legacy))
+        do {
+            _ = try await store.applyHighConfidenceCard(
+                existingDocumentID: legacy,
+                category: "thoughts",
+                title: "旧卡",
+                body: "不该写回来"
+            )
+            XCTFail("直接更新只在索引里失效的旧卡也应该被拒绝")
+        } catch let error as MemoryStoreError {
+            XCTAssertEqual(error, .pathEscape)
+        }
+        let untouched = try String(contentsOf: memoryURL().appendingPathComponent(legacy), encoding: .utf8)
+        XCTAssertFalse(untouched.contains("invalid_at"))
+        XCTAssertTrue(untouched.contains("只在索引里失效的旧卡"))
+        XCTAssertFalse(untouched.contains("不该写回来"))
+
+        try await store.rebuildIndex()
+        let after = try await store.search("只在索引里失效的旧卡", limit: 3)
+        XCTAssertTrue(after.isEmpty)
+        let kept = try await store.search("还能看见的普通卡", limit: 3)
+        XCTAssertEqual(kept.map(\.documentID), [ordinary])
+        let parked = try await store.hasPendingConsolidationJob()
+        XCTAssertFalse(parked)
+    }
+
     func testClearAllMemoriesDropsThePendingPlanAndStopsAnInFlightWrite() async throws {
         let store = try makeStore()
         let when = stamp()

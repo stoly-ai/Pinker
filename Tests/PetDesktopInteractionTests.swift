@@ -188,6 +188,54 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testConsecutiveSummonsRetargetsInFlightTravel() async throws {
+        let desktop = try liveDesktop()
+        defer { desktop.setFocusHidden(true) }
+        desktop.setReduceMotionForTests(false)
+        let overlay = try XCTUnwrap(desktop.overlayPanel)
+        let start = overlay.frame.origin
+        let size = overlay.frame.size
+        let bounds = try XCTUnwrap((overlay.screen ?? NSScreen.main)?.visibleFrame)
+        let first = click(forOrigin: CGPoint(x: start.x - 220, y: start.y), window: size)
+        let second = click(forOrigin: CGPoint(x: start.x - 100, y: start.y), window: size)
+        let firstStop = PetWindowGeometry.origin(
+            CGPoint(x: first.x - size.width / 2, y: first.y - 12), for: size, in: bounds)
+        let secondStop = PetWindowGeometry.origin(
+            CGPoint(x: second.x - size.width / 2, y: second.y - 12), for: size, in: bounds)
+        XCTAssertNotEqual(firstStop.x, secondStop.x, accuracy: 1)
+
+        desktop.summon(to: first)
+        desktop.summon(to: second)
+        XCTAssertTrue(desktop.isSummoning)
+        desktop.noteAmbient(idleSeconds: 4, activity: .none)
+        XCTAssertTrue(desktop.isSummoning)
+        try await waitUntil(originOf: desktop, equals: secondStop)
+        XCTAssertEqual(overlay.frame.origin.x, secondStop.x, accuracy: 1)
+        XCTAssertNotEqual(overlay.frame.origin.x, firstStop.x, accuracy: 1)
+    }
+
+    @MainActor
+    func testSummonInterruptsIdleWalkAndRunsToTheClick() async throws {
+        let desktop = try liveDesktop()
+        defer { desktop.setFocusHidden(true) }
+        desktop.setReduceMotionForTests(false)
+        let overlay = try XCTUnwrap(desktop.overlayPanel)
+        let start = overlay.frame.origin
+        let size = overlay.frame.size
+        let bounds = try XCTUnwrap((overlay.screen ?? NSScreen.main)?.visibleFrame)
+        desktop.beginIdleTravelForTests(right: false, running: true)
+        try await waitUntil(originOf: desktop) { $0.x < start.x - 16 }
+        let click = click(forOrigin: start, window: size)
+        let stop = PetWindowGeometry.origin(
+            CGPoint(x: click.x - size.width / 2, y: click.y - 12), for: size, in: bounds)
+        desktop.summon(to: click)
+        XCTAssertTrue(desktop.isSummoning)
+        try await waitUntil(originOf: desktop, equals: stop)
+        XCTAssertEqual(overlay.frame.origin.x, stop.x, accuracy: 1)
+        XCTAssertGreaterThan(overlay.frame.origin.x, start.x - 16)
+    }
+
+    @MainActor
     func testIncognitoSwitchPersistsOnlyThePreference() throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
@@ -199,5 +247,40 @@ final class PetDesktopInteractionTests: XCTestCase {
         XCTAssertEqual(Set(defaults.persistentDomain(forName: domain)?.keys.map { $0 } ?? []),
                        [PetDesktopPreferences.incognitoKey])
         XCTAssertTrue(PetDesktopController(defaults: defaults).incognito)
+    }
+
+    @MainActor
+    private func liveDesktop() throws -> PetDesktopController {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        let desktop = PetDesktopController(defaults: defaults)
+        desktop.start()
+        desktop.setDesktopSummonEnabled(false)
+        return desktop
+    }
+
+    private func click(forOrigin origin: CGPoint, window: CGSize) -> CGPoint {
+        CGPoint(x: origin.x + window.width / 2, y: origin.y + 12)
+    }
+
+    @MainActor
+    private func waitUntil(originOf desktop: PetDesktopController, equals expected: CGPoint,
+                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil(originOf: desktop, file: file, line: line) {
+            abs($0.x - expected.x) < 1 && abs($0.y - expected.y) < 1
+        }
+    }
+
+    @MainActor
+    private func waitUntil(originOf desktop: PetDesktopController,
+                           file: StaticString = #filePath, line: UInt = #line,
+                           predicate: (CGPoint) -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            if let origin = desktop.overlayPanel?.frame.origin, predicate(origin) { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("pet origin \(String(describing: desktop.overlayPanel?.frame.origin)) did not match in time",
+                file: file, line: line)
     }
 }

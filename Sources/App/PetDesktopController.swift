@@ -307,9 +307,13 @@ final class PetDesktopController {
             CGPoint(x: point.x - windowSize.width / 2, y: point.y - 12),
             for: windowSize, in: bounds
         )
+        cancelTravel(includingSummon: false)
         summonTarget = target
         summonBounds = bounds
         panicUntil = nil
+        heldPose = nil
+        let originX = desktopOrigin?.x ?? overlay?.frame.minX ?? target.x
+        startTravel(right: target.x >= originX, running: true, target: target)
         synchronize(force: true)
     }
 
@@ -486,12 +490,20 @@ final class PetDesktopController {
         }
     }
 
+    func setReduceMotionForTests(_ reduce: Bool) { setReduceMotion(reduce) }
+
+    func beginIdleTravelForTests(right: Bool, running: Bool) {
+        startTravel(right: right, running: running)
+    }
+
     private func startTravel(right: Bool, running: Bool, target: CGPoint? = nil) {
+        walkTask?.cancel()
+        walkTask = nil
         guard !reduceMotion else {
             if let target {
                 desktopOrigin = target
                 overlay?.setFrameOrigin(target)
-                finishSummon()
+                finishSummon(arrivedAt: target)
             }
             return
         }
@@ -508,6 +520,7 @@ final class PetDesktopController {
         guard let origin = desktopOrigin, let bounds = screenForDesktop()?.visibleFrame,
               let overlay else { return false }
         if let target {
+            guard summonTarget == target else { return false }
             let dx = target.x - origin.x
             let dy = target.y - origin.y
             if hypot(dx, dy) <= 8 {
@@ -515,7 +528,7 @@ final class PetDesktopController {
                 desktopOrigin = dest
                 overlay.setFrameOrigin(dest)
                 persistPosition()
-                finishSummon()
+                finishSummon(arrivedAt: target)
                 return false
             }
             let step: CGFloat = 8
@@ -533,7 +546,8 @@ final class PetDesktopController {
         return true
     }
 
-    private func finishSummon() {
+    private func finishSummon(arrivedAt target: CGPoint) {
+        guard summonTarget == target else { return }
         summonTarget = nil
         summonBounds = nil
         walkTask = nil

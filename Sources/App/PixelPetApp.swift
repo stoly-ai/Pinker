@@ -10,6 +10,9 @@ struct PixelPetApp: App {
             Toggle("彻底隐身 / 专注模式", isOn: Binding(
                 get: { desktop.focusHidden }, set: desktop.setFocusHidden
             ))
+            Toggle("双击桌面召唤", isOn: Binding(
+                get: { desktop.desktopSummonEnabled }, set: desktop.setDesktopSummonEnabled
+            ))
             Toggle("无痕对话模式", isOn: Binding(get: { desktop.incognito }, set: desktop.setIncognito))
             Text("无痕对话不写入本地记忆库。使用云端模型时，消息仍会发送给模型提供商。")
             Button("和桌宠聊天 (⌃⌥K)") { appDelegate.experience.openTextInput() }

@@ -71,6 +71,7 @@ final class ChatExperience {
         turn.onNeedsOnboarding = { [weak self] in self?.showOnboarding() }
         turn.send = { [weak self] event in self?.desktop.send(event) }
         turn.onVisibleText = { [weak self] text in self?.showReply(text) }
+        turn.onFailure = { [weak self] in self?.desktop.noteFailure() }
         chat = turn
         hud = BubbleHUDPanel { [weak self] text in self?.submitFromHUD(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
@@ -152,6 +153,8 @@ final class ChatExperience {
             setLoginEnabled: { [weak self] in self?.desktop.setLoginEnabled($0) },
             importPack: { [weak self] in self?.desktop.choosePack() },
             useBuiltInPack: { [weak self] in self?.desktop.useBuiltIn() },
+            summonEnabled: { [weak self] in self?.desktop.desktopSummonEnabled ?? true },
+            setSummonEnabled: { [weak self] in self?.desktop.setDesktopSummonEnabled($0) },
             runSleepNow: { [weak self] in await self?.consolidateNow() },
             loadDiagnostics: { [weak self] in
                 guard let self else {

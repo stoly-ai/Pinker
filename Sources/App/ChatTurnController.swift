@@ -8,6 +8,7 @@ final class ChatTurnController {
     var onNeedsOnboarding: () -> Void = {}
     var onVisibleText: (String) -> Void = { _ in }
     var onAudible: (Bool) -> Void = { _ in }
+    var onFailure: () -> Void = {}
     var send: (PetStateEvent) -> Void = { _ in }
     private let reply: (String, Bool) -> AsyncThrowingStream<LLMOutputChunk, Error>
     private var task: Task<Void, Never>?
@@ -65,6 +66,9 @@ final class ChatTurnController {
             if token != generation { return }
             let message = (error as? LocalizedError)?.errorDescription ?? "这次没能说完"
             onVisibleText(message)
+            onFailure()
+            endInteraction()
+            return
         }
         if token != generation { return }
         if !visible.isEmpty, let interactionID {

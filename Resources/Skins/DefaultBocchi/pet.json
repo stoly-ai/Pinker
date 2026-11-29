@@ -9,8 +9,8 @@
   ],
   "baselineRatio": 0.88,
   "states": {
-    "idle": {
-      "dir": "frames_256x256/idle",
+    "strumming_guitar": {
+      "dir": "frames_256x256/strumming_guitar",
       "frames": 24,
       "fps": 8,
       "loop": true
@@ -39,8 +39,8 @@
       "fps": 8,
       "loop": true
     },
-    "running": {
-      "dir": "frames_256x256/running",
+    "play_guitar": {
+      "dir": "frames_256x256/play_guitar",
       "frames": 24,
       "fps": 8,
       "loop": true
@@ -83,6 +83,30 @@
     },
     "play_phone": {
       "dir": "frames_256x256/play_phone",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "drag": {
+      "dir": "frames_256x256/drag",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "play_game": {
+      "dir": "frames_256x256/play_game",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "strumming_guitar_2": {
+      "dir": "frames_256x256/strumming_guitar_2",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    },
+    "idle": {
+      "dir": "frames_256x256/idle",
       "frames": 24,
       "fps": 8,
       "loop": true

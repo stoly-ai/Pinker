@@ -9,6 +9,7 @@ final class CompanionBubblePanel: NSPanel {
     private var remaining: TimeInterval = 0
     private var hovering = false
     private var fading = false
+    private var generation = 0
     private var timer: Timer?
 
     init() {
@@ -44,6 +45,7 @@ final class CompanionBubblePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func present(_ text: String, above pet: CGRect, in bounds: CGRect, seconds: TimeInterval) {
+        generation += 1
         clearState()
         self.text = text
         remaining = seconds
@@ -70,10 +72,22 @@ final class CompanionBubblePanel: NSPanel {
     }
 
     func setHoveringForTests(_ inside: Bool) { setHovering(inside) }
+    var displayedLine: String? { isVisible ? text : nil }
+    var isFadingForTests: Bool { fading }
+
+    func beginFadeForTests() {
+        hideAt = Date().addingTimeInterval(-1)
+        tick()
+    }
 
     private func setHovering(_ inside: Bool) {
         if inside {
-            if let hideAt { remaining = max(0, hideAt.timeIntervalSinceNow) }
+            generation += 1
+            if fading {
+                remaining = max(0.2, remaining)
+            } else if let hideAt {
+                remaining = max(0, hideAt.timeIntervalSinceNow)
+            }
             hovering = true
             fading = false
             NSAnimationContext.runAnimationGroup { context in
@@ -105,6 +119,8 @@ final class CompanionBubblePanel: NSPanel {
 
     private func tick() {
         guard !hovering, let hideAt, Date() >= hideAt else { return }
+        generation += 1
+        let token = generation
         fading = true
         timer?.invalidate()
         timer = nil
@@ -112,12 +128,7 @@ final class CompanionBubblePanel: NSPanel {
             context.duration = 0.35
             animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            guard let self else { return }
-            if self.hovering {
-                self.fading = false
-                self.alphaValue = 1
-                return
-            }
+            guard let self, self.generation == token, !self.hovering else { return }
             self.orderOut(nil)
         }
     }

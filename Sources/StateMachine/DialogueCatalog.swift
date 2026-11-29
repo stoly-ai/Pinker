@@ -7,13 +7,16 @@ enum DialogueScene: String, CaseIterable, Equatable {
 
     var pose: String {
         switch self {
-        case .click, .petting, .morning: "waving"
+        case .click, .morning: "waving"
+        case .petting: "jumping"
         case .idle: "play_phone"
         case .overwork: "failed"
         case .appWorking: "review"
         case .appVideo: "watch_tv"
+        case .appMusic: "strumming_guitar"
+        case .appBrowsing: "play_phone"
         case .meal: "eat"
-        case .appMusic, .appBrowsing, .lateNight: "waiting"
+        case .lateNight: "waiting"
         }
     }
 }
@@ -61,6 +64,14 @@ enum DialogueCatalog {
     static func book(forImported directory: URL?) -> DialogueBook {
         if let directory, let loaded = load(from: directory) { return loaded }
         return .fallback
+    }
+
+    static func rotationKey(directory: URL?, book: DialogueBook) -> String {
+        let path = directory?.path ?? "fallback"
+        let body = DialogueScene.allCases.map { scene in
+            (book.lines[scene] ?? []).joined(separator: "\u{1f}")
+        }.joined(separator: "\u{1e}")
+        return path + "\n" + body
     }
 
     static func bundled(in bundle: Bundle = .main) -> DialogueBook {

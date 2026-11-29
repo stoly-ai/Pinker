@@ -140,8 +140,17 @@ enum MeetingHardware {
         return list.prefix(count).contains { $0.mNumberChannels > 0 }
     }
 
+    static var bufferListHeaderBytes: Int {
+        MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) ?? MemoryLayout<UInt32>.size
+    }
+
     static func bufferListIsValid(byteCount: Int, bufferCount: Int) -> Bool {
-        bufferCount >= 0
-            && byteCount >= MemoryLayout<UInt32>.size + bufferCount * MemoryLayout<AudioBuffer>.size
+        guard bufferCount >= 0 else { return false }
+        let offset = bufferListHeaderBytes
+        let stride = MemoryLayout<AudioBuffer>.stride
+        if bufferCount > 0 {
+            guard stride > 0, bufferCount <= (Int.max - offset) / stride else { return false }
+        }
+        return byteCount >= offset + bufferCount * stride
     }
 }

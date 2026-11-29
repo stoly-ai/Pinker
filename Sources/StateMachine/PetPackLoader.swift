@@ -97,9 +97,9 @@ struct PetPack {
 enum PetPackLoader {
     static let maximumDimension = 4096
     static let maximumFrames = 128
-    static let maximumSequenceFrames = 512
+    static let maximumSequenceFrames = 1_024
     private static let maximumFramesPerState = 64
-    private static let maximumSequencePixels = 32_000_000
+    private static let maximumSequencePixels = 64_000_000
     private static let maximumImageBytes = 24 * 1024 * 1024
     private static let maximumManifestBytes = 64 * 1024
 
@@ -351,15 +351,19 @@ enum PetPackLoader {
             var indices: [Int] = []
             for number in 1...state.frames {
                 let relative = "\(state.dir)/" + String(format: "%0*d.png", digits, number)
-                guard let decoded = try image(relative, root: root) else { throw Error.missing(relative) }
-                if let expectedSize, decoded.width != expectedSize.width || decoded.height != expectedSize.height {
+                guard let inspected = try inspectImage(relative, root: root) else { throw Error.missing(relative) }
+                if let expectedSize, inspected.width != expectedSize.width || inspected.height != expectedSize.height {
                     throw Error.invalidFrames(stateName)
                 }
-                if let first = loose.first, decoded.width != first.width || decoded.height != first.height {
+                if let first = loose.first, inspected.width != first.width || inspected.height != first.height {
                     throw Error.invalidFrames(stateName)
                 }
-                decodedPixels += decoded.width * decoded.height
-                guard decodedPixels <= maximumSequencePixels else { throw Error.tooLarge(stateName) }
+                let pixels = inspected.width * inspected.height
+                guard pixels >= 0, decodedPixels <= maximumSequencePixels - pixels else {
+                    throw Error.tooLarge(stateName)
+                }
+                let decoded = try decodeImage(inspected, path: relative)
+                decodedPixels += pixels
                 indices.append(loose.count)
                 loose.append(decoded)
             }
@@ -383,7 +387,7 @@ enum PetPackLoader {
             .work: stateClips["review"] ?? stateClips["running"] ?? idle,
             .media: stateClips["watch_tv"] ?? stateClips["waiting"] ?? idle,
             .talk: stateClips["waving"] ?? stateClips["waiting"] ?? idle,
-            .drag: stateClips["jumping"] ?? stateClips["failed"] ?? idle,
+            .drag: stateClips["drag"] ?? stateClips["jumping"] ?? stateClips["failed"] ?? idle,
             .sidePeek: stateClips["waiting"] ?? idle
         ]
         let standardNames: [(String, PetStandardAction)] = [
@@ -436,7 +440,13 @@ enum PetPackLoader {
         return false
     }
 
-    private static func image(_ path: String, root: Int32, optional: Bool = false) throws -> CGImage? {
+    private struct InspectedImage {
+        let source: CGImageSource
+        let width: Int
+        let height: Int
+    }
+
+    private static func inspectImage(_ path: String, root: Int32, optional: Bool = false) throws -> InspectedImage? {
         guard let data = try read(path, root: root, limit: maximumImageBytes, optional: optional) else {
             return nil
         }
@@ -451,13 +461,22 @@ enum PetPackLoader {
             throw Error.invalidImage(path)
         }
         guard width <= maximumDimension, height <= maximumDimension else { throw Error.tooLarge(path) }
+        return InspectedImage(source: source, width: width, height: height)
+    }
+
+    private static func decodeImage(_ inspected: InspectedImage, path: String) throws -> CGImage {
         let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let atlas = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions),
-              atlas.width == width, atlas.height == height,
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+        guard let atlas = CGImageSourceCreateImageAtIndex(inspected.source, 0, decodeOptions),
+              atlas.width == inspected.width, atlas.height == inspected.height,
+              CGImageSourceGetStatusAtIndex(inspected.source, 0) == .statusComplete else {
             throw Error.invalidImage(path)
         }
         return atlas
+    }
+
+    private static func image(_ path: String, root: Int32, optional: Bool = false) throws -> CGImage? {
+        guard let inspected = try inspectImage(path, root: root, optional: optional) else { return nil }
+        return try decodeImage(inspected, path: path)
     }
 
     /// Open relative to an already-open directory. O_NOFOLLOW applies to every component,

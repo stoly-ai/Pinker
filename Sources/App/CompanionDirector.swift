@@ -21,7 +21,7 @@ enum CompanionPace: String, Equatable, CaseIterable {
 }
 
 enum CompanionActivity: Equatable {
-    case none, working, video, music, browsing
+    case none, working, video, music, browsing, gaming
 }
 
 struct CompanionSample: Equatable {
@@ -43,6 +43,7 @@ struct CompanionDirector {
     private var idleSpoken = false
     private var lastCasual: Date?
     private var announcedActivity: CompanionActivity?
+    private var pendingActivity: CompanionActivity?
     private var activitySince: Date?
     private var spokenSlots: Set<String>
     private var deferred: (scene: DialogueScene, until: Date)?
@@ -108,7 +109,9 @@ struct CompanionDirector {
         if sample.idleSeconds < 60 { idleSpoken = false }
         if sample.activity == announcedActivity || sample.activity == .none {
             activitySince = nil
-        } else if activitySince == nil {
+            pendingActivity = nil
+        } else if pendingActivity != sample.activity {
+            pendingActivity = sample.activity
             activitySince = sample.now
         }
         lastInputAt = inputAt
@@ -186,7 +189,7 @@ struct CompanionDirector {
 
     private func sceneFor(_ activity: CompanionActivity) -> DialogueScene? {
         switch activity {
-        case .none: nil
+        case .none, .gaming: nil
         case .working: .appWorking
         case .video: .appVideo
         case .music: .appMusic

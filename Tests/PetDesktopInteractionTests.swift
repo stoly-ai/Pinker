@@ -148,6 +148,19 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testDesktopSummonDefaultsOnAndPersistsTheSwitch() throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let model = PetDesktopController(defaults: defaults)
+        XCTAssertTrue(model.desktopSummonEnabled)
+        XCTAssertTrue(PetDesktopPreferences.isDesktopSummonEnabled(in: defaults))
+        model.setDesktopSummonEnabled(false)
+        XCTAssertFalse(PetDesktopPreferences.isDesktopSummonEnabled(in: defaults))
+        XCTAssertFalse(PetDesktopController(defaults: defaults).desktopSummonEnabled)
+    }
+
+    @MainActor
     func testIncognitoSwitchPersistsOnlyThePreference() throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

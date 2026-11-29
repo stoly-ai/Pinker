@@ -51,7 +51,7 @@ final class CompanionScheduler {
     func reloadBook() {
         let directory = desktop.activePackDirectory
         let next = DialogueCatalog.book(forImported: directory)
-        let identity = directory?.path ?? "fallback"
+        let identity = DialogueCatalog.rotationKey(directory: directory, book: next)
         if identity != bookIdentity {
             rotator.reset()
             bookIdentity = identity
@@ -78,6 +78,7 @@ final class CompanionScheduler {
             fullscreen: fullscreen(), hidden: flags.hidden, paused: flags.paused,
             meeting: meeting(), pace: pace()
         )
+        desktop.noteAmbient(idleSeconds: sample.idleSeconds, activity: sample.activity)
         let nowSilent = sample.pace == .off || sample.meeting || sample.fullscreen || sample.hidden || sample.paused
         if nowSilent, !silenced { desktop.dismissCompanion() }
         silenced = nowSilent
@@ -89,7 +90,8 @@ final class CompanionScheduler {
 
 enum CompanionFullscreen {
     /// True when a frontmost window covers the screen it sits on. This app's own window does not count.
-    static func frontmostCoversScreen(screens: [NSScreen] = NSScreen.screens,
+    /// Window bounds and display bounds both use an upper-left origin.
+    static func frontmostCoversScreen(screens: [CGRect]? = nil,
                                       frontmost: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
                                       ownBundle: String? = Bundle.main.bundleIdentifier,
                                       windows: [[String: Any]]? = nil) -> Bool {
@@ -97,23 +99,39 @@ enum CompanionFullscreen {
         let info = windows ?? (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]])
         guard let info else { return false }
+        let displays = screens ?? displayBounds()
         return info.contains { item in
             guard (item[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier,
                   (item[kCGWindowLayer as String] as? Int) == 0,
                   let bounds = item[kCGWindowBounds as String] as? [String: CGFloat],
                   let x = bounds["X"], let y = bounds["Y"],
                   let width = bounds["Width"], let height = bounds["Height"] else { return false }
-            let rect = CGRect(x: x, y: y, width: width, height: height)
-            guard let screen = screens.first(where: { $0.frame.intersects(rect) })
-                    ?? screens.max(by: { $0.frame.intersection(rect).width * $0.frame.intersection(rect).height
-                        < $1.frame.intersection(rect).width * $1.frame.intersection(rect).height })
-            else { return false }
-            return covers(window: rect, screen: screen.frame)
+            return covers(window: CGRect(x: x, y: y, width: width, height: height), screens: displays)
         }
     }
 
+    static func displayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map(CGDisplayBounds)
+    }
+
+    /// Picks the display with the largest overlap, then requires that overlap to fill the display.
+    static func covers(window: CGRect, screens: [CGRect]) -> Bool {
+        guard let screen = screens.max(by: { intersectionArea($0, window) < intersectionArea($1, window) }),
+              intersectionArea(screen, window) > 0 else { return false }
+        let overlap = window.intersection(screen)
+        return overlap.width >= screen.width - 8 && overlap.height >= screen.height - 40
+    }
+
     static func covers(window: CGRect, screen: CGRect) -> Bool {
-        window.width >= screen.width - 8 && window.height >= screen.height - 40
-            && window.intersects(screen)
+        covers(window: window, screens: [screen])
+    }
+
+    private static func intersectionArea(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let overlap = a.intersection(b)
+        guard !overlap.isNull, !overlap.isInfinite else { return 0 }
+        return overlap.width * overlap.height
     }
 }

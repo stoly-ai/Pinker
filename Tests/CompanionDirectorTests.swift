@@ -29,6 +29,10 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(23 * 60), idle: 8 * 60, activity: .video, pace: .moderate)))
         XCTAssertEqual(DialogueScene.idle.pose, "play_phone")
         XCTAssertEqual(DialogueScene.meal.pose, "eat")
+        XCTAssertEqual(DialogueScene.appMusic.pose, "strumming_guitar")
+        XCTAssertEqual(DialogueScene.appBrowsing.pose, "play_phone")
+        XCTAssertEqual(DialogueScene.petting.pose, "jumping")
+        XCTAssertEqual(DialogueScene.lateNight.pose, "waiting")
     }
 
     func testMeetingFullscreenStealthAndCooldownStayQuiet() {
@@ -95,6 +99,15 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(21), idle: 30, activity: .video, pace: .moderate)))
     }
 
+    func testAppCareResetsDwellWhenTheCategoryChanges() {
+        var director = isolatedDirector()
+        let start = date(hour: 11)
+        XCTAssertNil(director.tick(sample(start, idle: 30, activity: .working, pace: .moderate)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(15), idle: 30, activity: .music, pace: .moderate)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(20), idle: 30, activity: .video, pace: .moderate)))
+        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(40), idle: 30, activity: .video, pace: .moderate)), .appVideo)
+    }
+
     func testGreetingOncePerSlotSurvivesARestartViaDefaults() {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
@@ -143,6 +156,28 @@ final class CompanionDirectorTests: XCTestCase {
         }
     }
 
+    func testSamePathDialogueReplacementResetsRotationKey() throws {
+        try inTemporaryDirectory { directory in
+            try writeDialogues(["click": ["甲", "乙"]], at: directory)
+            let first = DialogueCatalog.book(forImported: directory)
+            let firstKey = DialogueCatalog.rotationKey(directory: directory, book: first)
+            var rotator = DialogueRotator()
+            XCTAssertTrue(["甲", "乙"].contains(rotator.next(.click, from: first) { $0 - 1 }))
+
+            try writeDialogues(["click": ["丙"]], at: directory)
+            let replaced = DialogueCatalog.book(forImported: directory)
+            let replacedKey = DialogueCatalog.rotationKey(directory: directory, book: replaced)
+            XCTAssertNotEqual(firstKey, replacedKey)
+            rotator.reset()
+            XCTAssertEqual(rotator.next(.click, from: replaced) { $0 - 1 }, "丙")
+
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("dialogues.json"))
+            let deleted = DialogueCatalog.book(forImported: directory)
+            XCTAssertEqual(deleted, .fallback)
+            XCTAssertNotEqual(DialogueCatalog.rotationKey(directory: directory, book: deleted), replacedKey)
+        }
+    }
+
     private func inTemporaryDirectory(_ work: (URL) throws -> Void) throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
@@ -181,6 +216,40 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertNil(panel.remainingFade)
     }
 
+    @MainActor
+    func testHoverDuringFadeKeepsTheBubbleAndResumesOnExit() {
+        let panel = CompanionBubblePanel()
+        panel.present("在呢。", above: CGRect(x: 20, y: 20, width: 100, height: 100),
+                      in: CGRect(x: 0, y: 0, width: 800, height: 600), seconds: 6)
+        panel.beginFadeForTests()
+        XCTAssertTrue(panel.isFadingForTests)
+        panel.setHoveringForTests(true)
+        spin(0.45)
+        XCTAssertEqual(panel.displayedLine, "在呢。")
+        XCTAssertTrue(panel.isVisible)
+        panel.setHoveringForTests(false)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.displayedLine, "在呢。")
+        XCTAssertGreaterThan(panel.remainingFade ?? 0, 0.1)
+        panel.orderOut(nil)
+    }
+
+    @MainActor
+    func testPresentingANewLineDuringFadeDoesNotHideTheNewBubble() {
+        let panel = CompanionBubblePanel()
+        panel.present("旧句。", above: CGRect(x: 20, y: 20, width: 100, height: 100),
+                      in: CGRect(x: 0, y: 0, width: 800, height: 600), seconds: 6)
+        panel.beginFadeForTests()
+        XCTAssertTrue(panel.isFadingForTests)
+        panel.present("新句。", above: CGRect(x: 20, y: 20, width: 100, height: 100),
+                      in: CGRect(x: 0, y: 0, width: 800, height: 600), seconds: 6)
+        spin(0.45)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.displayedLine, "新句。")
+        XCTAssertGreaterThan(panel.remainingFade ?? 0, 4)
+        panel.orderOut(nil)
+    }
+
     func testFullscreenUsesTheScreenThatContainsTheWindow() {
         let secondary = CGRect(x: 1920, y: 0, width: 1280, height: 800)
         XCTAssertTrue(CompanionFullscreen.covers(window: CGRect(x: 1920, y: 0, width: 1280, height: 800), screen: secondary))
@@ -189,13 +258,31 @@ final class CompanionDirectorTests: XCTestCase {
                                                   screen: CGRect(x: 0, y: 0, width: 1920, height: 1080)))
     }
 
+    func testFullscreenPicksStackedDisplaysByOverlapAndRejectsPartialCoverage() {
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let above = CGRect(x: 0, y: -1080, width: 1920, height: 1080)
+        let screens = [main, above]
+        XCTAssertTrue(CompanionFullscreen.covers(window: above, screens: screens))
+        XCTAssertTrue(CompanionFullscreen.covers(window: main, screens: screens))
+        XCTAssertFalse(CompanionFullscreen.covers(window: CGRect(x: 960, y: 0, width: 1920, height: 1080),
+                                                  screens: screens))
+        XCTAssertFalse(CompanionFullscreen.covers(window: CGRect(x: 200, y: 200, width: 1920, height: 1080),
+                                                  screen: main))
+        XCTAssertFalse(CompanionFullscreen.covers(window: CGRect(x: 0, y: -540, width: 1920, height: 1080),
+                                                  screens: screens))
+    }
+
     func testMeetingOccupancyORsInjectedCameraAndMicrophoneChecks() {
         let occupied = MeetingOccupancy(cameraInUse: { false }, microphoneInUse: { true })
         XCTAssertTrue(occupied.isMeeting())
         let quiet = MeetingOccupancy(cameraInUse: { false }, microphoneInUse: { false })
         XCTAssertFalse(quiet.isMeeting())
+        XCTAssertEqual(Optional(MeetingHardware.bufferListHeaderBytes),
+                       MemoryLayout<AudioBufferList>.offset(of: \.mBuffers))
+        XCTAssertEqual(MemoryLayout<AudioBuffer>.stride, 16)
+        XCTAssertFalse(MeetingHardware.bufferListIsValid(byteCount: 23, bufferCount: 1))
+        XCTAssertTrue(MeetingHardware.bufferListIsValid(byteCount: 24, bufferCount: 1))
         XCTAssertFalse(MeetingHardware.bufferListIsValid(byteCount: 2, bufferCount: 1))
-        XCTAssertTrue(MeetingHardware.bufferListIsValid(byteCount: 4 + MemoryLayout<AudioBuffer>.size, bufferCount: 1))
     }
 
     private func sample(_ now: Date, idle: TimeInterval, activity: CompanionActivity = .none,
@@ -229,5 +316,18 @@ final class CompanionDirectorTests: XCTestCase {
         var parts = DateComponents(year: 2026, month: 11, day: day, hour: hour, minute: minute)
         parts.timeZone = calendar.timeZone
         return calendar.date(from: parts)!
+    }
+
+    private func writeDialogues(_ lines: [String: [String]], at directory: URL) throws {
+        try JSONSerialization.data(withJSONObject: lines)
+            .write(to: directory.appendingPathComponent("dialogues.json"))
+    }
+
+    @MainActor
+    private func spin(_ seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
     }
 }

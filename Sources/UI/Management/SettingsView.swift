@@ -18,6 +18,8 @@ final class SettingsModel {
     var setLoginEnabled: (Bool) -> Void
     var importPack: () -> Void
     var useBuiltInPack: () -> Void
+    var summonEnabled: () -> Bool
+    var setSummonEnabled: (Bool) -> Void
     var runSleepNow: () async -> Void
     var loadDiagnostics: () async -> DiagnosticReport
     private let defaults: UserDefaults
@@ -29,6 +31,8 @@ final class SettingsModel {
          setLoginEnabled: @escaping (Bool) -> Void = { _ in },
          importPack: @escaping () -> Void = {},
          useBuiltInPack: @escaping () -> Void = {},
+         summonEnabled: @escaping () -> Bool = { true },
+         setSummonEnabled: @escaping (Bool) -> Void = { _ in },
          runSleepNow: @escaping () async -> Void = {},
          loadDiagnostics: @escaping () async -> DiagnosticReport = { DiagnosticReport.make(
             accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil) }) {
@@ -43,6 +47,8 @@ final class SettingsModel {
         self.setLoginEnabled = setLoginEnabled
         self.importPack = importPack
         self.useBuiltInPack = useBuiltInPack
+        self.summonEnabled = summonEnabled
+        self.setSummonEnabled = setSummonEnabled
         self.runSleepNow = runSleepNow
         self.loadDiagnostics = loadDiagnostics
         companionPace = CompanionPace(rawValue: defaults.string(forKey: ModelPreferenceKey.companionPace) ?? "") ?? .quiet
@@ -102,6 +108,7 @@ struct SettingsToolsView: View {
                         Text(pace.title).tag(pace)
                     }
                 }
+                Toggle("双击桌面召唤", isOn: Binding(get: { model.summonEnabled() }, set: model.setSummonEnabled))
                 Toggle("开机自启", isOn: Binding(get: { model.loginEnabled() }, set: model.setLoginEnabled))
             }
             Section("睡眠整理") {

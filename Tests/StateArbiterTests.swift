@@ -174,17 +174,26 @@ final class StateArbiterTests: XCTestCase {
 
     func testP4RollsForWalkAndReturnsToBreathingThenDaydreams() {
         let clock = TestClock()
-        var values = [0.0, 0.1, 0.2, 0.0, 0.0, 0.5, 0.1].makeIterator()
+        var values = [0.0, 0.1, 0.2, 0.5, 0.0, 0.0, 0.5].makeIterator()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { values.next() ?? 0 })
         XCTAssertEqual(arbiter.state, .idle(.breathing))
-        clock.time = 8
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .idle(.walking(right: true)))
         clock.time = 10
         arbiter.update()
+        XCTAssertEqual(arbiter.state, .idle(.walking(right: true)))
+        clock.time = 12
+        arbiter.update()
         XCTAssertEqual(arbiter.state, .idle(.breathing))
-        clock.time = 18
+        clock.time = 22
         arbiter.update()
         XCTAssertEqual(arbiter.state, .idle(.daydreaming))
+    }
+
+    func testP4IdleMovementUsesIndependentRunFramesAboutAQuarterOfTheTime() {
+        let clock = TestClock()
+        var values = [0.0, 0.1, 0.2, 0.1, 0.0].makeIterator()
+        var arbiter = PetStateArbiter(now: { clock.time }, random: { values.next() ?? 0 })
+        clock.time = 10
+        arbiter.update()
+        XCTAssertEqual(arbiter.state, .idle(.running(right: true)))
     }
 }

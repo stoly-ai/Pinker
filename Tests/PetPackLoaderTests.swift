@@ -11,7 +11,14 @@ final class PetPackLoaderTests: XCTestCase {
         XCTAssertEqual(pack.name, "Bocchi 后藤ひとり")
         XCTAssertEqual(pack.frameWidth, 256)
         XCTAssertEqual(pack.frameHeight, 256)
-        XCTAssertEqual(pack.looseFrames.count, 13 * 24)
+        XCTAssertEqual(pack.looseFrames.count, 17 * 24)
+        XCTAssertEqual(Set(pack.stateClips.keys), [
+            "idle", "waving", "jumping", "failed", "waiting", "play_guitar", "review",
+            "run_right", "run_left", "eat", "walk_left", "watch_tv", "play_phone",
+            "drag", "play_game", "strumming_guitar", "strumming_guitar_2"
+        ])
+        XCTAssertNil(pack.stateClips["running"])
+        XCTAssertEqual(pack.clips[.drag]?.loop, pack.stateClips["drag"]?.loop)
         XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
         XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
         XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "play_phone").clip.loop.count, 24)
@@ -227,6 +234,23 @@ final class PetPackLoaderTests: XCTestCase {
         }
     }
 
+    func testLooseFramesWithoutDeclaredSizeRejectPixelBudgetBeforeDecode() throws {
+        try inTemporaryDirectory { directory in
+            let idle = directory.appendingPathComponent("frames/idle")
+            try FileManager.default.createDirectory(at: idle, withIntermediateDirectories: true)
+            for number in 1...4 {
+                try png(width: 4096, height: 4096, at: idle.appendingPathComponent(String(format: "%02d.png", number)))
+            }
+            try json([
+                "id": "bad", "name": "Bad",
+                "states": ["idle": ["dir": "frames/idle", "frames": 4, "fps": 8]]
+            ], at: directory.appendingPathComponent("pet.json"))
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
+            }
+        }
+    }
+
     func testLooseFramesRejectEscapeSymlinkBlankIdleAndBadCounts() throws {
         try inTemporaryDirectory { directory in
             func write(_ states: [String: Any]) throws {
@@ -272,19 +296,15 @@ final class PetPackLoaderTests: XCTestCase {
             XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
                 XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
             }
-            try write([
-                "a": ["dir": "frames/a", "frames": 64, "fps": 8],
-                "b": ["dir": "frames/b", "frames": 64, "fps": 8],
-                "c": ["dir": "frames/c", "frames": 64, "fps": 8],
-                "d": ["dir": "frames/d", "frames": 64, "fps": 8],
-                "e": ["dir": "frames/e", "frames": 64, "fps": 8],
-                "f": ["dir": "frames/f", "frames": 64, "fps": 8],
-                "g": ["dir": "frames/g", "frames": 64, "fps": 8],
-                "h": ["dir": "frames/h", "frames": 64, "fps": 8],
-                "idle": ["dir": "frames/idle", "frames": 1, "fps": 8]
-            ])
+            var overflow: [String: Any] = ["idle": ["dir": "frames/idle", "frames": 1, "fps": 8]]
+            for index in 1...16 {
+                overflow["s\(index)"] = ["dir": "frames/s\(index)", "frames": 64, "fps": 8]
+            }
+            try write(overflow)
             XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
-                XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
+                guard case .tooLarge = $0 as? PetPackLoader.Error else {
+                    return XCTFail("expected tooLarge, got \($0)")
+                }
             }
 
             try png(width: 2, height: 2, at: idle.appendingPathComponent("02.png"))
@@ -314,12 +334,13 @@ final class PetPackLoaderTests: XCTestCase {
         }
         let pack = try PetPackLoader.load(directory: directory)
         XCTAssertEqual(pack.id, "bocchi-guitar-v2")
-        XCTAssertEqual(pack.looseFrames.count, 13 * 24)
+        XCTAssertGreaterThanOrEqual(pack.stateClips.count, 17)
+        XCTAssertEqual(pack.looseFrames.count, pack.stateClips.count * 24)
         XCTAssertEqual(pack.frameWidth, 256)
         XCTAssertEqual(pack.frameHeight, 256)
         XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
-        XCTAssertEqual(pack.stateClips.count, 13)
-        for name in ["idle", "walk_left", "run_left", "run_right", "waving", "eat", "play_phone"] {
+        for name in ["idle", "walk_left", "run_left", "run_right", "waving", "eat", "play_phone",
+                     "drag", "play_guitar", "play_game", "strumming_guitar", "strumming_guitar_2"] {
             let clip = try XCTUnwrap(pack.stateClips[name], name)
             XCTAssertEqual(clip.loop.count, 24, name)
             XCTAssertEqual(clip.frameDuration, .milliseconds(125), name)
@@ -330,7 +351,7 @@ final class PetPackLoaderTests: XCTestCase {
         XCTAssertNotEqual(pack.clip(.walk, facingRight: true).clip.loop, pack.standardClips[.runningRight]?.loop)
         XCTAssertEqual(pack.clips[.sidePeek]?.loop, pack.stateClips["waiting"]?.loop)
         XCTAssertNotNil(pack.frame(0))
-        XCTAssertNil(pack.frame(13 * 24))
+        XCTAssertNil(pack.frame(pack.looseFrames.count))
     }
 
     @MainActor

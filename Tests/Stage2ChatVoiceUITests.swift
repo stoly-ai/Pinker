@@ -687,6 +687,175 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(afterConflict, external)
     }
 
+    @MainActor
+    func testTranscriptEndsListeningBeforeOnboardingAndLatePreRollKeepsTheNextCapture() async throws {
+        let speaker = RecordingSpeaker()
+        let queue = StreamingTTSQueue(speaker: speaker)
+        let chat = ChatTurnController(tts: queue) { _, _ in
+            AsyncThrowingStream { continuation in
+                continuation.yield(.text("不该进入思考。"))
+                continuation.finish()
+            }
+        }
+        var asked = false
+        chat.needsOnboarding = { true }
+        chat.onNeedsOnboarding = { asked = true }
+        var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
+        arbiter.handle(.sideHide(edge: .left))
+        var sawListening = false
+        let voice = VoiceChatCoordinator(
+            provider: FakeRecognizer(result: "帮我记一下"), capture: FakeCapture(), clock: RecordingClock(),
+            cue: OrderCue(log: EventLog()), tts: queue
+        )
+        voice.send = { event in
+            arbiter.handle(event)
+            if arbiter.state == .ai(.listening) { sawListening = true }
+        }
+        chat.send = { arbiter.handle($0) }
+        voice.onTranscript = { chat.submit($0) }
+        await voice.beginTalking()
+        await voice.endTalking()
+        XCTAssertTrue(sawListening)
+        XCTAssertTrue(asked)
+        XCTAssertNotEqual(arbiter.state, .ai(.listening))
+        XCTAssertEqual(arbiter.state, .sideHide(.left))
+
+        let capture = FakeCapture()
+        let clock = FirstSleepGate()
+        let raced = VoiceChatCoordinator(
+            provider: FakeRecognizer(result: "第二轮"), capture: capture, clock: clock,
+            cue: OrderCue(log: EventLog()), tts: queue
+        )
+        let first = Task { await raced.beginTalking() }
+        var spins = 0
+        while !clock.entered && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(clock.entered)
+        await raced.endTalking()
+        let second = Task { await raced.beginTalking() }
+        spins = 0
+        while capture.startCount < 2 && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertEqual(capture.startCount, 2)
+        XCTAssertTrue(capture.running)
+        let stops = capture.stopCount
+        clock.release()
+        await first.value
+        await second.value
+        XCTAssertTrue(capture.running)
+        XCTAssertEqual(capture.stopCount, stops)
+    }
+
+    @MainActor
+    func testQueryParametersAreRejectedAndUnsavedKeysStayOnTheirHost() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let headers = HeaderLog()
+        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults, transport: LLMTransport { request in
+            headers.values.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
+            return LLMTransportResponse(statusCode: 200, body: Self.bytes(""))
+        })
+        model.apply(preset: .openAI)
+        try model.save()
+        let kept = defaults.persistentDomain(forName: domain) ?? [:]
+        for raw in [
+            "https://api.openai.com/v1?apiKey=sk-query",
+            "https://api.openai.com/v1?client_secret=sk-client",
+            "https://api.openai.com/v1?refresh_token=sk-refresh",
+        ] {
+            model.baseURL = raw
+            XCTAssertThrowsError(try model.save())
+        }
+        let stored = defaults.persistentDomain(forName: domain) ?? [:]
+        let blob = stored.values.map { "\($0)" }.joined(separator: "\n")
+        XCTAssertFalse(blob.contains("apiKey"))
+        XCTAssertFalse(blob.contains("client_secret"))
+        XCTAssertFalse(blob.contains("refresh_token"))
+        XCTAssertFalse(blob.contains("sk-query"))
+        XCTAssertFalse(blob.contains("sk-client"))
+        XCTAssertFalse(blob.contains("sk-refresh"))
+        XCTAssertEqual(stored[ModelPreferenceKey.baseURL] as? String, kept[ModelPreferenceKey.baseURL] as? String)
+
+        model.apply(preset: .openAI)
+        model.keyField = "sk-handtyped"
+        model.baseURL = "https://api.deepseek.com/v1"
+        XCTAssertFalse(model.keyField.contains("handtyped"))
+        await model.testConnection()
+        XCTAssertTrue(headers.values.allSatisfy { !$0.contains("handtyped") })
+    }
+
+    @MainActor
+    func testStealthDiscardsALateTranscript() async {
+        let speaker = RecordingSpeaker()
+        let queue = StreamingTTSQueue(speaker: speaker)
+        let surface = ChatSurface()
+        var requests: [String] = []
+        let chat = ChatTurnController(tts: queue) { text, _ in
+            requests.append(text)
+            return AsyncThrowingStream { continuation in
+                continuation.yield(.text("不该播报。"))
+                continuation.finish()
+            }
+        }
+        chat.needsOnboarding = { false }
+        var shown = ""
+        chat.onVisibleText = { text in
+            guard !text.isEmpty, surface.showReply(text) else { return }
+            shown = text
+        }
+        let voice = VoiceChatCoordinator(
+            provider: FakeRecognizer(result: "迟到的一句"), capture: FakeCapture(), clock: RecordingClock(),
+            cue: OrderCue(log: EventLog()), tts: queue
+        )
+        voice.onTranscript = { text in
+            guard !surface.focusHidden else { return }
+            chat.submit(text)
+        }
+        surface.onEnterStealth = { Task { await voice.cancelTalking() } }
+        await voice.beginTalking()
+        surface.setFocusHidden(true)
+        await voice.cancelTalking()
+        await chat.waitUntilIdle()
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertTrue(speaker.spoken.isEmpty)
+        XCTAssertTrue(shown.isEmpty)
+        XCTAssertNil(surface.bubbleText)
+    }
+
+    @MainActor
+    func testCoreSaveConflictsWhenTheFileChangesDuringTheWrite() async throws {
+        let fixture = try MemoryFixture()
+        defer { fixture.close() }
+        let pinnedBlock = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
+        let original = "前言\n\(pinnedBlock)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
+        try await fixture.store.updateCoreMemoryByUser(original)
+        let pauser = PausingCoreStore(inner: fixture.store)
+        let book = MemoryBookModel(store: pauser, memoryDirectory: fixture.memory)
+        await book.openCore()
+        book.summaryText = "不该覆盖"
+        pauser.pauseAfterSnapshot = true
+        let saving = Task { await book.save() }
+        var spins = 0
+        while !pauser.paused && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(pauser.paused)
+        let external = original + "外部\n"
+        try await fixture.store.updateCoreMemoryByUser(external)
+        pauser.resume()
+        await saving.value
+        XCTAssertTrue(book.status.contains("没有覆盖"))
+        let kept = try await fixture.store.coreMemoryMarkdown()
+        XCTAssertEqual(kept, external)
+        XCTAssertFalse(kept.contains("不该覆盖"))
+    }
+
     private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             continuation.yield(Data(text.utf8))
@@ -729,6 +898,25 @@ private final class RecordingClock: VoiceClock {
 }
 
 @MainActor
+private final class FirstSleepGate: VoiceClock {
+    private(set) var entered = false
+    private var waits = 0
+    private var gate: CheckedContinuation<Void, Never>?
+
+    func sleep(_ duration: Duration) async throws {
+        waits += 1
+        guard waits == 1 else { return }
+        entered = true
+        await withCheckedContinuation { gate = $0 }
+    }
+
+    func release() {
+        gate?.resume()
+        gate = nil
+    }
+}
+
+@MainActor
 private final class OrderCue: MicCuePlaying {
     let log: EventLog
     init(log: EventLog) { self.log = log }
@@ -748,13 +936,22 @@ private final class FakeCapture: SpeechAudioCapturing {
     var buffers: [SpeechAudioBuffer] = []
     private var handler: ((SpeechAudioBuffer) -> Void)?
 
+    private(set) var running = false
+    private(set) var stopCount = 0
+    private(set) var startCount = 0
+
     func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) async throws {
+        startCount += 1
         started = true
+        running = true
         handler = onBuffer
         buffers.forEach(onBuffer)
     }
 
-    func stop() {}
+    func stop() {
+        stopCount += 1
+        running = false
+    }
 }
 
 @MainActor
@@ -838,6 +1035,10 @@ private final class FakeRecognizer: SpeechToTextProvider {
     }
 }
 
+private final class HeaderLog: @unchecked Sendable {
+    var values: [String] = []
+}
+
 private final class Flag: @unchecked Sendable {
     var value = false
 }
@@ -897,6 +1098,80 @@ private final class ScriptedChatModel: LLMClientProtocol, @unchecked Sendable {
 
     func testConnection() async throws {}
     func detectLocalOllama() async throws -> URL? { nil }
+}
+
+private final class PausingCoreStore: MemoryStoreProtocol, @unchecked Sendable {
+    let inner: MarkdownMemoryStore
+    var pauseAfterSnapshot = false
+    private(set) var paused = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    init(inner: MarkdownMemoryStore) { self.inner = inner }
+
+    func coreMemoryMarkdown() async throws -> String {
+        let text = try await inner.coreMemoryMarkdown()
+        if pauseAfterSnapshot {
+            pauseAfterSnapshot = false
+            paused = true
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gate = continuation
+            }
+        }
+        return text
+    }
+
+    func resume() {
+        gate?.resume()
+        gate = nil
+    }
+
+    func updateCoreMemoryByUser(_ markdown: String) async throws {
+        try await inner.updateCoreMemoryByUser(markdown)
+    }
+
+    func rotateSessionIfIdle(at date: Date, idleTimeout: TimeInterval) async throws -> String {
+        try await inner.rotateSessionIfIdle(at: date, idleTimeout: idleTimeout)
+    }
+    func recentContext(sessionID: String, maxTurns: Int, maxTokens: Int) async throws -> [ConversationTurn] {
+        try await inner.recentContext(sessionID: sessionID, maxTurns: maxTurns, maxTokens: maxTokens)
+    }
+    func recordTurn(_ turn: ConversationTurn) async throws { try await inner.recordTurn(turn) }
+    func saveNote(_ note: MemoryNote) async throws -> String { try await inner.saveNote(note) }
+    func createQuickMemoryCard(from extractedText: String) async throws -> String {
+        try await inner.createQuickMemoryCard(from: extractedText)
+    }
+    func search(_ query: String, limit: Int) async throws -> [MemorySearchHit] {
+        try await inner.search(query, limit: limit)
+    }
+    func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
+        try await inner.updateCoreMemorySummaryByAI(summaryMarkdown)
+    }
+    func documentMarkdown(id: String) async throws -> String { try await inner.documentMarkdown(id: id) }
+    func updateDocumentMarkdown(id: String, markdown: String) async throws {
+        try await inner.updateDocumentMarkdown(id: id, markdown: markdown)
+    }
+    func syncExternalChange(at url: URL) async throws { try await inner.syncExternalChange(at: url) }
+    func rebuildIndex() async throws { try await inner.rebuildIndex() }
+    func clearAllMemories() async throws { try await inner.clearAllMemories() }
+    func distillationWatermark() async throws -> MemoryDistillationWatermark? {
+        try await inner.distillationWatermark()
+    }
+    func setDistillationWatermark(_ watermark: MemoryDistillationWatermark) async throws {
+        try await inner.setDistillationWatermark(watermark)
+    }
+    func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal {
+        try await inner.submitProposal(action: action, reason: reason)
+    }
+    func proposals(status: MemoryProposalStatus?, limit: Int) async throws -> [MemoryChangeProposal] {
+        try await inner.proposals(status: status, limit: limit)
+    }
+    func resolveProposal(id: String, decision: MemoryProposalDecision) async throws -> MemoryChangeProposal {
+        try await inner.resolveProposal(id: id, decision: decision)
+    }
+    func recentAIChanges(limit: Int) async throws -> [MemoryRollbackSnapshot] {
+        try await inner.recentAIChanges(limit: limit)
+    }
+    func rollbackAIChange(id: String) async throws { try await inner.rollbackAIChange(id: id) }
 }
 
 private final class MemoryFixture {

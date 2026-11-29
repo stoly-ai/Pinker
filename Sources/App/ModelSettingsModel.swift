@@ -19,16 +19,12 @@ enum ModelEndpointError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalid: "模型地址无效，没有保存。"
-        case .credentials: "地址里不能带账号、密码或密钥，没有保存。"
+        case .credentials: "地址里不能带账号、密码、密钥或查询参数，没有保存。"
         }
     }
 }
 
 enum ModelEndpoint {
-    private static let sensitiveNames: Set<String> = [
-        "api_key", "key", "token", "access_token", "secret", "password",
-    ]
-
     static func canonicalURL(_ raw: String) throws -> URL {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var components = URLComponents(string: trimmed),
@@ -37,17 +33,16 @@ enum ModelEndpoint {
               let host = components.host?.lowercased(), !host.isEmpty else {
             throw ModelEndpointError.invalid
         }
-        if components.user != nil || components.password != nil {
-            throw ModelEndpointError.credentials
-        }
-        if let items = components.queryItems,
-           items.contains(where: { sensitiveNames.contains($0.name.lowercased()) }) {
+        if components.user != nil || components.password != nil || trimmed.contains("?")
+            || components.query != nil || components.percentEncodedQuery != nil {
             throw ModelEndpointError.credentials
         }
         components.scheme = scheme
         components.host = host
         components.user = nil
         components.password = nil
+        components.query = nil
+        components.percentEncodedQuery = nil
         guard let url = components.url else { throw ModelEndpointError.invalid }
         return url
     }
@@ -66,13 +61,15 @@ enum ModelEndpoint {
 @Observable
 final class ModelSettingsModel {
     var preset: LLMProviderPreset
-    var baseURL: String
+    var baseURL: String { didSet { isolateUnsavedKey() } }
     var modelName: String
-    var keyField: String
+    var keyField: String { didSet { bindUnsavedKey() } }
     var allowAppleCloud: Bool
     var status = ""
     private var storedKey = ""
     private var origin = ""
+    private var draftKey = ""
+    private var draftOrigin = ""
     private let keys: any APIKeyStoreProtocol
     private let defaults: UserDefaults
     private let transport: LLMTransport
@@ -194,18 +191,42 @@ final class ModelSettingsModel {
         } catch {
             origin = ""
             storedKey = ""
-            if resetField || keyField.contains("•") { keyField = "" }
+            clearDraft()
+            keyField = ""
             return
         }
+        let keepingDraft = !resetField && draftOrigin == next && !draftKey.isEmpty
         let changed = next != origin
         guard changed || resetField else { return }
-        let previous = storedKey
         origin = next
         storedKey = (try? keys.load(for: next)) ?? ""
-        let previousMask = APIKeyMask.mask(previous)
-        if resetField || keyField.isEmpty || keyField == previousMask || keyField.contains("•") {
-            keyField = APIKeyMask.mask(storedKey)
+        if keepingDraft {
+            return
         }
+        if draftOrigin != next { clearDraft() }
+        keyField = APIKeyMask.mask(storedKey)
+    }
+
+    private func bindUnsavedKey() {
+        let typed = keyField.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !typed.contains("•"), typed != APIKeyMask.mask(storedKey) else {
+            if typed.isEmpty { clearDraft() }
+            return
+        }
+        draftKey = typed
+        draftOrigin = (try? ModelEndpoint.origin(from: baseURL)) ?? origin
+    }
+
+    private func isolateUnsavedKey() {
+        let next = (try? ModelEndpoint.origin(from: baseURL)) ?? ""
+        guard !draftKey.isEmpty, next != draftOrigin else { return }
+        clearDraft()
+        if !keyField.contains("•") { keyField = "" }
+    }
+
+    private func clearDraft() {
+        draftKey = ""
+        draftOrigin = ""
     }
 
     private func resolvedKey(_ typed: String) -> String {
@@ -221,10 +242,9 @@ final class ModelSettingsModel {
             config.apiKey = nil
             return config
         }
-        let typed = keyField.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !typed.isEmpty, typed != APIKeyMask.mask(storedKey), !typed.contains("•") {
-            config.apiKey = typed
-        }
+        let bound = (try? ModelEndpoint.origin(from: baseURL)) ?? ""
+        guard draftOrigin == bound, draftOrigin == origin, !draftKey.isEmpty else { return config }
+        config.apiKey = draftKey
         return config
     }
 

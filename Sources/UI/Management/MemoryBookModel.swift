@@ -21,12 +21,16 @@ final class MemoryBookModel {
     private var openedSummary = ""
     let uninstallNote = MemoryMaintenanceCopy.uninstall
     private let store: any MemoryStoreProtocol
+    private let commitCoreMemory: (@Sendable (String, String) async throws -> Void)?
+    private let coreSaver = CoreMemorySaveCoordinator()
     let memoryDirectory: URL
     var reveal: (URL) -> Void = { _ in }
 
-    init(store: any MemoryStoreProtocol, memoryDirectory: URL) {
+    init(store: any MemoryStoreProtocol, memoryDirectory: URL,
+         commitCoreMemory: (@Sendable (String, String) async throws -> Void)? = nil) {
         self.store = store
         self.memoryDirectory = memoryDirectory
+        self.commitCoreMemory = commitCoreMemory
     }
 
     func search() async {
@@ -82,16 +86,10 @@ final class MemoryBookModel {
                     status = "MEMORY.md 的标记损坏或缺失，没有保存。"
                     return
                 }
-                let current = try await store.coreMemoryMarkdown()
-                guard CoreMemoryDigest.sha256(current) == hash else {
-                    status = "这篇内容在你打开之后又被修改了，没有覆盖。"
-                    return
-                }
-                let merged = try CoreMemoryDocument.merge(
-                    original: current, pinned: pinnedText, summary: summaryText,
-                    openedPinned: openedPinned, openedSummary: openedSummary
+                let merged = try await commitEditedCore(
+                    expectedHash: hash, pinned: pinnedText, summary: summaryText,
+                    openedPinned: self.openedPinned, openedSummary: self.openedSummary
                 )
-                try await store.updateCoreMemoryByUser(merged)
                 coreOriginalHash = CoreMemoryDigest.sha256(merged)
                 openedPinned = pinnedText
                 openedSummary = summaryText
@@ -100,6 +98,8 @@ final class MemoryBookModel {
                 try await store.updateDocumentMarkdown(id: editingDocumentID, markdown: noteText)
                 status = "已保存这篇记忆"
             }
+        } catch CoreMemoryEditError.conflict {
+            status = "这篇内容在你打开之后又被修改了，没有覆盖。"
         } catch is CoreMemoryEditError {
             status = "MEMORY.md 的标记损坏或缺失，没有保存。"
         } catch {
@@ -178,5 +178,44 @@ final class MemoryBookModel {
 
     func revealInFinder() {
         reveal(memoryDirectory)
+    }
+
+    private func commitEditedCore(expectedHash: String, pinned: String, summary: String,
+                                  openedPinned: String, openedSummary: String) async throws -> String {
+        let store = store
+        if let commitCoreMemory {
+            let current = try await store.coreMemoryMarkdown()
+            guard CoreMemoryDigest.sha256(current) == expectedHash else { throw CoreMemoryEditError.conflict }
+            let merged = try CoreMemoryDocument.merge(
+                original: current, pinned: pinned, summary: summary,
+                openedPinned: openedPinned, openedSummary: openedSummary
+            )
+            try await commitCoreMemory(merged, expectedHash)
+            return merged
+        }
+        return try await coreSaver.commit(expectedHash: expectedHash) {
+            try await store.coreMemoryMarkdown()
+        } write: { merged in
+            try await store.updateCoreMemoryByUser(merged)
+        } build: { current in
+            try CoreMemoryDocument.merge(
+                original: current, pinned: pinned, summary: summary,
+                openedPinned: openedPinned, openedSummary: openedSummary
+            )
+        }
+    }
+}
+
+actor CoreMemorySaveCoordinator {
+    func commit(expectedHash: String, read: @Sendable () async throws -> String,
+                write: @Sendable (String) async throws -> Void,
+                build: @Sendable (String) throws -> String) async throws -> String {
+        let current = try await read()
+        guard CoreMemoryDigest.sha256(current) == expectedHash else { throw CoreMemoryEditError.conflict }
+        let merged = try build(current)
+        let latest = try await read()
+        guard latest == current else { throw CoreMemoryEditError.conflict }
+        try await write(merged)
+        return merged
     }
 }

@@ -93,6 +93,7 @@ enum CoreMemorySections {
 
 enum CoreMemoryEditError: Error {
     case markersBroken
+    case conflict
 }
 
 enum CoreMemoryDigest {

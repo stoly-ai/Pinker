@@ -70,10 +70,10 @@ final class VoiceChatCoordinator {
     private let cue: any MicCuePlaying
     private let tts: StreamingTTSQueue
     private let inbox = AudioInbox()
-    private var recognition: Task<Void, Never>?
-    private var listenID: UUID?
+    private var rounds: [Int: TalkRound] = [:]
+    private var captureOwner: Int?
     private var pressSerial = 0
-    private var heldPress: Int?
+    private var heldSerial: Int?
 
     init(provider: any SpeechToTextProvider, capture: any SpeechAudioCapturing, clock: any VoiceClock,
          cue: any MicCuePlaying, tts: StreamingTTSQueue) {
@@ -89,21 +89,29 @@ final class VoiceChatCoordinator {
     }
 
     func beginTalking() async {
-        guard heldPress == nil else { return }
+        guard heldSerial == nil else { return }
         pressSerial += 1
-        let round = pressSerial
-        heldPress = round
+        let serial = pressSerial
+        rounds[serial] = TalkRound()
+        heldSerial = serial
         onBargeIn()
         tts.interrupt()
         cue.play()
         var availability = await provider.availability()
-        guard heldPress == round else { return }
+        guard heldSerial == serial else {
+            rounds[serial] = nil
+            return
+        }
         if case .blocked(.permission) = availability, let prompting = provider as? any SpeechPermissionPrompting {
             availability = await prompting.requestAccess()
-            guard heldPress == round else { return }
+            guard heldSerial == serial else {
+                rounds[serial] = nil
+                return
+            }
         }
         guard case .ready = availability else {
-            if heldPress == round { heldPress = nil }
+            if heldSerial == serial { heldSerial = nil }
+            rounds[serial] = nil
             onFallback(availability.fallbackMessage ?? SpeechBlock.unavailable.message)
             return
         }
@@ -112,30 +120,34 @@ final class VoiceChatCoordinator {
         do {
             try await capture.start { [inbox] buffer in inbox.accept(buffer) }
         } catch {
-            if heldPress == round { heldPress = nil }
+            if heldSerial == serial { heldSerial = nil }
+            rounds[serial] = nil
             onFallback((error as? LocalizedError)?.errorDescription ?? SpeechBlock.unavailable.message)
             return
         }
-        guard heldPress == round else {
-            capture.stop()
-            inbox.finish()
+        guard heldSerial == serial else {
+            if captureOwner == nil {
+                capture.stop()
+                inbox.finish()
+            }
+            rounds[serial] = nil
             return
         }
+        captureOwner = serial
         let id = UUID()
-        listenID = id
+        rounds[serial]?.listenID = id
         send(.aiPhaseChanged(interactionID: id, phase: .listening))
         try? await clock.sleep(preRoll)
-        guard heldPress == round else {
-            capture.stop()
-            inbox.finish()
-            finishListening(restore: true)
+        guard heldSerial == serial, rounds[serial]?.discard != true else {
+            releaseCapture(ownedBy: serial)
+            finishListening(serial)
             return
         }
         let (stream, continuation) = AsyncStream<SpeechAudioBuffer>.makeStream()
         let buffered = inbox.beginLive(continuation)
         for sample in buffered { continuation.yield(sample) }
         let events = provider.transcribe(stream)
-        recognition = Task { @MainActor in
+        let recognition = Task { @MainActor in
             var buffer = LegacyRecognitionBuffer()
             do {
                 for try await event in events {
@@ -151,32 +163,61 @@ final class VoiceChatCoordinator {
             } catch {
                 buffer.record(text: nil, isFinal: false, error: true)
             }
+            let discarded = self.rounds[serial]?.discard == true
+            self.finishListening(serial)
+            guard !discarded else { return }
             if let cleaned = buffer.deliverable {
-                self.finishListening(restore: false)
                 self.onTranscript(cleaned)
             } else {
-                self.finishListening(restore: true)
                 self.onFallback(buffer.failed
                     ? (SpeechCaptureFailure.recognitionFailed.errorDescription ?? "没有听清，已改用文字输入。")
                     : "没有听清，已改用文字输入。")
             }
         }
+        rounds[serial]?.recognition = recognition
     }
 
+    /// 松键并发送：停掉这一轮采集，等最终转写后再交给聊天。
     func endTalking() async {
-        heldPress = nil
+        await closeHeld(discard: false)
+    }
+
+    /// 取消并丢弃：停掉这一轮采集，迟到的转写不再发送。
+    func cancelTalking() async {
+        await closeHeld(discard: true)
+    }
+
+    private func closeHeld(discard: Bool) async {
+        guard let serial = heldSerial else { return }
+        heldSerial = nil
+        rounds[serial]?.discard = discard
+        releaseCapture(ownedBy: serial)
+        if let recognition = rounds[serial]?.recognition {
+            await recognition.value
+        } else {
+            finishListening(serial)
+        }
+        rounds[serial] = nil
+    }
+
+    private func releaseCapture(ownedBy serial: Int) {
+        guard captureOwner == serial else { return }
         capture.stop()
         inbox.finish()
-        await recognition?.value
-        recognition = nil
+        captureOwner = nil
     }
 
-    private func finishListening(restore: Bool) {
-        if restore, let listenID {
-            send(.aiInteractionEnded(interactionID: listenID))
-        }
-        self.listenID = nil
+    private func finishListening(_ serial: Int) {
+        guard let listenID = rounds[serial]?.listenID else { return }
+        rounds[serial]?.listenID = nil
+        send(.aiInteractionEnded(interactionID: listenID))
     }
+}
+
+private struct TalkRound {
+    var recognition: Task<Void, Never>?
+    var listenID: UUID?
+    var discard = false
 }
 
 private final class AudioInbox: @unchecked Sendable {

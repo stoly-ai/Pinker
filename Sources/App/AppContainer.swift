@@ -59,4 +59,39 @@ final class AppContainer {
     func stopWatching() {
         memory.stopExternalChangeWatch()
     }
+
+    /// 核心印象保存走存储层同一把锁：哈希不一致就拒绝，不再隔一次异步调用后无条件写入。
+    func makeMemoryBook() -> MemoryBookModel {
+        let memory = memory
+        return MemoryBookModel(store: memory, memoryDirectory: memoryDirectory) { markdown, expectedHash in
+            try await memory.updateCoreMemoryByUser(markdown, expectedOriginalHash: expectedHash)
+        }
+    }
+
+    func pendingSleepEstimate(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationEstimate {
+        try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).estimatePendingBatch()
+    }
+
+    func consolidateNow(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+        try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
+    }
+
+    private func makeConsolidator(enabled: Bool, localOnly: Bool, journal: Bool) throws -> SleepConsolidator {
+        let configuration = try settings.configuration()
+        let policy = SleepConsolidationPolicy(
+            isEnabled: enabled,
+            localOllamaOnly: localOnly,
+            writeDailyJournal: journal,
+            highConfidenceThreshold: 0.8,
+            idleThreshold: 10 * 60,
+            localModelName: settings.modelName
+        )
+        return SleepConsolidator(
+            store: memory,
+            client: LLMClient(configuration: configuration, transport: transport),
+            endpoint: configuration.baseURL,
+            policy: policy,
+            localTransport: transport
+        )
+    }
 }

@@ -9,13 +9,14 @@ final class SettingsModel {
     var localOllamaOnly: Bool
     var writeDailyJournal: Bool
     var showPrivacyNotice = false
+    var sleepHint = ""
     var diagnostics: DiagnosticReport
     var petName: () -> String
     var loginEnabled: () -> Bool
     var setLoginEnabled: (Bool) -> Void
     var importPack: () -> Void
     var useBuiltInPack: () -> Void
-    var runSleepNow: () -> Void
+    var runSleepNow: () async -> Void
     var loadDiagnostics: () async -> DiagnosticReport
     private let defaults: UserDefaults
     private var privacyAcknowledged: Bool
@@ -26,7 +27,7 @@ final class SettingsModel {
          setLoginEnabled: @escaping (Bool) -> Void = { _ in },
          importPack: @escaping () -> Void = {},
          useBuiltInPack: @escaping () -> Void = {},
-         runSleepNow: @escaping () -> Void = {},
+         runSleepNow: @escaping () async -> Void = {},
          loadDiagnostics: @escaping () async -> DiagnosticReport = { DiagnosticReport.make(
             microphone: .unknown, speech: .unknown, route: .blocked(.unavailable),
             accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil) }) {
@@ -73,6 +74,12 @@ final class SettingsModel {
     func refreshDiagnostics() async {
         diagnostics = await loadDiagnostics()
     }
+
+    var privacyNotice: String {
+        let base = "开启后，空闲时会把尚未整理的本地对话发给所选模型做摘要，并消耗相应 Token。可以只允许本机 Ollama，避免发到云端。"
+        guard !sleepHint.isEmpty else { return base }
+        return base + " " + sleepHint
+    }
 }
 
 struct SettingsToolsView: View {
@@ -92,9 +99,9 @@ struct SettingsToolsView: View {
                     .onChange(of: model.localOllamaOnly) { _, _ in model.persistSleepOptions() }
                 Toggle("生成桌宠每日简短日记", isOn: $model.writeDailyJournal)
                     .onChange(of: model.writeDailyJournal) { _, _ in model.persistSleepOptions() }
-                Button("现在整理") { model.runSleepNow() }
+                Button("现在整理") { Task { await model.runSleepNow() } }
                     .disabled(!model.sleepEnabled)
-                Text("整理会在空闲且插电时进行。接上睡眠整理引擎之前，这个按钮只保留手动触发入口。")
+                Text(model.sleepHint.isEmpty ? "空闲且插电时才会自动整理。" : model.sleepHint)
                     .font(.caption)
             }
             Section("快捷键") {
@@ -107,7 +114,7 @@ struct SettingsToolsView: View {
             Button("知道了，开启") { model.acknowledgePrivacyAndEnable() }
             Button("先不开启", role: .cancel) {}
         } message: {
-            Text("开启后，空闲时会把尚未整理的本地对话发给所选模型做摘要，并消耗相应 Token。可以只允许本机 Ollama，避免发到云端。")
+            Text(model.privacyNotice)
         }
     }
 }

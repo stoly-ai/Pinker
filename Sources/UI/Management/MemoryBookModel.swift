@@ -98,7 +98,7 @@ final class MemoryBookModel {
                 try await store.updateDocumentMarkdown(id: editingDocumentID, markdown: noteText)
                 status = "已保存这篇记忆"
             }
-        } catch CoreMemoryEditError.conflict {
+        } catch CoreMemoryEditError.conflict, MemoryStoreError.rollbackConflict {
             status = "这篇内容在你打开之后又被修改了，没有覆盖。"
         } catch is CoreMemoryEditError {
             status = "MEMORY.md 的标记损坏或缺失，没有保存。"
@@ -185,7 +185,6 @@ final class MemoryBookModel {
         let store = store
         if let commitCoreMemory {
             let current = try await store.coreMemoryMarkdown()
-            guard CoreMemoryDigest.sha256(current) == expectedHash else { throw CoreMemoryEditError.conflict }
             let merged = try CoreMemoryDocument.merge(
                 original: current, pinned: pinned, summary: summary,
                 openedPinned: openedPinned, openedSummary: openedSummary

@@ -165,3 +165,30 @@ struct PetPoseDirector {
         return hour > 23 || (hour == 23 && minute >= 30) || hour < 3
     }
 }
+
+/// One music-listening session. Ambient polls must not reset `deadline`.
+struct MusicRotation {
+    var interval: TimeInterval = 3
+    private(set) var deadline: TimeInterval?
+
+    var isListening: Bool { deadline != nil }
+
+    enum Event: Equatable { case entered, exited, unchanged }
+
+    mutating func setListening(_ listening: Bool, now: TimeInterval) -> Event {
+        if listening {
+            guard deadline == nil else { return .unchanged }
+            deadline = now + interval
+            return .entered
+        }
+        guard deadline != nil else { return .unchanged }
+        deadline = nil
+        return .exited
+    }
+
+    mutating func advance(now: TimeInterval) -> Bool {
+        guard let due = deadline, now >= due else { return false }
+        deadline = now + interval
+        return true
+    }
+}

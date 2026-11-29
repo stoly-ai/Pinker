@@ -172,6 +172,22 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testDisplayChangeCancelsSummonWhileAmbientRefreshDoesNot() throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+        desktop.start()
+        let origin = try XCTUnwrap(desktop.overlayPanel?.frame.origin)
+        desktop.summon(to: CGPoint(x: origin.x + 240, y: origin.y))
+        XCTAssertTrue(desktop.isSummoning)
+        desktop.noteAmbient(idleSeconds: 4, activity: .none)
+        XCTAssertTrue(desktop.isSummoning)
+        desktop.send(.displaysChanged)
+        XCTAssertFalse(desktop.isSummoning)
+    }
+
+    @MainActor
     func testIncognitoSwitchPersistsOnlyThePreference() throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

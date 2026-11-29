@@ -54,6 +54,8 @@ final class PetDesktopController {
     @ObservationIgnored private var summonTarget: CGPoint?
     @ObservationIgnored private var summonBounds: CGRect?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
+    @ObservationIgnored private var music = MusicRotation()
+    @ObservationIgnored private var musicClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @ObservationIgnored private var summonMonitor: DesktopSummonMonitor?
     @ObservationIgnored private var tapTimes: [TimeInterval] = []
     @ObservationIgnored private var companionBubble: CompanionBubblePanel?
@@ -228,6 +230,7 @@ final class PetDesktopController {
                 arbiter.handle(.dragEnded(screenLocation: arbiter.dragLocation ?? .zero))
                 dragOffset = nil
             }
+            cancelTravel(includingSummon: true)
             rehome()
             persistPosition()
         default: break
@@ -272,14 +275,24 @@ final class PetDesktopController {
     }
 
     func noteAmbient(idleSeconds: TimeInterval, activity: CompanionActivity) {
-        let enteredMusic = lastActivity != .music && activity == .music
         lastIdleSeconds = idleSeconds
         lastActivity = activity
-        if activity != .music { poseDirector.resetMusic() }
-        else if enteredMusic { poseDirector.resetMusic() }
-        scheduleMusicTick()
+        let listening = activity == .music || contextSignal == .listeningToMusic
+        switch music.setListening(listening, now: musicClock()) {
+        case .entered:
+            poseDirector.resetMusic()
+            startMusicLoop()
+        case .exited:
+            poseDirector.resetMusic()
+            musicTask?.cancel()
+            musicTask = nil
+        case .unchanged:
+            if music.isListening { startMusicLoop() }
+        }
         if started, arbiter.state.priority >= .context { synchronize(force: true) }
     }
+
+    var isSummoning: Bool { summonTarget != nil }
 
     func noteFailure() {
         panicUntil = Date().addingTimeInterval(3)
@@ -376,10 +389,9 @@ final class PetDesktopController {
     }
 
     private func render(_ state: PetState, after previous: PetState?) {
-        if walkTask != nil {
-            walkTask?.cancel()
-            walkTask = nil
-            persistPosition()
+        let summoning = summonTarget != nil && state != .hidden && state != .dragging
+        if !summoning {
+            cancelTravel(includingSummon: summonTarget != nil)
         }
         guard let overlay else { return }
         if reaction?.isVisible == true { reaction?.orderOut(nil) }
@@ -396,10 +408,12 @@ final class PetDesktopController {
                                                            window: windowSize)
             persistPosition()
         }
-        let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, for: windowSize, in: bounds)
-        desktopOrigin = desktop
-        overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: windowSize))
-        pullBackIfOffscreen(in: bounds)
+        if !summoning {
+            let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, for: windowSize, in: bounds)
+            desktopOrigin = desktop
+            overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: windowSize))
+            pullBackIfOffscreen(in: bounds)
+        }
 
         if let panicUntil, panicUntil > Date() {
             switch state {
@@ -415,10 +429,12 @@ final class PetDesktopController {
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
-        if let target = summonTarget, state.priority >= .context {
-            let right = target.x >= desktop.x
-            play(PetPose.semantic(right ? "run_right" : "run_left"))
-            startTravel(right: right, running: true, target: target)
+        if let target = summonTarget, summoning {
+            let originX = desktopOrigin?.x ?? overlay.frame.minX
+            play(PetPose.semantic(target.x >= originX ? "run_right" : "run_left"))
+            if walkTask == nil {
+                startTravel(right: target.x >= originX, running: true, target: target)
+            }
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
@@ -520,8 +536,19 @@ final class PetDesktopController {
     private func finishSummon() {
         summonTarget = nil
         summonBounds = nil
+        walkTask = nil
         heldPose = (resolvedPose("waving"), Date().addingTimeInterval(3))
+        persistPosition()
         synchronize(force: true)
+    }
+
+    private func cancelTravel(includingSummon: Bool) {
+        walkTask?.cancel()
+        walkTask = nil
+        if includingSummon {
+            summonTarget = nil
+            summonBounds = nil
+        }
     }
 
     private func play(_ pose: PetPose) {
@@ -565,17 +592,26 @@ final class PetDesktopController {
         monitor.start()
     }
 
-    private func scheduleMusicTick() {
-        musicTask?.cancel()
-        let listening = lastActivity == .music || contextSignal == .listeningToMusic
-        guard listening, started else { return }
+    private func startMusicLoop() {
+        guard musicTask == nil, started else { return }
         musicTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) }
-            catch { return }
-            guard let self else { return }
-            _ = self.poseDirector.tickMusic()
-            self.synchronize(force: true)
-            self.scheduleMusicTick()
+            while !Task.isCancelled {
+                let wait: TimeInterval
+                if let self {
+                    let now = self.musicClock()
+                    wait = max(0.001, (self.music.deadline ?? now + self.music.interval) - now)
+                } else {
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(wait)) }
+                catch { return }
+                guard let self, self.music.isListening else { return }
+                if self.music.advance(now: self.musicClock()) {
+                    _ = self.poseDirector.tickMusic()
+                    self.synchronize(force: true)
+                }
+            }
+            self?.musicTask = nil
         }
     }
 

@@ -44,6 +44,47 @@ final class PetPoseDirectorTests: XCTestCase {
         XCTAssertEqual(director.tickMusic().stateName, "strumming_guitar")
     }
 
+    func testMusicSessionKeepsSoloForOneIntervalAcrossAmbientPolls() {
+        var session = MusicRotation()
+        var director = PetPoseDirector(random: { 0 }, firstSoloAfter: 3)
+        var pose = director.musicPose.stateName
+        func poll(_ now: TimeInterval, listening: Bool = true) {
+            switch session.setListening(listening, now: now) {
+            case .entered, .exited: director.resetMusic()
+            case .unchanged: break
+            }
+            if session.advance(now: now) { pose = director.tickMusic().stateName }
+            else { pose = director.musicPose.stateName }
+        }
+
+        poll(0)
+        XCTAssertEqual(pose, "strumming_guitar")
+        poll(1)
+        poll(2.9)
+        XCTAssertEqual(pose, "strumming_guitar")
+        XCTAssertEqual(session.deadline, 3)
+
+        poll(3)
+        XCTAssertEqual(pose, "strumming_guitar")
+        poll(5)
+        XCTAssertEqual(session.deadline, 6)
+        poll(6)
+        XCTAssertEqual(pose, "strumming_guitar_2")
+        poll(9)
+        XCTAssertEqual(pose, "play_guitar")
+        poll(10)
+        poll(11.9)
+        XCTAssertEqual(pose, "play_guitar")
+        poll(12)
+        XCTAssertEqual(pose, "strumming_guitar")
+
+        poll(13, listening: false)
+        XCTAssertFalse(session.isListening)
+        XCTAssertEqual(director.musicPose.stateName, "strumming_guitar")
+        poll(14)
+        XCTAssertEqual(session.deadline, 17)
+    }
+
     func testDaydreamFidgetCanEatOrStrum() {
         let eat = PetPoseDirector(random: { 0.01 })
         XCTAssertEqual(eat.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "eat")

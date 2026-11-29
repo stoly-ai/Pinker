@@ -344,6 +344,50 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    func pendingConsolidationData() throws -> Data? {
+        try queue.read { db in
+            guard let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.pendingJobKey]
+            ), !raw.isEmpty else { return nil }
+            return Data(raw.utf8)
+        }
+    }
+
+    func savePendingConsolidation(_ data: Data) throws {
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+        try queue.write { db in
+            try Self.setMeta(db, key: Self.pendingJobKey, value: text)
+        }
+    }
+
+    /// 已处理编号、水位和待执行计划在同一次写入里提交。
+    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark) throws {
+        let fresh = processedIDs.filter { !$0.isEmpty }
+        try queue.write { db in
+            let existing: Set<String>
+            if let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String].self, from: data) {
+                existing = Set(decoded)
+            } else {
+                existing = []
+            }
+            let merged = Array(existing.union(fresh)).sorted()
+            let encoded = try JSONEncoder().encode(merged)
+            if let text = String(data: encoded, encoding: .utf8) {
+                try Self.setMeta(db, key: Self.processedMessagesKey, value: text)
+            }
+            try Self.setMeta(db, key: Self.distilledMessageKey, value: watermark.messageID)
+            try Self.setMeta(db, key: Self.distilledHashKey, value: watermark.contentHash)
+            try db.execute(sql: "DELETE FROM meta WHERE key = ?", arguments: [Self.pendingJobKey])
+        }
+    }
+
     func insertProposal(_ proposal: MemoryChangeProposal) throws {
         let encoded = ProposalCoding.encode(proposal)
         try queue.write { db in
@@ -476,6 +520,7 @@ final class MemoryIndexDB: Sendable {
     private static let distilledMessageKey = "last_distilled_message_id"
     private static let distilledHashKey = "last_distilled_hash"
     private static let processedMessagesKey = "consolidation_processed_ids"
+    private static let pendingJobKey = "consolidation_pending_plan"
 
     private static func setMeta(_ db: Database, key: String, value: String) throws {
         try db.execute(

@@ -176,6 +176,19 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
     }
 
+    /// 只有当前 `MEMORY.md` 的 SHA-256 仍等于调用方记下的哈希，才在同一把锁里写回。
+    func updateCoreMemoryByUser(_ markdown: String, expectedOriginalHash: String) async throws {
+        try withLock {
+            let current = try readNoFollow(Self.coreDocumentID)
+            let expected = expectedOriginalHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Self.sha256(current) == expected else { throw MemoryStoreError.rollbackConflict }
+            guard let data = markdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            let url = try fileURL(Self.coreDocumentID)
+            try atomicWrite(data, to: url)
+            try indexMarkdown(relative: Self.coreDocumentID, data: data)
+        }
+    }
+
     func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
         try withLock {
             let url = try fileURL(Self.coreDocumentID)
@@ -293,6 +306,27 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         try database.rememberConsolidationProcessed(ids)
     }
 
+    func pendingConsolidationData() async throws -> Data? {
+        try database.pendingConsolidationData()
+    }
+
+    func savePendingConsolidation(_ data: Data) async throws {
+        try database.savePendingConsolidation(data)
+    }
+
+    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark) async throws {
+        guard MemoryRanking.isUsable(now()) else { throw MemoryStoreError.invalidDate }
+        try database.finishConsolidation(processedIDs: processedIDs, watermark: watermark)
+    }
+
+    func consolidationProcessedMessageIDs() async throws -> Set<String> {
+        try database.consolidationProcessedIDs()
+    }
+
+    func hasPendingConsolidationJob() async throws -> Bool {
+        try database.pendingConsolidationData() != nil
+    }
+
     func consolidationCardCatalog() async throws -> [ConsolidationCardRef] {
         try withLock {
             var cards: [ConsolidationCardRef] = []
@@ -354,12 +388,15 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             }
             let relative = "memories/\(category)/pending-\(key).md"
             let created = try timestamp()
-            let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: []) + body
+            var extra = [("proposal_status", "pending")]
+            if let stamp = Self.formatDate(created) {
+                extra.append(("invalid_at", stamp))
+            }
+            let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: extra) + body
             guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
             try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
             noteSelfWrite(relative: relative, data: data)
             try indexMarkdown(relative: relative, data: data)
-            try database.setInvalidAt(id: relative, date: try timestamp())
             return relative
         }
     }
@@ -408,6 +445,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             }
             if approved {
                 try apply(current)
+            } else {
+                try markRejectedCandidate(current)
             }
             let status: MemoryProposalStatus = approved ? .approved : .rejected
             try database.setProposalStatus(id: id, status: status)
@@ -708,18 +747,72 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             throw MemoryStoreError.coreMemoryIsRestricted
         }
         let snapshot = (try? readText(relative: target.path)) ?? target.content
+        let when = try timestamp()
+        if target.path.hasSuffix(".md"), replacement.hasSuffix(".md") {
+            let targetData = try proposalBytes(relative: target.path, status: nil, invalidAt: when, clearInvalid: false)
+            try database.insertAIChange(
+                StoredAIChange(
+                    id: UUID().uuidString,
+                    documentID: target.id,
+                    action: action,
+                    beforeMarkdown: snapshot,
+                    createdAt: when,
+                    fingerprint: Self.sha256(targetData)
+                )
+            )
+            try writeAnchored(relative: target.path, data: targetData)
+            let approved = try proposalBytes(relative: replacement, status: "approved", invalidAt: nil, clearInvalid: true)
+            try writeAnchored(relative: replacement, data: approved)
+            return
+        }
         try database.insertAIChange(
             StoredAIChange(
                 id: UUID().uuidString,
                 documentID: target.id,
                 action: action,
                 beforeMarkdown: snapshot,
-                createdAt: try timestamp(),
+                createdAt: when,
                 fingerprint: currentFingerprint(target.path)
             )
         )
         try database.setInvalidAt(id: replacement, date: nil)
-        try database.setInvalidAt(id: target.id, date: try timestamp())
+        try database.setInvalidAt(id: target.id, date: when)
+    }
+
+    private func markRejectedCandidate(_ proposal: MemoryChangeProposal) throws {
+        let replacement: String
+        let target: String
+        switch proposal.action {
+        case .delete:
+            return
+        case .supersede(let targetID, let replacementID), .merge(let targetID, let replacementID):
+            target = targetID
+            replacement = replacementID
+        }
+        guard replacement != target, !replacement.isEmpty, replacement.hasSuffix(".md") else { return }
+        guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: replacement) else { return }
+        let data = try proposalBytes(relative: replacement, status: "rejected", invalidAt: try timestamp(), clearInvalid: false)
+        try writeAnchored(relative: replacement, data: data)
+    }
+
+    private func proposalBytes(relative: String, status: String?, invalidAt: Date?, clearInvalid: Bool) throws -> Data {
+        let original = try readNoFollow(relative)
+        guard let text = String(data: original, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+        var fields: [String: String] = [:]
+        if let status { fields["proposal_status"] = status }
+        if let invalidAt {
+            guard let stamp = Self.formatDate(invalidAt) else { throw MemoryStoreError.invalidDate }
+            fields["invalid_at"] = stamp
+        }
+        let updated = Self.replacingFrontmatter(text, set: fields, remove: clearInvalid ? ["invalid_at"] : [])
+        guard let data = updated.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+        return data
+    }
+
+    private func writeAnchored(relative: String, data: Data) throws {
+        try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
+        noteSelfWrite(relative: relative, data: data)
+        try indexMarkdown(relative: relative, data: data)
     }
 
     private static func safeStableKey(_ key: String) -> String? {
@@ -845,7 +938,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 content: content,
                 tags: parsed.tags,
                 createdAt: created,
-                updatedAt: updated
+                updatedAt: updated,
+                invalidAt: Self.hiddenDate(status: parsed.proposalStatus, invalidAt: parsed.invalidAt, fallback: created)
             )
         )
     }
@@ -1224,6 +1318,56 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
+    private static func replacingFrontmatter(_ text: String, set: [String: String], remove: [String]) -> String {
+        let drop = Set(remove)
+        guard text.hasPrefix("---\n") else { return prependedFrontmatter(set) + text }
+        let rest = text.dropFirst(4)
+        guard let end = rest.range(of: "\n---\n") else { return prependedFrontmatter(set) + text }
+        let header = String(rest[..<end.lowerBound])
+        let body = String(rest[end.upperBound...])
+        var seen = Set<String>()
+        var lines: [String] = []
+        for raw in header.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            guard let colon = line.firstIndex(of: ":") else {
+                lines.append(line)
+                continue
+            }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            if drop.contains(key) { continue }
+            if let value = set[key] {
+                lines.append("\(key): \(yaml(value))")
+                seen.insert(key)
+            } else {
+                lines.append(line)
+            }
+        }
+        for key in ["proposal_status", "invalid_at"] {
+            guard let value = set[key], !seen.contains(key) else { continue }
+            lines.append("\(key): \(yaml(value))")
+        }
+        return "---\n" + lines.joined(separator: "\n") + "\n---\n" + body
+    }
+
+    private static func prependedFrontmatter(_ set: [String: String]) -> String {
+        var lines = ["---"]
+        for key in ["proposal_status", "invalid_at"] {
+            if let value = set[key] {
+                lines.append("\(key): \(yaml(value))")
+            }
+        }
+        lines.append("---")
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func hiddenDate(status: String?, invalidAt: Date?, fallback: Date) -> Date? {
+        if status == "pending" || status == "rejected" {
+            return invalidAt ?? fallback
+        }
+        return invalidAt
+    }
+
     private func slug(_ title: String) -> String {
         var output = ""
         for scalar in title.lowercased().unicodeScalars {
@@ -1481,6 +1625,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         var title = ""
         var tags: [String] = []
         var created: Date?
+        var proposalStatus: String?
+        var invalidAt: Date?
         var collectingTags = false
         for rawLine in header.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
@@ -1503,11 +1649,15 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
                 title = unquote(value)
             case "created":
                 created = parseDate(unquote(value))
+            case "proposal_status":
+                proposalStatus = unquote(value)
+            case "invalid_at":
+                invalidAt = parseDate(unquote(value))
             default:
                 break
             }
         }
-        return ParsedNote(title: title, tags: tags, body: body, created: created)
+        return ParsedNote(title: title, tags: tags, body: body, created: created, proposalStatus: proposalStatus, invalidAt: invalidAt)
     }
 
     private static func parseLines(_ data: Data) -> [StoredLine] {
@@ -1755,6 +1905,8 @@ private struct ParsedNote {
     var tags: [String]
     var body: String
     var created: Date?
+    var proposalStatus: String? = nil
+    var invalidAt: Date? = nil
 }
 
 private struct StoredLine {

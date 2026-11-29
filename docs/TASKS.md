@@ -28,17 +28,17 @@
 
 | 编号 | 状态 | 任务 | 负责 BOT | 建议模型 | 验收标准 |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T01** | `[ ]` | 建仓、工程骨架与模块协议冻结 | Swift 桌面与交互开发（AI 产品规划把关） | GPT-6.2-Sol (`medium`) | 空白非沙盒 macOS App 可通过 `xcodebuild` 编译、接入 `GRDB.swift`、备好固定本地自签名脚本、冻结 `Sources/SharedProtocols/` 接口（注：本机暂未装 `xcodegen`，可安装或直接维护 `.xcodeproj`） |
-| **T02** | `[ ]` | M0 窗口、输入法与快捷键实机验证 | Swift 桌面与交互开发 | GPT-6.2-Sol (`high`) | 实测 `PetOverlayPanel` 在普通/全屏/多屏下不抢焦点及 `sharingType` 效果；实测不激活输入面板中文输入法、`Enter`/`Esc`；实测 `⌃⌥Space`/`⌃⌥K` 按住释放与冲突检测；实测固定自签名连续构建 2 次 TCC 权限保留情况，输出验证记录 |
-| **T03** | `[ ]` | M0 语音识别与音频进程感知实机验证 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 实测本机 `SFSpeechRecognizer`（及若为 macOS 26 测 `SpeechAnalyzer`）中文离线表现；实测 `kAudioHardwarePropertyProcessObjectList` 是否触发系统音频录制权限弹窗，定下音频感知策略 |
-| **T04** | `[ ]` | M0 中文双列检索黄金集测试 *（与 T02/T03 并行）* | AI 记忆与核心引擎 | Composer 2.5 / GPT-6.2-Sol | 构建 50–100 条日常中文黄金测试集，实测 `NLTokenizer + Bigram` 双列 FTS5 与 `-bm25` 排序命中率并纳入 `swift test` |
+| **T01** | `[x]` | 建仓、工程骨架与模块协议冻结 | Swift 桌面与交互开发（AI 产品规划把关） | GPT-6.2-Sol (`medium`) | 空白非沙盒 macOS App 可通过 `xcodebuild` 编译、接入 `GRDB.swift`、备好固定本地自签名脚本、冻结 `Sources/SharedProtocols/` 接口（PR #3 已合入 `develop`） |
+| **T02** | `[x]` | M0 窗口、输入法与快捷键实机验证 | Swift 桌面与交互开发 | GPT-6.2-Sol (`high`) | 已完成不抢焦点面板/输入法/快捷键探针与回归测试（PR #4 已合入 `develop`）；V1 拍板录屏避让采用真实隐藏；固定自签名跨构建 TCC 验证待用户批准钥匙串操作后补测，实体鼠标拖动随 T06 根治 |
+| **T03** | `[x]` | M0 语音识别与音频进程感知实机验证 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 已完成离线语音探针与 Core Audio 进程探针及回归测试（PR #4 已合入 `develop`）；V1 拍板音频进程作辅助信号且自动降级；中文离线识别真实准确率待下载原生离线模型后在 T11 补测 |
+| **T04** | `[x]` | M0 中文双列检索黄金集测试 *（与 T02/T03 并行）* | AI 记忆与核心引擎 | Composer 2.5 / GPT-6.2-Sol | 已构建 53 文档 / 78 查询黄金集，双列 FTS5 命中率 1.000（PR #5 已合入 `develop`）；V1 拍板采用纯 Swift 双列方案，暂不引入 C++ `simple` 扩展 |
 
 ### 阶段 1：核心骨架双线并行开发（M1 + M2a）
 
 | 编号 | 状态 | 任务 | 负责 BOT | 建议模型 | 验收标准 |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T05** | `[ ]` | 桌宠悬浮窗 + `CALayer` 渲染 + 宠物包加载器 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 兼容 Petdex（`pet.json` + 精灵表）与 `manifest.json` 双模加载、支持左右镜像、拦截 `../` 路径穿越与大图尺寸超限、内置 1 套 7 动作原创占位精灵图 |
-| **T06** | `[ ]` | 点击互动 + 贴边躲藏与随机探头 | Swift 桌面与交互开发 | Composer 2.5 / GPT-6.2-Sol | 左键短按随机反应、长按拖动、按住头部摸头；拖至侧边吸附躲藏、3–6 分钟随机探头扒边观察 3–5 秒、点击蹦回桌面；补外接屏断开防越界、锁屏/熄屏暂停与 `SMAppService` 开机自启 |
+| **T05** | `[ ]` | 桌宠悬浮窗 + `CALayer` 渲染 + 宠物包加载器 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 兼容 Petdex（`pet.json` + 精灵表）与 `manifest.json` 双模加载、支持左右镜像、拦截 `../` 路径穿越与大图尺寸超限、内置 1 套 7 动作原创占位精灵图（融合绿围巾像素小狐狸） |
+| **T06** | `[ ]` | 点击互动 + 贴边躲藏与随机探头 | Swift 桌面与交互开发 | Composer 2.5 / GPT-6.2-Sol | 左键短按随机反应、长按拖动（根治实体鼠标拖动）、按住头部摸头；拖至侧边吸附躲藏、3–6 分钟随机探头扒边观察 3–5 秒、点击蹦回桌面；补外接屏断开防越界、锁屏/熄屏暂停与 `SMAppService` 开机自启 |
 | **T07** | `[ ]` | 5 级状态仲裁器 + 轻量情境感知 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 进 20s / 出 5s 非对称防抖、P1 结束恢复被打断前的状态、闲置摇骰子；`NSWorkspace` 通知替代轮询 + 仅内存浏览器标题匹配（绝不落盘）+ 菜单栏彻底隐身/无痕开关；通过 `StateArbiterTests` |
 | **T08** | `[ ]` | 统一大模型网关 + 意图路由 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | Composer 2.5 | OpenAI 兼容 + 本地 Ollama 流式 SSE、剥离推理模型 `reasoning_content`、自动探测 `localhost:11434`、轻量本地意图路由（闲聊不挂 Tool Schema） |
 | **T09** | `[ ]` | Markdown 记忆存储 + 双列索引同步 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | GPT-6.2-Sol (`medium`) | `Memory/` 与 `Runtime/` 路径隔离、原子写入、`sessions/` 按一问一答切块实时入双列 FTS5（当日可搜）、10 轮/30 分钟短期上下文、显式词本地快速落卡、`FSEvents` 监听 Obsidian 外部修改 |

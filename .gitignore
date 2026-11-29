@@ -27,8 +27,8 @@ xcuserdata/
 *.p12
 *.cer
 *.mobileprovision
-Runtime/
-Memory/
+/Runtime/
+/Memory/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

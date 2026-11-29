@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct DiagnosticReport: Equatable {
@@ -85,9 +86,67 @@ enum CoreMemorySections {
     }
 
     private static func inner(_ markdown: String, _ start: String, _ end: String) -> String {
-        guard let prefix = markdown.range(of: start), let suffix = markdown.range(of: end),
-              prefix.upperBound <= suffix.lowerBound else { return "" }
-        return String(markdown[prefix.upperBound..<suffix.lowerBound])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = try? CoreMemoryDocument.innerRange(markdown, start, end) else { return "" }
+        return String(markdown[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum CoreMemoryEditError: Error {
+    case markersBroken
+}
+
+enum CoreMemoryDigest {
+    static func sha256(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+enum CoreMemoryDocument {
+    struct Parsed {
+        var pinned: String
+        var summary: String
+    }
+
+    static func parse(_ markdown: String) throws -> Parsed {
+        let pinned = try innerRange(markdown, MarkdownMemoryStore.pinnedStart, MarkdownMemoryStore.pinnedEnd)
+        let summary = try innerRange(markdown, MarkdownMemoryStore.summaryStart, MarkdownMemoryStore.summaryEnd)
+        if pinned.overlaps(summary) { throw CoreMemoryEditError.markersBroken }
+        return Parsed(
+            pinned: String(markdown[pinned]).trimmingCharacters(in: .whitespacesAndNewlines),
+            summary: String(markdown[summary]).trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    static func merge(original: String, pinned: String, summary: String, openedPinned: String, openedSummary: String) throws -> String {
+        let pinnedRange = try innerRange(original, MarkdownMemoryStore.pinnedStart, MarkdownMemoryStore.pinnedEnd)
+        let summaryRange = try innerRange(original, MarkdownMemoryStore.summaryStart, MarkdownMemoryStore.summaryEnd)
+        if pinnedRange.overlaps(summaryRange) { throw CoreMemoryEditError.markersBroken }
+        var edits: [(Range<String.Index>, String)] = []
+        if pinned != openedPinned { edits.append((pinnedRange, pinned)) }
+        if summary != openedSummary { edits.append((summaryRange, summary)) }
+        var result = original
+        for (range, text) in edits.sorted(by: { $0.0.lowerBound > $1.0.lowerBound }) {
+            result.replaceSubrange(range, with: text)
+        }
+        return result
+    }
+
+    static func innerRange(_ markdown: String, _ start: String, _ end: String) throws -> Range<String.Index> {
+        let starts = ranges(of: start, in: markdown)
+        let ends = ranges(of: end, in: markdown)
+        guard starts.count == 1, ends.count == 1, starts[0].upperBound <= ends[0].lowerBound else {
+            throw CoreMemoryEditError.markersBroken
+        }
+        return starts[0].upperBound..<ends[0].lowerBound
+    }
+
+    private static func ranges(of needle: String, in text: String) -> [Range<String.Index>] {
+        var found: [Range<String.Index>] = []
+        var search = text.startIndex..<text.endIndex
+        while let range = text.range(of: needle, range: search) {
+            found.append(range)
+            search = range.upperBound..<text.endIndex
+        }
+        return found
     }
 }

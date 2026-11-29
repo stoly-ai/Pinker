@@ -2,9 +2,9 @@ import Foundation
 import Security
 
 protocol APIKeyStoreProtocol: Sendable {
-    func load() throws -> String?
-    func save(_ key: String) throws
-    func clear() throws
+    func load(for origin: String) throws -> String?
+    func save(_ key: String, for origin: String) throws
+    func clear(for origin: String) throws
 }
 
 enum APIKeyStoreError: Error, LocalizedError {
@@ -22,20 +22,19 @@ enum APIKeyStoreError: Error, LocalizedError {
 struct InMemoryAPIKeyStore: APIKeyStoreProtocol {
     private let box = KeyBox()
 
-    func load() throws -> String? { box.value }
-    func save(_ key: String) throws { box.value = key }
-    func clear() throws { box.value = nil }
+    func load(for origin: String) throws -> String? { box.values[origin] }
+    func save(_ key: String, for origin: String) throws { box.values[origin] = key }
+    func clear(for origin: String) throws { box.values[origin] = nil }
 
     private final class KeyBox: @unchecked Sendable {
-        var value: String?
+        var values: [String: String] = [:]
     }
 }
 
 enum PixelPetKeychain {
     static let service = "PixelPet.LLM"
-    static let account = "default"
 
-    static func query() -> [String: Any] {
+    static func query(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -44,10 +43,17 @@ enum PixelPetKeychain {
     }
 }
 
+enum KeychainMutation: Sendable {
+    case updated
+    case missing
+    case rejected
+}
+
 struct KeychainGateway: Sendable {
-    var read: @Sendable () throws -> Data?
-    var write: @Sendable (Data) throws -> Void
-    var remove: @Sendable () throws -> Void
+    var read: @Sendable (String) throws -> Data?
+    var update: @Sendable (String, Data) throws -> KeychainMutation
+    var add: @Sendable (String, Data) throws -> Void
+    var remove: @Sendable (String) throws -> Void
 }
 
 struct KeychainAPIKeyStore: APIKeyStoreProtocol {
@@ -55,8 +61,8 @@ struct KeychainAPIKeyStore: APIKeyStoreProtocol {
 
     static func production() -> KeychainAPIKeyStore {
         KeychainAPIKeyStore(gateway: KeychainGateway(
-            read: {
-                var query = PixelPetKeychain.query()
+            read: { account in
+                var query = PixelPetKeychain.query(account: account)
                 query[kSecReturnData as String] = true
                 query[kSecMatchLimit as String] = kSecMatchLimitOne
                 var item: CFTypeRef?
@@ -65,34 +71,49 @@ struct KeychainAPIKeyStore: APIKeyStoreProtocol {
                 guard status == errSecSuccess else { throw APIKeyStoreError.readFailed }
                 return item as? Data
             },
-            write: { data in
-                SecItemDelete(PixelPetKeychain.query() as CFDictionary)
-                var query = PixelPetKeychain.query()
+            update: { account, data in
+                let status = SecItemUpdate(
+                    PixelPetKeychain.query(account: account) as CFDictionary,
+                    [kSecValueData as String: data] as CFDictionary
+                )
+                if status == errSecSuccess { return .updated }
+                if status == errSecItemNotFound { return .missing }
+                return .rejected
+            },
+            add: { account, data in
+                var query = PixelPetKeychain.query(account: account)
                 query[kSecValueData as String] = data
                 query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else {
                     throw APIKeyStoreError.saveFailed
                 }
             },
-            remove: {
-                SecItemDelete(PixelPetKeychain.query() as CFDictionary)
+            remove: { account in
+                SecItemDelete(PixelPetKeychain.query(account: account) as CFDictionary)
             }
         ))
     }
 
-    func load() throws -> String? {
-        guard let data = try gateway.read() else { return nil }
+    func load(for origin: String) throws -> String? {
+        guard let data = try gateway.read(origin) else { return nil }
         guard let text = String(data: data, encoding: .utf8) else { throw APIKeyStoreError.readFailed }
         return text
     }
 
-    func save(_ key: String) throws {
+    func save(_ key: String, for origin: String) throws {
         guard let data = key.data(using: .utf8) else { throw APIKeyStoreError.saveFailed }
-        try gateway.write(data)
+        switch try gateway.update(origin, data) {
+        case .updated:
+            return
+        case .rejected:
+            throw APIKeyStoreError.saveFailed
+        case .missing:
+            try gateway.add(origin, data)
+        }
     }
 
-    func clear() throws {
-        try gateway.remove()
+    func clear(for origin: String) throws {
+        try gateway.remove(origin)
     }
 }
 

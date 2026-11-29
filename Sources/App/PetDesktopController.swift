@@ -38,6 +38,7 @@ final class PetDesktopController {
     @ObservationIgnored private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @ObservationIgnored private var started = false
     @ObservationIgnored var onPause: ((Bool) -> Void)?
+    @ObservationIgnored var onFocusHidden: ((Bool) -> Void)?
     @ObservationIgnored var onDoubleClick: (() -> Void)? {
         didSet { overlay?.onDoubleClick = { [weak self] in self?.onDoubleClick?() } }
     }
@@ -97,6 +98,7 @@ final class PetDesktopController {
         guard hidden != focusHidden else { return }
         focusHidden = hidden
         send(.systemPauseChanged(reason: .focusHidden, isPaused: hidden))
+        onFocusHidden?(hidden)
     }
 
     func setIncognito(_ value: Bool) {

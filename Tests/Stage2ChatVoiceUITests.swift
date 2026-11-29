@@ -240,7 +240,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         model.apply(preset: .deepSeek)
         model.keyField = secret
         try model.save()
-        XCTAssertEqual(try keys.load(), secret)
+        XCTAssertEqual(try keys.load(for: "https://api.deepseek.com"), secret)
         XCTAssertEqual(model.keyField, "••••alue")
         XCTAssertFalse(model.keyField.contains("secret"))
         let stored = defaults.persistentDomain(forName: domain) ?? [:]
@@ -252,19 +252,30 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(model.status.contains(secret))
         XCTAssertFalse(model.status.contains("sk-"))
         XCTAssertEqual(APIKeyStoreError.saveFailed.localizedDescription.contains(secret), false)
-        let query = PixelPetKeychain.query()
+        let query = PixelPetKeychain.query(account: "https://api.deepseek.com")
         XCTAssertEqual(query[kSecClass as String] as? NSString, kSecClassGenericPassword as NSString)
         XCTAssertEqual(query[kSecAttrService as String] as? String, "PixelPet.LLM")
+        XCTAssertEqual(query[kSecAttrAccount as String] as? String, "https://api.deepseek.com")
     }
 
     func testSavedKeyRoundTripUsesGenericPasswordAttributesOnlyInMemory() throws {
         let box = MemoryKeychain()
         let store = KeychainAPIKeyStore(gateway: box.gateway)
-        try store.save("sk-memory-only")
-        XCTAssertEqual(try store.load(), "sk-memory-only")
-        XCTAssertEqual(box.writes, 1)
-        try store.clear()
-        XCTAssertNil(try store.load())
+        let origin = "https://api.deepseek.com"
+        try store.save("sk-memory-only", for: origin)
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-only")
+        XCTAssertEqual(box.addAttempts, 1)
+        XCTAssertEqual(box.updateAttempts, 1)
+        try store.save("sk-memory-next", for: origin)
+        XCTAssertEqual(box.addAttempts, 1)
+        XCTAssertEqual(box.updateAttempts, 2)
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-next")
+        box.rejectUpdate = true
+        XCTAssertThrowsError(try store.save("sk-memory-lost", for: origin))
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-next")
+        XCTAssertEqual(box.addAttempts, 1)
+        try store.clear(for: origin)
+        XCTAssertNil(try store.load(for: origin))
     }
 
     @MainActor
@@ -466,6 +477,216 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(container.runtimeDirectory.standardizedFileURL, runtime.standardizedFileURL)
     }
 
+    @MainActor
+    func testReleasedKeyDoesNotStartADelayedCapture() async {
+        let capture = DelayedCapture()
+        let voice = VoiceChatCoordinator(
+            provider: FakeRecognizer(result: "不该送出"), capture: capture, clock: RecordingClock(),
+            cue: OrderCue(log: EventLog()), tts: StreamingTTSQueue(speaker: RecordingSpeaker())
+        )
+        var transcript = ""
+        voice.onTranscript = { transcript = $0 }
+        let begin = Task { await voice.beginTalking() }
+        while !capture.entered { await Task.yield() }
+        await voice.endTalking()
+        capture.release()
+        await begin.value
+        XCTAssertEqual(capture.startCalls, 1)
+        XCTAssertFalse(capture.running)
+        XCTAssertTrue(transcript.isEmpty)
+    }
+
+    @MainActor
+    func testCancelledReplyLeavesThinkingAndAcceptsTapAndDrag() async {
+        let chat = ChatTurnController(tts: StreamingTTSQueue(speaker: RecordingSpeaker())) { _, _ in
+            AsyncThrowingStream { continuation in
+                continuation.finish(throwing: CancellationError())
+            }
+        }
+        chat.needsOnboarding = { false }
+        var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
+        arbiter.handle(.sideHide(edge: .left))
+        chat.send = { arbiter.handle($0) }
+        chat.submit("你好")
+        await chat.waitUntilIdle()
+        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        arbiter.handle(.tapped)
+        XCTAssertEqual(arbiter.state, .reaction(.returned))
+        arbiter.handle(.dragBegan)
+        XCTAssertEqual(arbiter.state, .dragging)
+    }
+
+    @MainActor
+    func testSwitchingHostDropsTheOldKeyAndRejectsCredentialURLs() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let keys = InMemoryAPIKeyStore()
+        let model = ModelSettingsModel(keys: keys, defaults: defaults, transport: LLMTransport { _ in
+            LLMTransportResponse(statusCode: 200, body: Self.bytes(""))
+        })
+        model.apply(preset: .openAI)
+        model.keyField = "sk-openai-secret"
+        try model.save()
+        model.baseURL = "https://api.deepseek.com/v1"
+        let moved = try model.configuration()
+        XCTAssertNil(moved.apiKey)
+        XCTAssertEqual(moved.baseURL.host, "api.deepseek.com")
+        XCTAssertEqual(try keys.load(for: "https://api.openai.com"), "sk-openai-secret")
+        XCTAssertNil(try keys.load(for: "https://api.deepseek.com"))
+        model.apply(preset: .ollama)
+        let local = try model.configuration()
+        XCTAssertNil(local.apiKey)
+        XCTAssertFalse(local.requiresAPIKey)
+
+        model.apply(preset: .deepSeek)
+        model.baseURL = "https://user:s3cret@api.openai.com/v1"
+        XCTAssertThrowsError(try model.save())
+        model.baseURL = "https://api.deepseek.com/v1?api_key=sk-leak"
+        XCTAssertThrowsError(try model.save())
+        let stored = defaults.persistentDomain(forName: domain) ?? [:]
+        let blob = stored.values.map { "\($0)" }.joined(separator: "\n")
+        XCTAssertFalse(blob.contains("s3cret"))
+        XCTAssertFalse(blob.contains("sk-leak"))
+        XCTAssertFalse(blob.contains("user:"))
+        XCTAssertEqual(stored[ModelPreferenceKey.baseURL] as? String, LLMProviderPreset.openAI.baseURL.absoluteString)
+    }
+
+    @MainActor
+    func testStealthHidesLaterChunksStopsSpeechAndStillEndsTalking() async throws {
+        let speaker = RecordingSpeaker()
+        speaker.hold = true
+        let queue = StreamingTTSQueue(speaker: speaker)
+        let surface = ChatSurface()
+        let steps = TwoStepReply()
+        let chat = ChatTurnController(tts: queue) { _, _ in steps.stream() }
+        chat.needsOnboarding = { false }
+        var shown = ""
+        chat.onVisibleText = { text in
+            guard surface.showReply(text) else { return }
+            shown = text
+        }
+        var silenced = 0
+        surface.onEnterStealth = {
+            silenced += 1
+            chat.cancel()
+        }
+        var ended = 0
+        surface.onEndTalking = { ended += 1 }
+        chat.submit("你好")
+        speaker.hold = true
+        var spins = 0
+        while !speaker.parked && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(speaker.parked)
+        XCTAssertEqual(shown, "前半句。")
+        let stopsBeforeHide = speaker.stopCount
+        surface.setFocusHidden(true)
+        steps.finish()
+        await chat.waitUntilIdle()
+        XCTAssertEqual(shown, "前半句。")
+        XCTAssertNil(surface.bubbleText)
+        XCTAssertFalse(surface.showReply("后续分片"))
+        XCTAssertEqual(silenced, 1)
+        XCTAssertGreaterThan(speaker.stopCount, stopsBeforeHide)
+        surface.handle(.pushToTalk, .released)
+        XCTAssertEqual(ended, 1)
+        var began = 0
+        surface.onBeginTalking = { began += 1 }
+        surface.handle(.pushToTalk, .pressed)
+        XCTAssertEqual(began, 0)
+    }
+
+    @MainActor
+    func testLegacyErrorDoesNotSendPartialAndStaleCancelDoesNotFinishTheNextUtterance() async throws {
+        var buffer = LegacyRecognitionBuffer()
+        buffer.record(text: "半句", isFinal: false, error: false)
+        buffer.record(text: nil, isFinal: false, error: true)
+        XCTAssertNil(buffer.deliverable)
+
+        let capture = FakeCapture()
+        let voice = VoiceChatCoordinator(
+            provider: PartialThenFailRecognizer(), capture: capture, clock: RecordingClock(),
+            cue: OrderCue(log: EventLog()), tts: StreamingTTSQueue(speaker: RecordingSpeaker())
+        )
+        var transcript = ""
+        var fallback = ""
+        voice.onTranscript = { transcript = $0 }
+        voice.onFallback = { fallback = $0 }
+        await voice.beginTalking()
+        await voice.endTalking()
+        XCTAssertTrue(transcript.isEmpty)
+        XCTAssertFalse(fallback.isEmpty)
+
+        let waits = UtteranceSpeechWait()
+        let old = UUID()
+        let first = Task { @MainActor in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waits.park(old, continuation)
+            }
+        }
+        await Task.yield()
+        waits.resume(old)
+        await first.value
+        let newer = UUID()
+        let started = Flag()
+        let second = Task { @MainActor in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waits.park(newer, continuation)
+                started.value = true
+            }
+        }
+        while !started.value { await Task.yield() }
+        waits.resume(old)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(waits.isWaiting(newer))
+        waits.resume(newer)
+        await second.value
+        XCTAssertFalse(waits.isWaiting(newer))
+    }
+
+    @MainActor
+    func testSummaryEditKeepsPinnedBytesAndRefusesCorruptOrExternalChanges() async throws {
+        let fixture = try MemoryFixture()
+        defer { fixture.close() }
+        let pinnedBlock = "<!-- USER_PINNED_START -->\n  锁定  \n<!-- USER_PINNED_END -->"
+        let original = "前言\n\(pinnedBlock)\n中间\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n尾巴\n"
+        try await fixture.store.updateCoreMemoryByUser(original)
+        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory)
+        await book.openCore()
+        book.summaryText = "新摘要"
+        await book.save()
+        let saved = try await fixture.store.coreMemoryMarkdown()
+        XCTAssertTrue(saved.contains(pinnedBlock))
+        XCTAssertTrue(saved.hasPrefix("前言\n"))
+        XCTAssertTrue(saved.contains("\n中间\n"))
+        XCTAssertTrue(saved.hasSuffix("尾巴\n"))
+        XCTAssertTrue(saved.contains("新摘要"))
+        XCTAssertFalse(saved.contains("旧摘要"))
+
+        let broken = "没有标记的正文\n"
+        try await fixture.store.updateCoreMemoryByUser(broken)
+        await book.openCore()
+        XCTAssertFalse(book.editingCore)
+        XCTAssertTrue(book.status.contains("标记"))
+        book.summaryText = "不该写上"
+        await book.save()
+        let afterBroken = try await fixture.store.coreMemoryMarkdown()
+        XCTAssertEqual(afterBroken, broken)
+
+        try await fixture.store.updateCoreMemoryByUser(original)
+        await book.openCore()
+        book.summaryText = "外部冲突"
+        let external = original + "外部\n"
+        try await fixture.store.updateCoreMemoryByUser(external)
+        await book.save()
+        XCTAssertTrue(book.status.contains("没有覆盖"))
+        let afterConflict = try await fixture.store.coreMemoryMarkdown()
+        XCTAssertEqual(afterConflict, external)
+    }
+
     private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             continuation.yield(Data(text.utf8))
@@ -479,13 +700,17 @@ private final class RecordingSpeaker: SpeechSynthesizerProtocol {
     var spoken: [String] = []
     var stopCount = 0
     var hold = false
+    private(set) var parked = false
     var onStop: () -> Void = {}
     private var gate: CheckedContinuation<Void, Never>?
 
     func speak(_ text: String) async {
         spoken.append(text)
         guard hold else { return }
-        await withCheckedContinuation { gate = $0 }
+        await withCheckedContinuation { continuation in
+            gate = continuation
+            parked = true
+        }
     }
 
     func stop() {
@@ -523,13 +748,70 @@ private final class FakeCapture: SpeechAudioCapturing {
     var buffers: [SpeechAudioBuffer] = []
     private var handler: ((SpeechAudioBuffer) -> Void)?
 
-    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) throws {
+    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) async throws {
         started = true
         handler = onBuffer
         buffers.forEach(onBuffer)
     }
 
     func stop() {}
+}
+
+@MainActor
+private final class DelayedCapture: SpeechAudioCapturing {
+    var isBluetoothInput = false
+    private(set) var entered = false
+    private(set) var running = false
+    private(set) var startCalls = 0
+    private var gate: CheckedContinuation<Void, Never>?
+
+    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) async throws {
+        startCalls += 1
+        entered = true
+        await withCheckedContinuation { gate = $0 }
+        running = true
+    }
+
+    func stop() { running = false }
+    func release() {
+        gate?.resume()
+        gate = nil
+    }
+}
+
+@MainActor
+private final class TwoStepReply {
+    private var sendRest: (() -> Void)?
+
+    func stream() -> AsyncThrowingStream<LLMOutputChunk, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(.text("前半句。"))
+            sendRest = {
+                continuation.yield(.text("后半句不该出现。"))
+                continuation.finish()
+            }
+        }
+    }
+
+    func finish() {
+        sendRest?()
+        sendRest = nil
+    }
+}
+
+@MainActor
+private final class PartialThenFailRecognizer: SpeechToTextProvider {
+    func availability() async -> SpeechAvailability { .ready(.legacyOnDevice) }
+    func transcribe(_ audio: AsyncStream<SpeechAudioBuffer>) -> AsyncThrowingStream<SpeechCaptureEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { @MainActor in
+                for await _ in audio {}
+                continuation.yield(.partial("半句"))
+                continuation.finish(throwing: SpeechCaptureFailure.recognitionFailed)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }
 
 @MainActor
@@ -566,13 +848,25 @@ private struct LeakMarker: Error, LocalizedError {
 }
 
 private final class MemoryKeychain: @unchecked Sendable {
-    var writes = 0
-    private var data: Data?
+    var updateAttempts = 0
+    var addAttempts = 0
+    var rejectUpdate = false
+    private var slots: [String: Data] = [:]
     var gateway: KeychainGateway {
         KeychainGateway(
-            read: { self.data },
-            write: { self.writes += 1; self.data = $0 },
-            remove: { self.data = nil }
+            read: { self.slots[$0] },
+            update: { origin, data in
+                self.updateAttempts += 1
+                guard self.slots[origin] != nil else { return .missing }
+                if self.rejectUpdate { return .rejected }
+                self.slots[origin] = data
+                return .updated
+            },
+            add: { origin, data in
+                self.addAttempts += 1
+                self.slots[origin] = data
+            },
+            remove: { self.slots[$0] = nil }
         )
     }
 }

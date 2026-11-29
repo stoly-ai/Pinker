@@ -16,6 +16,9 @@ final class MemoryBookModel {
     var status = ""
     var confirmClear = false
     private var clearArmed = false
+    private var coreOriginalHash: String?
+    private var openedPinned = ""
+    private var openedSummary = ""
     let uninstallNote = MemoryMaintenanceCopy.uninstall
     private let store: any MemoryStoreProtocol
     let memoryDirectory: URL
@@ -38,12 +41,20 @@ final class MemoryBookModel {
     func openCore() async {
         do {
             let markdown = try await store.coreMemoryMarkdown()
-            let parts = CoreMemorySections.split(markdown)
+            let parts = try CoreMemoryDocument.parse(markdown)
             pinnedText = parts.pinned
             summaryText = parts.summary
+            openedPinned = parts.pinned
+            openedSummary = parts.summary
+            coreOriginalHash = CoreMemoryDigest.sha256(markdown)
             editingCore = true
             editingDocumentID = MarkdownMemoryStore.coreDocumentID
-            status = "上面是你钉住的内容，下面是 AI 摘要。保存时两块会分开写回。"
+            status = "上面是你钉住的内容，下面是 AI 摘要。保存时只改动你编辑过的那一段。"
+        } catch is CoreMemoryEditError {
+            editingCore = false
+            editingDocumentID = nil
+            coreOriginalHash = nil
+            status = "MEMORY.md 的标记损坏或缺失，没有保存。"
         } catch {
             status = error.localizedDescription
         }
@@ -67,12 +78,30 @@ final class MemoryBookModel {
     func save() async {
         do {
             if editingCore {
-                try await store.updateCoreMemoryByUser(CoreMemorySections.join(pinned: pinnedText, summary: summaryText))
+                guard let hash = coreOriginalHash else {
+                    status = "MEMORY.md 的标记损坏或缺失，没有保存。"
+                    return
+                }
+                let current = try await store.coreMemoryMarkdown()
+                guard CoreMemoryDigest.sha256(current) == hash else {
+                    status = "这篇内容在你打开之后又被修改了，没有覆盖。"
+                    return
+                }
+                let merged = try CoreMemoryDocument.merge(
+                    original: current, pinned: pinnedText, summary: summaryText,
+                    openedPinned: openedPinned, openedSummary: openedSummary
+                )
+                try await store.updateCoreMemoryByUser(merged)
+                coreOriginalHash = CoreMemoryDigest.sha256(merged)
+                openedPinned = pinnedText
+                openedSummary = summaryText
                 status = "已保存核心印象"
             } else if let editingDocumentID {
                 try await store.updateDocumentMarkdown(id: editingDocumentID, markdown: noteText)
                 status = "已保存这篇记忆"
             }
+        } catch is CoreMemoryEditError {
+            status = "MEMORY.md 的标记损坏或缺失，没有保存。"
         } catch {
             status = error.localizedDescription
         }

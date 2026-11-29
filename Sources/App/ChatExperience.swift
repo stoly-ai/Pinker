@@ -4,10 +4,53 @@ import AVFoundation
 import Speech
 import SwiftUI
 
+/// 彻底隐身时收起气泡和声音，松键仍然做停止清理。
+@MainActor
+final class ChatSurface {
+    private(set) var focusHidden = false
+    private(set) var bubbleText: String?
+    var onEnterStealth: () -> Void = {}
+    var onEndTalking: () -> Void = {}
+    var onBeginTalking: () -> Void = {}
+    var onTextInput: () -> Void = {}
+
+    func setFocusHidden(_ hidden: Bool) {
+        let entered = hidden && !focusHidden
+        focusHidden = hidden
+        if entered {
+            bubbleText = nil
+            onEnterStealth()
+        }
+    }
+
+    @discardableResult
+    func showReply(_ text: String) -> Bool {
+        guard !focusHidden else { return false }
+        bubbleText = text
+        return true
+    }
+
+    func handle(_ shortcut: HotkeyManager.Shortcut, _ edge: HotkeyManager.Edge) {
+        if focusHidden {
+            if shortcut == .pushToTalk, edge == .released {
+                onEndTalking()
+            }
+            return
+        }
+        switch (shortcut, edge) {
+        case (.textInput, .pressed): onTextInput()
+        case (.pushToTalk, .pressed): onBeginTalking()
+        case (.pushToTalk, .released): onEndTalking()
+        default: break
+        }
+    }
+}
+
 @MainActor
 final class ChatExperience {
     let desktop: PetDesktopController
     let hotkeys: HotkeyHub
+    private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
     private var voice: VoiceChatCoordinator?
@@ -60,16 +103,23 @@ final class ChatExperience {
         hud = BubbleHUDPanel { [weak turn] text in turn?.submit(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
         desktop.onDoubleClick = { [weak self] in self?.openTextInput() }
+        desktop.onFocusHidden = { [weak self] hidden in
+            self?.surface.setFocusHidden(hidden)
+        }
+        surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
+        surface.onEndTalking = { [weak self] in Task { await self?.voice?.endTalking() } }
+        surface.onBeginTalking = { [weak self] in Task { await self?.voice?.beginTalking() } }
+        surface.onTextInput = { [weak self] in self?.openTextInput() }
         hotkeys.registerForLaunch()
         hotkeys.addListener { [weak self] shortcut, edge in
-            guard let self, !self.desktop.focusHidden else { return }
-            switch (shortcut, edge) {
-            case (.textInput, .pressed): self.openTextInput()
-            case (.pushToTalk, .pressed): Task { await self.voice?.beginTalking() }
-            case (.pushToTalk, .released): Task { await self.voice?.endTalking() }
-            default: break
-            }
+            self?.surface.handle(shortcut, edge)
         }
+    }
+
+    private func silenceForStealth() {
+        Task { await voice?.endTalking() }
+        chat?.cancel()
+        hud?.dismiss()
     }
 
     func openTextInput() {
@@ -115,7 +165,7 @@ final class ChatExperience {
     }
 
     private func showReply(_ text: String) {
-        guard let hud, let overlay = desktop.overlayPanel else { return }
+        guard surface.showReply(text), let hud, let overlay = desktop.overlayPanel else { return }
         hud.setReply(text)
         hud.presentReply(above: overlay)
     }

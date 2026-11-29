@@ -74,6 +74,9 @@ final class ChatTurnController {
                 tts.consume(piece)
             }
         } catch is CancellationError {
+            guard token == generation else { return }
+            tts.interrupt()
+            endInteraction()
             return
         } catch {
             if token != generation { return }

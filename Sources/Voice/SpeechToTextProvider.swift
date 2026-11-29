@@ -89,6 +89,27 @@ protocol SpeechToTextProvider: AnyObject {
 enum SpeechCaptureEvent: Equatable, Sendable {
     case partial(String)
     case final(String)
+    case failed
+}
+
+/// 旧版识别只在最终结果上开口。出错或只剩临时转写时不发送。
+struct LegacyRecognitionBuffer: Equatable, Sendable {
+    private(set) var partial: String?
+    private(set) var finalText: String?
+    private(set) var failed = false
+
+    mutating func record(text: String?, isFinal: Bool, error: Bool) {
+        if let text {
+            if isFinal { finalText = text } else { partial = text }
+        }
+        if error { failed = true }
+    }
+
+    var deliverable: String? {
+        guard !failed, let finalText else { return nil }
+        let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
 
 @MainActor
@@ -99,7 +120,7 @@ protocol SpeechPermissionPrompting: AnyObject {
 @MainActor
 protocol SpeechAudioCapturing: AnyObject {
     var isBluetoothInput: Bool { get }
-    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) throws
+    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) async throws
     func stop()
 }
 
@@ -142,7 +163,7 @@ final class MicrophoneCapture: SpeechAudioCapturing {
     private let engine = AVAudioEngine()
     private var started = false
 
-    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) throws {
+    func start(onBuffer: @escaping (SpeechAudioBuffer) -> Void) async throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -320,6 +341,7 @@ final class AppleSpeechToTextProvider: SpeechToTextProvider, SpeechPermissionPro
                 if result.isFinal { updateContinuation.finish() }
             }
             if error != nil {
+                updateContinuation.yield(.failed)
                 updateContinuation.finish()
             }
         }
@@ -337,10 +359,24 @@ final class AppleSpeechToTextProvider: SpeechToTextProvider, SpeechPermissionPro
             }
         }
         request.endAudio()
+        var buffer = LegacyRecognitionBuffer()
         for await event in updates {
-            if let event { continuation.yield(event) }
+            guard let event else { continue }
+            switch event {
+            case .partial(let text):
+                buffer.record(text: text, isFinal: false, error: false)
+                continuation.yield(event)
+            case .final(let text):
+                buffer.record(text: text, isFinal: true, error: false)
+                continuation.yield(event)
+            case .failed:
+                buffer.record(text: nil, isFinal: false, error: true)
+            }
         }
         task.cancel()
+        if buffer.failed {
+            throw SpeechCaptureFailure.recognitionFailed
+        }
         continuation.finish()
     }
 

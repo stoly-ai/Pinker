@@ -27,7 +27,7 @@ final class AppContainer {
         memory = try MarkdownMemoryStore(memoryDirectory: memoryDirectory, runtimeDirectory: runtimeDirectory)
         settings = ModelSettingsModel(keys: keys, defaults: defaults, transport: transport)
         orchestrator = ChatOrchestrator(
-            llm: LLMClient(configuration: settings.configuration(), transport: transport),
+            llm: LLMClient(configuration: try settings.configuration(), transport: transport),
             router: IntentRouter(),
             memory: memory
         )
@@ -48,8 +48,9 @@ final class AppContainer {
     }
 
     func reloadModel() {
+        guard let configuration = try? settings.configuration() else { return }
         orchestrator = ChatOrchestrator(
-            llm: LLMClient(configuration: settings.configuration(), transport: transport),
+            llm: LLMClient(configuration: configuration, transport: transport),
             router: IntentRouter(),
             memory: memory
         )

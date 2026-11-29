@@ -172,10 +172,30 @@ final class StreamingTTSQueue {
     }
 }
 
+/// 每句朗读各自等待。旧句的取消回调只能结束那一句。
+@MainActor
+final class UtteranceSpeechWait {
+    private var continuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    func park(_ token: UUID, _ continuation: CheckedContinuation<Void, Never>) {
+        continuations[token] = continuation
+    }
+
+    func resume(_ token: UUID) {
+        continuations.removeValue(forKey: token)?.resume()
+    }
+
+    func isWaiting(_ token: UUID) -> Bool {
+        continuations[token] != nil
+    }
+}
+
 @MainActor
 final class SystemChineseSpeaker: NSObject, SpeechSynthesizerProtocol, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
-    private var continuation: CheckedContinuation<Void, Never>?
+    private let waits = UtteranceSpeechWait()
+    private var utteranceTokens: [ObjectIdentifier: UUID] = [:]
+    private var activeToken: UUID?
 
     override init() {
         super.init()
@@ -185,27 +205,35 @@ final class SystemChineseSpeaker: NSObject, SpeechSynthesizerProtocol, AVSpeechS
     func speak(_ text: String) async {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        let token = UUID()
+        let identity = ObjectIdentifier(utterance)
+        utteranceTokens[identity] = token
+        activeToken = token
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            self.continuation = continuation
+            waits.park(token, continuation)
             synthesizer.speak(utterance)
         }
     }
 
     func stop() {
+        let stopping = activeToken
         synthesizer.stopSpeaking(at: .immediate)
-        resume()
+        if let stopping { waits.resume(stopping) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        MainActor.assumeIsolated { resume() }
+        let identity = ObjectIdentifier(utterance)
+        MainActor.assumeIsolated { finish(identity) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        MainActor.assumeIsolated { resume() }
+        let identity = ObjectIdentifier(utterance)
+        MainActor.assumeIsolated { finish(identity) }
     }
 
-    private func resume() {
-        continuation?.resume()
-        continuation = nil
+    private func finish(_ identity: ObjectIdentifier) {
+        guard let token = utteranceTokens.removeValue(forKey: identity) else { return }
+        if activeToken == token { activeToken = nil }
+        waits.resume(token)
     }
 }

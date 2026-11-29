@@ -72,7 +72,8 @@ final class VoiceChatCoordinator {
     private let inbox = AudioInbox()
     private var recognition: Task<Void, Never>?
     private var listenID: UUID?
-    private var talking = false
+    private var pressSerial = 0
+    private var heldPress: Int?
 
     init(provider: any SpeechToTextProvider, capture: any SpeechAudioCapturing, clock: any VoiceClock,
          cue: any MicCuePlaying, tts: StreamingTTSQueue) {
@@ -88,67 +89,82 @@ final class VoiceChatCoordinator {
     }
 
     func beginTalking() async {
-        guard !talking else { return }
-        talking = true
+        guard heldPress == nil else { return }
+        pressSerial += 1
+        let round = pressSerial
+        heldPress = round
         onBargeIn()
         tts.interrupt()
         cue.play()
         var availability = await provider.availability()
+        guard heldPress == round else { return }
         if case .blocked(.permission) = availability, let prompting = provider as? any SpeechPermissionPrompting {
             availability = await prompting.requestAccess()
+            guard heldPress == round else { return }
         }
         guard case .ready = availability else {
-            talking = false
+            if heldPress == round { heldPress = nil }
             onFallback(availability.fallbackMessage ?? SpeechBlock.unavailable.message)
             return
         }
         bluetoothHFPNotice = capture.isBluetoothInput
-        let id = UUID()
-        listenID = id
-        send(.aiPhaseChanged(interactionID: id, phase: .listening))
         inbox.reset()
         do {
-            try capture.start { [inbox] buffer in inbox.accept(buffer) }
+            try await capture.start { [inbox] buffer in inbox.accept(buffer) }
         } catch {
-            finishListening(restore: true)
-            talking = false
+            if heldPress == round { heldPress = nil }
             onFallback((error as? LocalizedError)?.errorDescription ?? SpeechBlock.unavailable.message)
             return
         }
+        guard heldPress == round else {
+            capture.stop()
+            inbox.finish()
+            return
+        }
+        let id = UUID()
+        listenID = id
+        send(.aiPhaseChanged(interactionID: id, phase: .listening))
         try? await clock.sleep(preRoll)
-        guard talking else { return }
+        guard heldPress == round else {
+            capture.stop()
+            inbox.finish()
+            finishListening(restore: true)
+            return
+        }
         let (stream, continuation) = AsyncStream<SpeechAudioBuffer>.makeStream()
         let buffered = inbox.beginLive(continuation)
         for sample in buffered { continuation.yield(sample) }
         let events = provider.transcribe(stream)
         recognition = Task { @MainActor in
-            var transcript = ""
+            var buffer = LegacyRecognitionBuffer()
             do {
                 for try await event in events {
                     switch event {
-                    case .partial(let text): transcript = text
-                    case .final(let text): transcript = text
+                    case .partial(let text):
+                        buffer.record(text: text, isFinal: false, error: false)
+                    case .final(let text):
+                        buffer.record(text: text, isFinal: true, error: false)
+                    case .failed:
+                        buffer.record(text: nil, isFinal: false, error: true)
                     }
                 }
             } catch {
-                self.onFallback(SpeechBlock.unavailable.message)
-                self.finishListening(restore: true)
-                return
+                buffer.record(text: nil, isFinal: false, error: true)
             }
-            let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.isEmpty {
-                self.finishListening(restore: true)
-                self.onFallback("没有听清，已改用文字输入。")
-            } else {
+            if let cleaned = buffer.deliverable {
                 self.finishListening(restore: false)
                 self.onTranscript(cleaned)
+            } else {
+                self.finishListening(restore: true)
+                self.onFallback(buffer.failed
+                    ? (SpeechCaptureFailure.recognitionFailed.errorDescription ?? "没有听清，已改用文字输入。")
+                    : "没有听清，已改用文字输入。")
             }
         }
     }
 
     func endTalking() async {
-        guard talking else { return }
-        talking = false
+        heldPress = nil
         capture.stop()
         inbox.finish()
         await recognition?.value

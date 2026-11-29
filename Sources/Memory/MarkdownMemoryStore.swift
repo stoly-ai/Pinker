@@ -284,8 +284,13 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             if let index = turns.firstIndex(where: { $0.turn.user.id == mark.messageID }) {
                 return Array(turns.dropFirst(index))
             }
-            return turns
+            let processed = try database.consolidationProcessedIDs()
+            return turns.filter { !processed.contains($0.turn.user.id) }
         }
+    }
+
+    func rememberConsolidatedMessages(_ ids: [String]) async throws {
+        try database.rememberConsolidationProcessed(ids)
     }
 
     func consolidationCardCatalog() async throws -> [ConsolidationCardRef] {
@@ -310,46 +315,51 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
     }
 
-    func applyHighConfidenceCard(existingDocumentID: String?, category: String, title: String, body: String) async throws -> String {
+    func applyHighConfidenceCard(
+        existingDocumentID: String?,
+        category: String,
+        title: String,
+        body: String,
+        stableKey: String? = nil
+    ) async throws -> String {
         try withLock {
             let allowed = ["preferences", "plans", "thoughts", "life"]
             if let existingDocumentID {
-                guard existingDocumentID.hasPrefix("memories/"),
-                      !existingDocumentID.contains(".."),
-                      existingDocumentID != Self.coreDocumentID else {
-                    throw MemoryStoreError.pathEscape
-                }
-                guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: existingDocumentID) else {
-                    throw MemoryStoreError.documentNotFound
-                }
-                let before = try readNoFollow(existingDocumentID)
-                guard let beforeText = String(data: before, encoding: .utf8) else { throw MemoryStoreError.invalidText }
-                let parsedCreated = Self.frontmatterValue("created", in: beforeText).flatMap(Self.parseDate)
-                let created = try parsedCreated ?? timestamp()
-                let text = frontmatter(id: existingDocumentID, title: title, tags: [category], created: created, extra: []) + body
-                guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
-                try atomicWrite(data, to: try fileURL(existingDocumentID))
-                try indexMarkdown(relative: existingDocumentID, data: data)
-                try database.insertAIChange(
-                    StoredAIChange(
-                        id: UUID().uuidString,
-                        documentID: existingDocumentID,
-                        action: "update",
-                        beforeMarkdown: beforeText,
-                        createdAt: try timestamp(),
-                        fingerprint: Self.sha256(data)
-                    )
-                )
+                try rewriteCard(existingDocumentID, category: category, title: title, body: body)
                 return existingDocumentID
             }
             guard allowed.contains(category) else { throw MemoryStoreError.invalidText }
+            let key = stableKey.flatMap(Self.safeStableKey) ?? Self.shortID()
+            let relative = "memories/\(category)/\(key).md"
+            if AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) {
+                try rewriteCard(relative, category: category, title: title, body: body)
+                return relative
+            }
             let created = try timestamp()
-            guard let day = dayString(created) else { throw MemoryStoreError.invalidDate }
-            let relative = "memories/\(category)/\(day)-\(slug(title))-\(Self.shortID()).md"
             let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: []) + body
             guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
-            try atomicWrite(data, to: try fileURL(relative))
+            try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
+            noteSelfWrite(relative: relative, data: data)
             try indexMarkdown(relative: relative, data: data)
+            return relative
+        }
+    }
+
+    /// 低把握替换先写成失效的候选卡，批准前不会出现在搜索里。
+    func stageReplacementCard(category: String, title: String, body: String, stableKey: String) async throws -> String {
+        try withLock {
+            let allowed = ["preferences", "plans", "thoughts", "life"]
+            guard allowed.contains(category), let key = Self.safeStableKey(stableKey) else {
+                throw MemoryStoreError.invalidText
+            }
+            let relative = "memories/\(category)/pending-\(key).md"
+            let created = try timestamp()
+            let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: []) + body
+            guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
+            noteSelfWrite(relative: relative, data: data)
+            try indexMarkdown(relative: relative, data: data)
+            try database.setInvalidAt(id: relative, date: try timestamp())
             return relative
         }
     }
@@ -360,7 +370,8 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             let relative = "journal/\(day).md"
             let text = frontmatter(id: relative, title: "日记 \(day)", tags: ["日记"], created: created, extra: []) + body
             guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
-            try atomicWrite(data, to: try fileURL(relative))
+            try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
+            noteSelfWrite(relative: relative, data: data)
             try indexMarkdown(relative: relative, data: data)
             return relative
         }
@@ -589,19 +600,22 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         let target: String
         let action: String
         let removeFile: Bool
+        var distinctReplacement: String?
         switch proposal.action {
         case .delete(let targetDocumentID):
             target = targetDocumentID
             action = "delete"
             removeFile = true
-        case .supersede(let targetDocumentID, _):
+        case .supersede(let targetDocumentID, let replacementDocumentID):
             target = targetDocumentID
             action = "supersede"
             removeFile = false
-        case .merge(let targetDocumentID, _):
+            distinctReplacement = replacementDocumentID == targetDocumentID ? nil : replacementDocumentID
+        case .merge(let targetDocumentID, let replacementDocumentID):
             target = targetDocumentID
             action = "merge"
             removeFile = false
+            distinctReplacement = replacementDocumentID == targetDocumentID ? nil : replacementDocumentID
         }
         if target == Self.coreDocumentID || target.hasPrefix("\(Self.coreDocumentID)#") {
             throw MemoryStoreError.coreMemoryIsRestricted
@@ -609,6 +623,10 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         guard let ref = try database.lookup(id: target) else { return }
         if ref.path == Self.coreDocumentID || ref.id == Self.coreDocumentID {
             throw MemoryStoreError.coreMemoryIsRestricted
+        }
+        if let replacement = distinctReplacement {
+            try activateReplacement(replacement, target: ref, action: action)
+            return
         }
         let snapshot = (try? readText(relative: ref.path)) ?? ref.content
         if ref.kind == .sessionTurn || ref.path.hasSuffix(".jsonl") {
@@ -647,6 +665,66 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             )
         )
         try database.setInvalidAt(id: target, date: try timestamp())
+    }
+
+    private func rewriteCard(_ relative: String, category: String, title: String, body: String) throws {
+        guard relative.hasPrefix("memories/"),
+              !relative.contains(".."),
+              relative != Self.coreDocumentID else {
+            throw MemoryStoreError.pathEscape
+        }
+        guard AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) else {
+            throw MemoryStoreError.documentNotFound
+        }
+        let before = try readNoFollow(relative)
+        guard let beforeText = String(data: before, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+        let parsedCreated = Self.frontmatterValue("created", in: beforeText).flatMap(Self.parseDate)
+        let created = try parsedCreated ?? timestamp()
+        let text = frontmatter(id: relative, title: title, tags: [category], created: created, extra: []) + body
+        guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+        try database.insertAIChange(
+            StoredAIChange(
+                id: UUID().uuidString,
+                documentID: relative,
+                action: "update",
+                beforeMarkdown: beforeText,
+                createdAt: try timestamp(),
+                fingerprint: Self.sha256(data)
+            )
+        )
+        try AnchoredFiles.replaceFile(rootFD: memoryRootHandle.fd, relative: relative, data: data)
+        noteSelfWrite(relative: relative, data: data)
+        try indexMarkdown(relative: relative, data: data)
+    }
+
+    private func activateReplacement(_ replacement: String, target: StoredDocumentRef, action: String) throws {
+        guard replacement != Self.coreDocumentID, !replacement.hasPrefix("\(Self.coreDocumentID)#") else {
+            throw MemoryStoreError.coreMemoryIsRestricted
+        }
+        guard let replacementRef = try database.lookup(id: replacement) else {
+            throw MemoryStoreError.documentNotFound
+        }
+        if replacementRef.path == Self.coreDocumentID || replacementRef.id == Self.coreDocumentID {
+            throw MemoryStoreError.coreMemoryIsRestricted
+        }
+        let snapshot = (try? readText(relative: target.path)) ?? target.content
+        try database.insertAIChange(
+            StoredAIChange(
+                id: UUID().uuidString,
+                documentID: target.id,
+                action: action,
+                beforeMarkdown: snapshot,
+                createdAt: try timestamp(),
+                fingerprint: currentFingerprint(target.path)
+            )
+        )
+        try database.setInvalidAt(id: replacement, date: nil)
+        try database.setInvalidAt(id: target.id, date: try timestamp())
+    }
+
+    private static func safeStableKey(_ key: String) -> String? {
+        guard !key.isEmpty, key.count <= 64, key.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return key
     }
 
     private func deleteSessionTurn(_ ref: StoredDocumentRef, removeFile: Bool) throws -> String {
@@ -1612,6 +1690,59 @@ private enum AnchoredFiles {
             fd = next
         }
         return fd
+    }
+
+    static func replaceFile(rootFD: Int32, relative: String, data: Data) throws {
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty, parts.allSatisfy(safe) else { throw MemoryStoreError.pathEscape }
+        let duplicated = Darwin.dup(rootFD)
+        if duplicated < 0 { throw MemoryStoreError.pathEscape }
+        var parent = duplicated
+        var opened = [duplicated]
+        defer { opened.forEach { Darwin.close($0) } }
+        for part in parts.dropLast() {
+            try ensureDirectory(parent, part)
+            let next = part.withCString { openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+            if next < 0 { throw MemoryStoreError.pathEscape }
+            opened.append(next)
+            parent = next
+        }
+        let name = parts[parts.count - 1]
+        let tempName = ".\(UUID().uuidString).tmp"
+        let tempFD = tempName.withCString { openat(parent, $0, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode_t(0o644)) }
+        if tempFD < 0 { throw MemoryStoreError.pathEscape }
+        let wrote = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < raw.count {
+                let count = Darwin.write(tempFD, base.advanced(by: sent), raw.count - sent)
+                if count <= 0 { return false }
+                sent += count
+            }
+            return true
+        }
+        _ = Darwin.close(tempFD)
+        if !wrote {
+            _ = tempName.withCString { unlinkat(parent, $0, 0) }
+            throw MemoryStoreError.pathEscape
+        }
+        let renamed = tempName.withCString { temp in
+            name.withCString { dest in
+                renameat(parent, temp, parent, dest)
+            }
+        }
+        if renamed != 0 {
+            _ = tempName.withCString { unlinkat(parent, $0, 0) }
+            throw MemoryStoreError.pathEscape
+        }
+    }
+
+    private static func ensureDirectory(_ parent: Int32, _ name: String) throws {
+        let created = name.withCString { mkdirat(parent, $0, mode_t(0o755)) }
+        if created != 0 && errno != EEXIST { throw MemoryStoreError.pathEscape }
+        var info = stat()
+        let found = name.withCString { fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }
+        if found != 0 || (info.st_mode & S_IFMT) != S_IFDIR { throw MemoryStoreError.pathEscape }
     }
 
     private static func safe(_ part: String) -> Bool {

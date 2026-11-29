@@ -38,47 +38,64 @@ final class SleepConsolidatorTests: XCTestCase {
 
     func testLocalOllamaOnlyRejectsRemoteAndAllowsLoopback() async throws {
         let store = try makeStore()
-        let llm = ScriptedLLM { _ in Self.quietPlan() }
-        let factoryCalls = Count()
-        let remote = SleepConsolidator(
-            store: store,
-            client: llm,
-            endpoint: URL(string: "https://api.openai.com/v1")!,
-            policy: policy(enabled: true, journal: false, localOnly: true),
-            conditions: FixedConsolidationCondition(ready: true),
-            localClientFactory: {
-                factoryCalls.value += 1
-                return llm
-            }
-        )
-        let rejected = try await remote.runNow()
-        XCTAssertEqual(rejected, .rejectedRemoteEndpoint)
-        XCTAssertEqual(llm.calls, 0)
-        XCTAssertEqual(factoryCalls.value, 0)
+        let decoy = ScriptedLLM { _ in
+            XCTFail("不应该把整理发给另一个客户端")
+            return Self.quietPlan()
+        }
+        let blocked = ["https://127.0.0.1:11434/v1", "http://user:pass@127.0.0.1:11434/v1", "http://evil.example/v1", "http://127.0.0.1.evil.com/v1"]
+        for raw in blocked {
+            let engine = SleepConsolidator(
+                store: store,
+                client: decoy,
+                endpoint: URL(string: raw)!,
+                policy: policy(enabled: true, journal: false, localOnly: true),
+                conditions: FixedConsolidationCondition(ready: true),
+                localTransport: SSETransport(body: Self.quietPlan()).transport
+            )
+            let rejected = try await engine.runNow()
+            XCTAssertEqual(rejected, .rejectedRemoteEndpoint)
+        }
+        XCTAssertEqual(decoy.calls, 0)
 
         let session = try await store.rotateSessionIfIdle(at: stamp(), idleTimeout: 1800)
         try await store.recordTurn(turn(session: session, id: "u-local", text: "只在本机整理", at: stamp()))
+        let seen = URLBox()
         let local = SleepConsolidator(
             store: store,
-            client: ScriptedLLM { _ in
-                XCTFail("不应该使用远端客户端")
-                return Self.quietPlan()
-            },
+            client: decoy,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: false, localOnly: true),
             conditions: FixedConsolidationCondition(ready: true),
-            localClientFactory: {
-                factoryCalls.value += 1
-                return llm
-            }
+            localTransport: SSETransport(body: Self.quietPlan(), seen: seen).transport
         )
         let done = try await local.runNow()
         guard case .completed = done else {
             XCTFail("本机地址应该允许整理")
             return
         }
-        XCTAssertEqual(factoryCalls.value, 1)
-        XCTAssertEqual(llm.calls, 1)
+        XCTAssertEqual(decoy.calls, 0)
+        XCTAssertEqual(seen.value?.host, "127.0.0.1")
+        XCTAssertEqual(LoopbackOllama.accepts(URL(string: "http://example.com/steal")!), false)
+        let allowed = URL(string: "http://127.0.0.1:11434/v1/chat/completions")!
+        let request = URLRequest(url: allowed)
+        let redirected = URLRequest(url: URL(string: "http://example.com/steal")!)
+        let httpSession = URLSession(configuration: .ephemeral)
+        let task = httpSession.dataTask(with: allowed)
+        let guardDecision = await LoopbackOllama.RedirectGuard().urlSession(
+            httpSession,
+            task: task,
+            willPerformHTTPRedirection: HTTPURLResponse(url: allowed, statusCode: 302, httpVersion: nil, headerFields: nil)!,
+            newRequest: redirected
+        )
+        XCTAssertNil(guardDecision)
+        let stayed = await LoopbackOllama.RedirectGuard().urlSession(
+            httpSession,
+            task: task,
+            willPerformHTTPRedirection: HTTPURLResponse(url: allowed, statusCode: 302, httpVersion: nil, headerFields: nil)!,
+            newRequest: request
+        )
+        XCTAssertEqual(stayed?.url, allowed)
+        task.cancel()
     }
 
     func testWatermarkFollowsMessageIdentityNotLineOrderAndSecondRunIsIdle() async throws {
@@ -201,7 +218,7 @@ final class SleepConsolidatorTests: XCTestCase {
             store: store,
             client: broken,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: true),
+            policy: policy(enabled: true, journal: true, localOnly: false),
             conditions: FixedConsolidationCondition(ready: true)
         )
         do {
@@ -220,7 +237,7 @@ final class SleepConsolidatorTests: XCTestCase {
             store: store,
             client: failing,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: true),
+            policy: policy(enabled: true, journal: true, localOnly: false),
             conditions: FixedConsolidationCondition(ready: true)
         )
         do {
@@ -242,7 +259,7 @@ final class SleepConsolidatorTests: XCTestCase {
             store: store,
             client: ok,
             endpoint: URL(string: "http://localhost:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: true),
+            policy: policy(enabled: true, journal: true, localOnly: false),
             conditions: FixedConsolidationCondition(ready: true)
         )
         _ = try await wrote.runNow()
@@ -312,12 +329,189 @@ final class SleepConsolidatorTests: XCTestCase {
         }
     }
 
+    func testCardAndJournalWritesStayOnTheAnchoredRoot() async throws {
+        let store = try makeStore()
+        let memory = memoryURL()
+        let moved = root.appendingPathComponent("Memory-moved", isDirectory: true)
+        try FileManager.default.moveItem(at: memory, to: moved)
+        try FileManager.default.createDirectory(at: memory, withIntermediateDirectories: true)
+        let card = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "thoughts",
+            title: "锚定卡",
+            body: "锚定卡片词",
+            stableKey: "aabbccddeeff00112233"
+        )
+        let journal = try await store.writeConsolidationJournal(day: dayString(stamp()), body: "锚定日记词")
+        let cardFile = moved.appendingPathComponent(card)
+        let journalFile = moved.appendingPathComponent(journal)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cardFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: memory.appendingPathComponent(card).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: memory.appendingPathComponent(journal).path))
+        let cardText = try String(contentsOf: cardFile, encoding: .utf8)
+        XCTAssertTrue(cardText.contains("锚定卡片词"))
+    }
+
+    func testMalformedPlanDoesNotAdvanceAnExistingWatermark() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-bad", text: "坏计划", at: when))
+        let original = MemoryDistillationWatermark(messageID: "kept-id", contentHash: "kept-hash")
+        try await store.setDistillationWatermark(original)
+        let payloads = [
+            #"{"cards":"wrong-type"}"#,
+            #"{"cards":[],"proposals":[{"op":"archive","targetDocumentID":"notes/a.md"}]}"#,
+            #"{"cards":[{"title":"越界","body":"不行","confidence":1.5}]}"#,
+        ]
+        for payload in payloads {
+            let engine = consolidator(store: store, llm: ScriptedLLM { _ in payload }, enabled: true, ready: true)
+            do {
+                _ = try await engine.runNow()
+                XCTFail("非法计划应该报错")
+            } catch let error as SleepConsolidationError {
+                XCTAssertEqual(error, .malformedPlan)
+            }
+            let mark = try await store.distillationWatermark()
+            XCTAssertEqual(mark, original)
+        }
+    }
+
+    func testPartialFailureRetriesOnceAndCancelOrDeletedWatermarkDoesNotReplay() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-batch", text: "同一批", at: when))
+        let plan = """
+        {"summary": null, "cards": [
+          {"category": "thoughts", "title": "第一张", "body": "只该有一张", "confidence": 0.95},
+          {"documentID": "memories/thoughts/missing.md", "category": "thoughts", "title": "没有", "body": "不存在", "confidence": 0.99}
+        ], "proposals": [], "journal": null}
+        """
+        let engine = consolidator(store: store, llm: ScriptedLLM { _ in plan }, enabled: true, ready: true)
+        for _ in 0..<2 {
+            do {
+                _ = try await engine.runNow()
+                XCTFail("更新不存在的卡应该失败")
+            } catch let error as MemoryStoreError {
+                XCTAssertEqual(error, .documentNotFound)
+            }
+        }
+        let cards = try memoryFiles(under: "memories")
+        XCTAssertEqual(cards.count, 1)
+        let unset = try await store.distillationWatermark()
+        XCTAssertNil(unset)
+
+        let hold = Hold()
+        let cancelling = consolidator(store: store, llm: ScriptedLLM { _ in Self.quietPlan() }, enabled: true, ready: true)
+        cancelling.onBeforeMutation = { await hold.wait() }
+        let task = Task { try await cancelling.runNow() }
+        for _ in 0..<50 where !hold.started {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        task.cancel()
+        hold.open()
+        do {
+            _ = try await task.value
+            XCTFail("取消后不应该完成")
+        } catch is CancellationError {
+        }
+        let stillUnset = try await store.distillationWatermark()
+        XCTAssertNil(stillUnset)
+
+        let replayRoot = root.appendingPathComponent("replay", isDirectory: true)
+        try FileManager.default.createDirectory(at: replayRoot, withIntermediateDirectories: true)
+        let older = try MarkdownMemoryStore(
+            memoryDirectory: replayRoot.appendingPathComponent("Memory"),
+            runtimeDirectory: replayRoot.appendingPathComponent("Runtime"),
+            now: { Date(timeIntervalSince1970: 1_796_000_000) },
+            calendar: utcCalendar()
+        )
+        let olderSession = try await older.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await older.recordTurn(turn(session: olderSession, id: "u-old", text: "更早的旧轮次甲", at: when))
+        try await older.recordTurn(turn(session: olderSession, id: "u-mark", text: "水位那一轮", at: when.addingTimeInterval(1)))
+        let first = consolidator(store: older, llm: ScriptedLLM { _ in Self.quietPlan() }, enabled: true, ready: true)
+        _ = try await first.runNow()
+        let day = dayString(when)
+        let file = replayRoot.appendingPathComponent("Memory/sessions/\(day).jsonl")
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 4)
+        let kept = lines.prefix(2).joined(separator: "\n") + "\n"
+        try kept.write(to: file, atomically: true, encoding: .utf8)
+        try await older.recordTurn(turn(session: olderSession, id: "u-new", text: "水位丢了之后的新话", at: when.addingTimeInterval(3)))
+        let replay = ScriptedLLM { prompt in
+            XCTAssertFalse(prompt.contains("更早的旧轮次甲"))
+            XCTAssertTrue(prompt.contains("水位丢了之后的新话"))
+            return Self.quietPlan()
+        }
+        let second = consolidator(store: older, llm: replay, enabled: true, ready: true)
+        let continued = try await second.runNow()
+        guard case .completed = continued else {
+            XCTFail("删掉水位后只应该整理新对话")
+            return
+        }
+        XCTAssertEqual(replay.calls, 1)
+    }
+
+    func testLowConfidenceReplacementLandsOnlyAfterApproval() async throws {
+        let store = try makeStore()
+        let when = stamp()
+        let kept = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "保留",
+            body: "原卡保留词",
+            stableKey: "1111111111111111111111111111111111111111111111111111111111111111"
+        )
+        let replaced = try await store.applyHighConfidenceCard(
+            existingDocumentID: nil,
+            category: "preferences",
+            title: "替换",
+            body: "原卡替换词",
+            stableKey: "2222222222222222222222222222222222222222222222222222222222222222"
+        )
+        let session = try await store.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await store.recordTurn(turn(session: session, id: "u-proposal", text: "请给两个低把握建议", at: when))
+        let plan = """
+        {"summary": null, "cards": [
+          {"documentID": "\(replaced)", "category": "preferences", "title": "新内容", "body": "批准后的新词", "confidence": 0.2},
+          {"documentID": "\(kept)", "category": "preferences", "title": "别动", "body": "拒绝后的新词", "confidence": 0.1}
+        ], "proposals": [], "journal": null}
+        """
+        _ = try await consolidator(store: store, llm: ScriptedLLM { _ in plan }, enabled: true, ready: true).runNow()
+        let before = try await store.search("原卡替换词", limit: 3)
+        XCTAssertEqual(before.map(\.documentID), [replaced])
+        let hidden = try await store.search("批准后的新词", limit: 3)
+        XCTAssertTrue(hidden.isEmpty)
+        let proposals = try await store.proposals(status: .pending, limit: 10)
+        let approve = try XCTUnwrap(proposals.first { action in
+            if case .supersede(let target, let replacement) = action.action { return target == replaced && replacement != target }
+            return false
+        })
+        let reject = try XCTUnwrap(proposals.first { action in
+            if case .supersede(let target, _) = action.action { return target == kept }
+            return false
+        })
+        _ = try await store.resolveProposal(id: approve.id, decision: .approve)
+        _ = try await store.resolveProposal(id: reject.id, decision: .reject)
+        let landed = try await store.search("批准后的新词", limit: 3)
+        XCTAssertEqual(landed.count, 1)
+        XCTAssertNotEqual(landed.first?.documentID, replaced)
+        let oldGone = try await store.search("原卡替换词", limit: 3)
+        XCTAssertTrue(oldGone.isEmpty)
+        let stillThere = try await store.search("原卡保留词", limit: 3)
+        XCTAssertEqual(stillThere.map(\.documentID), [kept])
+        let rejectedText = try await store.search("拒绝后的新词", limit: 3)
+        XCTAssertTrue(rejectedText.isEmpty)
+    }
+
     private func consolidator(store: MarkdownMemoryStore, llm: ScriptedLLM, enabled: Bool, ready: Bool) -> SleepConsolidator {
         SleepConsolidator(
             store: store,
             client: llm,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: enabled, journal: false, localOnly: true),
+            policy: policy(enabled: enabled, journal: false, localOnly: false),
             conditions: FixedConsolidationCondition(ready: ready)
         )
     }
@@ -378,15 +572,17 @@ final class SleepConsolidatorTests: XCTestCase {
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
 
+    private func memoryFiles(under relative: String) throws -> [URL] {
+        let folder = memoryURL().appendingPathComponent(relative)
+        guard let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) else { return [] }
+        return enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "md" }
+    }
+
     private func journalFiles() throws -> [URL] {
         let folder = memoryURL().appendingPathComponent("journal")
         let names = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         return names.filter { $0.pathExtension == "md" }
     }
-}
-
-private final class Count: @unchecked Sendable {
-    var value = 0
 }
 
 private final class Hold: @unchecked Sendable {
@@ -399,15 +595,61 @@ private final class Hold: @unchecked Sendable {
         lock.unlock()
     }
 
+    private var didStart = false
+
     func isOpen() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return opened
     }
 
+    var started: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didStart
+    }
+
+    func markStarted() {
+        lock.lock()
+        didStart = true
+        lock.unlock()
+    }
+
     func wait() async {
+        markStarted()
         while !isOpen() {
             try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+}
+
+private final class URLBox: @unchecked Sendable {
+    var value: URL?
+}
+
+private final class SSETransport: @unchecked Sendable {
+    var body: String
+    var seen: URLBox?
+    init(body: String, seen: URLBox? = nil) {
+        self.body = body
+        self.seen = seen
+    }
+
+    var transport: LLMTransport {
+        let body = body
+        let seen = seen
+        return LLMTransport { request in
+            seen?.value = request.url
+            let escaped = body
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                continuation.yield(Data(payload.utf8))
+                continuation.finish()
+            }
+            return LLMTransportResponse(statusCode: 200, body: stream)
         }
     }
 }

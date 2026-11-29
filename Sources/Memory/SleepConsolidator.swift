@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import IOKit.ps
 
@@ -89,6 +90,46 @@ struct FixedConsolidationCondition: SystemConsolidationConditionProvider {
     func allowsAutomaticRun(idleThreshold: TimeInterval) async -> Bool { ready }
 }
 
+enum LoopbackOllama {
+    static func accepts(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        guard parts.scheme?.lowercased() == "http" else { return false }
+        if parts.user != nil || parts.password != nil { return false }
+        guard let host = parts.host?.lowercased(), host == "localhost" || host == "127.0.0.1" || host == "::1" else {
+            return false
+        }
+        if let port = parts.port, !(1...65535).contains(port) { return false }
+        return true
+    }
+
+    final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest
+        ) async -> URLRequest? {
+            guard let url = request.url, LoopbackOllama.accepts(url) else { return nil }
+            return request
+        }
+    }
+
+    static let redirectGuard = RedirectGuard()
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 60
+        return URLSession(configuration: configuration, delegate: redirectGuard, delegateQueue: nil)
+    }()
+
+    static func transport(overriding inner: LLMTransport? = nil) -> LLMTransport {
+        let base = inner ?? LLMTransport.urlSession(session)
+        return LLMTransport { request in
+            guard let url = request.url, accepts(url) else { throw SleepConsolidationError.modelFailed }
+            return try await base.fetch(request)
+        }
+    }
+}
+
 /// 空闲时把新对话整理进记忆。关掉、没插电或不空闲时什么都不发给模型。
 final class SleepConsolidator: @unchecked Sendable {
     private let store: MarkdownMemoryStore
@@ -96,9 +137,10 @@ final class SleepConsolidator: @unchecked Sendable {
     private let endpoint: URL
     private let policy: SleepConsolidationPolicy
     private let conditions: any SystemConsolidationConditionProvider
-    private let localClientFactory: (@Sendable () -> any LLMClientProtocol)?
+    private let localTransport: LLMTransport?
     private let gate = NSLock()
     private var running = false
+    var onBeforeMutation: (@Sendable () async -> Void)?
 
     init(
         store: MarkdownMemoryStore,
@@ -106,14 +148,14 @@ final class SleepConsolidator: @unchecked Sendable {
         endpoint: URL,
         policy: SleepConsolidationPolicy = .standard,
         conditions: any SystemConsolidationConditionProvider = SystemPowerAndIdleCondition(),
-        localClientFactory: (@Sendable () -> any LLMClientProtocol)? = nil
+        localTransport: LLMTransport? = nil
     ) {
         self.store = store
         self.client = client
         self.endpoint = endpoint
         self.policy = policy
         self.conditions = conditions
-        self.localClientFactory = localClientFactory
+        self.localTransport = localTransport
     }
 
     func estimatePendingBatch() async throws -> SleepConsolidationEstimate {
@@ -152,10 +194,19 @@ final class SleepConsolidator: @unchecked Sendable {
         guard begin() else { return .busy }
         defer { finish() }
         _ = manual
-        if policy.localOllamaOnly && !Self.isLoopback(endpoint) {
-            return .rejectedRemoteEndpoint
+        let active: any LLMClientProtocol
+        if policy.localOllamaOnly {
+            guard LoopbackOllama.accepts(endpoint) else { return .rejectedRemoteEndpoint }
+            let configuration = LLMClientConfiguration(
+                baseURL: endpoint,
+                model: "local",
+                apiKey: nil,
+                requiresAPIKey: false
+            )
+            active = LLMClient(configuration: configuration, transport: LoopbackOllama.transport(overriding: localTransport))
+        } else {
+            active = client
         }
-        let active = policy.localOllamaOnly ? (localClientFactory?() ?? client) : client
         let turns = try await store.turnsPendingConsolidation()
         guard !turns.isEmpty else { return .nothingToConsolidate }
         let plan: ConsolidationPlan
@@ -178,30 +229,42 @@ final class SleepConsolidator: @unchecked Sendable {
     private func apply(_ plan: ConsolidationPlan, turns: [ConsolidationTurn]) async throws -> SleepConsolidationReport {
         var summarized = false
         if let summary = plan.summary, !summary.isEmpty {
+            try await checkpoint()
             try await store.updateCoreMemorySummaryByAI(summary)
             summarized = true
         }
         var cardsWritten = 0
         var proposalsFiled = 0
-        for card in plan.cards {
+        for (index, card) in plan.cards.enumerated() {
             if card.documentID == MarkdownMemoryStore.coreDocumentID { continue }
+            try await checkpoint()
             if card.confidence >= policy.highConfidenceThreshold {
                 _ = try await store.applyHighConfidenceCard(
                     existingDocumentID: card.documentID,
                     category: card.category,
                     title: card.title,
-                    body: card.body
+                    body: card.body,
+                    stableKey: card.documentID == nil ? Self.stableKey(turns: turns, index: index, card: card) : nil
                 )
                 cardsWritten += 1
             } else if let target = card.documentID, Self.allowsProposal(target) {
-                _ = try await store.submitProposal(
-                    action: .supersede(targetDocumentID: target, replacementDocumentID: target),
-                    reason: "把握不够，先等你确认：\(card.title)"
+                let key = Self.stableKey(turns: turns, index: index, card: card)
+                let replacement = try await store.stageReplacementCard(
+                    category: card.category,
+                    title: card.title,
+                    body: card.body,
+                    stableKey: key
                 )
-                proposalsFiled += 1
+                if try await fileProposal(
+                    .supersede(targetDocumentID: target, replacementDocumentID: replacement),
+                    reason: "把握不够，先等你确认：\(card.title)"
+                ) {
+                    proposalsFiled += 1
+                }
             }
         }
         for proposal in plan.proposals where Self.allowsProposal(proposal.targetDocumentID) {
+            try await checkpoint()
             let action: MemoryProposalAction
             switch proposal.op {
             case "delete":
@@ -217,15 +280,21 @@ final class SleepConsolidator: @unchecked Sendable {
                     replacementDocumentID: proposal.replacementDocumentID ?? proposal.targetDocumentID
                 )
             }
-            _ = try await store.submitProposal(action: action, reason: proposal.reason)
-            proposalsFiled += 1
+            if try await fileProposal(action, reason: proposal.reason) {
+                proposalsFiled += 1
+            }
         }
         var journalWritten = false
         if policy.writeDailyJournal, let journal = plan.journal, !journal.isEmpty, let day = turns.last?.day {
+            try await checkpoint()
             _ = try await store.writeConsolidationJournal(day: day, body: journal)
             journalWritten = true
         }
-        guard let last = turns.last else { return SleepConsolidationReport(summarized: summarized, cardsWritten: cardsWritten, proposalsFiled: proposalsFiled, journalWritten: journalWritten, watermarkMessageID: "") }
+        guard let last = turns.last else {
+            return SleepConsolidationReport(summarized: summarized, cardsWritten: cardsWritten, proposalsFiled: proposalsFiled, journalWritten: journalWritten, watermarkMessageID: "")
+        }
+        try await checkpoint()
+        try await store.rememberConsolidatedMessages(turns.map(\.turn.user.id))
         try await store.setDistillationWatermark(MemoryDistillationWatermark(messageID: last.turn.user.id, contentHash: last.contentHash))
         return SleepConsolidationReport(
             summarized: summarized,
@@ -234,6 +303,18 @@ final class SleepConsolidator: @unchecked Sendable {
             journalWritten: journalWritten,
             watermarkMessageID: last.turn.user.id
         )
+    }
+
+    private func checkpoint() async throws {
+        await onBeforeMutation?()
+        try Task.checkCancellation()
+    }
+
+    private func fileProposal(_ action: MemoryProposalAction, reason: String) async throws -> Bool {
+        let pending = try await store.proposals(status: .pending, limit: 100)
+        if pending.contains(where: { $0.action == action }) { return false }
+        _ = try await store.submitProposal(action: action, reason: reason)
+        return true
     }
 
     private func begin() -> Bool {
@@ -255,8 +336,13 @@ final class SleepConsolidator: @unchecked Sendable {
     }
 
     static func isLoopback(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
-        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+        LoopbackOllama.accepts(url)
+    }
+
+    private static func stableKey(turns: [ConsolidationTurn], index: Int, card: ConsolidationPlan.Card) -> String {
+        let batch = turns.map { "\($0.turn.user.id):\($0.contentHash)" }.joined(separator: "|")
+        let raw = "\(batch)#\(index)#\(card.documentID ?? "")#\(card.category)#\(card.title)#\(card.body)"
+        return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func request(turns: [ConsolidationTurn], cards: [ConsolidationCardRef]) -> LLMRequest {
@@ -315,28 +401,80 @@ private struct ConsolidationPlan {
         }
         guard let data = trimmed.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        let summary = json["summary"] as? String
-        let journal = json["journal"] as? String
-        let cards = (json["cards"] as? [[String: Any]] ?? []).compactMap { item -> Card? in
-            guard let title = item["title"] as? String, let body = item["body"] as? String else { return nil }
-            let confidence = item["confidence"] as? Double ?? 0
-            return Card(
-                documentID: item["documentID"] as? String,
-                category: item["category"] as? String ?? "thoughts",
-                title: title,
-                body: body,
-                confidence: confidence
-            )
+        guard let summary = optionalString(json["summary"]), let journal = optionalString(json["journal"]) else { return nil }
+        var cards: [Card] = []
+        if json["cards"] != nil {
+            guard let raw = json["cards"] as? [Any] else { return nil }
+            for item in raw {
+                guard let fields = item as? [String: Any], let card = card(fields) else { return nil }
+                cards.append(card)
+            }
         }
-        let proposals = (json["proposals"] as? [[String: Any]] ?? []).compactMap { item -> Proposal? in
-            guard let op = item["op"] as? String, let target = item["targetDocumentID"] as? String else { return nil }
-            return Proposal(
-                op: op,
-                targetDocumentID: target,
-                replacementDocumentID: item["replacementDocumentID"] as? String,
-                reason: item["reason"] as? String ?? "睡眠整理建议"
-            )
+        var proposals: [Proposal] = []
+        if json["proposals"] != nil {
+            guard let raw = json["proposals"] as? [Any] else { return nil }
+            for item in raw {
+                guard let fields = item as? [String: Any], let proposal = proposal(fields) else { return nil }
+                proposals.append(proposal)
+            }
         }
-        return ConsolidationPlan(summary: summary, cards: cards, proposals: proposals, journal: journal)
+        return ConsolidationPlan(summary: summary.text, cards: cards, proposals: proposals, journal: journal.text)
+    }
+
+    private static func card(_ item: [String: Any]) -> Card? {
+        guard let title = item["title"] as? String, let body = item["body"] as? String else { return nil }
+        guard let confidence = finiteNumber(item["confidence"]), (0...1).contains(confidence) else { return nil }
+        let documentID: String?
+        if let raw = item["documentID"], !(raw is NSNull) {
+            guard let value = raw as? String else { return nil }
+            documentID = value
+        } else {
+            documentID = nil
+        }
+        let category: String
+        if let raw = item["category"] {
+            guard let value = raw as? String, ["preferences", "plans", "thoughts", "life"].contains(value) else { return nil }
+            category = value
+        } else {
+            category = "thoughts"
+        }
+        return Card(documentID: documentID, category: category, title: title, body: body, confidence: confidence)
+    }
+
+    private static func proposal(_ item: [String: Any]) -> Proposal? {
+        guard let op = item["op"] as? String, ["delete", "merge", "supersede"].contains(op) else { return nil }
+        guard let target = item["targetDocumentID"] as? String, !target.isEmpty else { return nil }
+        let replacement: String?
+        if let raw = item["replacementDocumentID"], !(raw is NSNull) {
+            guard let value = raw as? String else { return nil }
+            replacement = value
+        } else {
+            replacement = nil
+        }
+        let reason: String
+        if let raw = item["reason"], !(raw is NSNull) {
+            guard let value = raw as? String else { return nil }
+            reason = value
+        } else {
+            reason = "睡眠整理建议"
+        }
+        return Proposal(op: op, targetDocumentID: target, replacementDocumentID: replacement, reason: reason)
+    }
+
+    private struct OptionalText {
+        var text: String?
+    }
+
+    private static func optionalString(_ value: Any?) -> OptionalText? {
+        if value == nil || value is NSNull { return OptionalText(text: nil) }
+        guard let text = value as? String else { return nil }
+        return OptionalText(text: text)
+    }
+
+    private static func finiteNumber(_ value: Any?) -> Double? {
+        guard let value, !(value is Bool), let number = value as? NSNumber else { return nil }
+        let numberValue = number.doubleValue
+        guard numberValue.isFinite else { return nil }
+        return numberValue
     }
 }

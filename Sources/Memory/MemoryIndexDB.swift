@@ -308,6 +308,42 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    func consolidationProcessedIDs() throws -> Set<String> {
+        try queue.read { db in
+            guard let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+                  let ids = try? JSONDecoder().decode([String].self, from: data) else {
+                return []
+            }
+            return Set(ids)
+        }
+    }
+
+    func rememberConsolidationProcessed(_ ids: [String]) throws {
+        let fresh = ids.filter { !$0.isEmpty }
+        guard !fresh.isEmpty else { return }
+        try queue.write { db in
+            let existing: Set<String>
+            if let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String].self, from: data) {
+                existing = Set(decoded)
+            } else {
+                existing = []
+            }
+            let merged = Array(existing.union(fresh)).sorted()
+            let encoded = try JSONEncoder().encode(merged)
+            guard let text = String(data: encoded, encoding: .utf8) else { return }
+            try Self.setMeta(db, key: Self.processedMessagesKey, value: text)
+        }
+    }
+
     func insertProposal(_ proposal: MemoryChangeProposal) throws {
         let encoded = ProposalCoding.encode(proposal)
         try queue.write { db in
@@ -439,6 +475,7 @@ final class MemoryIndexDB: Sendable {
 
     private static let distilledMessageKey = "last_distilled_message_id"
     private static let distilledHashKey = "last_distilled_hash"
+    private static let processedMessagesKey = "consolidation_processed_ids"
 
     private static func setMeta(_ db: Database, key: String, value: String) throws {
         try db.execute(

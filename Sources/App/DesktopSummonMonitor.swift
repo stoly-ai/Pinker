@@ -8,9 +8,9 @@ enum DesktopSummonProbe {
         "AXLink", "AXCheckBox", "AXMenuItem", "AXStaticText", "AXMenu"
     ]
 
-    static func allowsSummon(enabled: Bool, frontmostBundle: String?, ownPID: pid_t,
+    static func allowsSummon(enabled: Bool, petVisible: Bool, frontmostBundle: String?, ownPID: pid_t,
                              quartzPoint: CGPoint, windows: [[String: Any]], axRole: String?) -> Bool {
-        guard enabled, frontmostBundle?.lowercased() == finderBundle else { return false }
+        guard enabled, petVisible, frontmostBundle?.lowercased() == finderBundle else { return false }
         guard let axRole, !blockedRoles.contains(axRole) else { return false }
         return !layerZeroWindowContains(quartzPoint, windows: windows, excluding: ownPID)
     }
@@ -49,9 +49,13 @@ enum DesktopSummonProbe {
         return nil
     }
 
-    static func quartzPoint(from cocoa: CGPoint, screens: [CGRect]) -> CGPoint {
-        let top = screens.map(\.maxY).max() ?? cocoa.y
-        return CGPoint(x: cocoa.x, y: top - cocoa.y)
+    /// Flip Cocoa global points into Quartz using the primary display (origin 0,0 / menu bar).
+    static func quartzPoint(from cocoa: CGPoint, primary: CGRect) -> CGPoint {
+        CGPoint(x: cocoa.x, y: primary.maxY - cocoa.y)
+    }
+
+    static func screen(containing cocoa: CGPoint, screens: [CGRect]) -> CGRect? {
+        screens.first(where: { $0.contains(cocoa) })
     }
 
     static func role(at quartz: CGPoint) -> String? {
@@ -73,14 +77,17 @@ enum DesktopSummonProbe {
 final class DesktopSummonMonitor {
     nonisolated(unsafe) private var monitor: Any?
     var enabled: () -> Bool
+    var petVisible: () -> Bool
     var frontmostBundle: () -> String?
     var windows: () -> [[String: Any]]
     var axRole: (CGPoint) -> String?
     var screens: () -> [CGRect]
     var ownPID: pid_t
     var onSummon: (CGPoint) -> Void
+    var isListening: Bool { monitor != nil }
 
     init(enabled: @escaping () -> Bool,
+         petVisible: @escaping () -> Bool = { true },
          frontmostBundle: @escaping () -> String? = {
              NSWorkspace.shared.frontmostApplication?.bundleIdentifier
          },
@@ -92,6 +99,7 @@ final class DesktopSummonMonitor {
          ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
          onSummon: @escaping (CGPoint) -> Void) {
         self.enabled = enabled
+        self.petVisible = petVisible
         self.frontmostBundle = frontmostBundle
         self.windows = windows
         self.axRole = axRole
@@ -114,15 +122,18 @@ final class DesktopSummonMonitor {
 
     func handle(clickCount: Int, cocoaPoint: CGPoint) {
         guard clickCount == 2 else { return }
-        let quartz = DesktopSummonProbe.quartzPoint(from: cocoaPoint, screens: screens())
+        let displays = screens()
+        let primary = displays.first(where: { $0.origin == .zero }) ?? displays.first ?? .zero
+        guard DesktopSummonProbe.screen(containing: cocoaPoint, screens: displays) != nil else { return }
+        let quartz = DesktopSummonProbe.quartzPoint(from: cocoaPoint, primary: primary)
         guard DesktopSummonProbe.allowsSummon(
-            enabled: enabled(), frontmostBundle: frontmostBundle(), ownPID: ownPID,
-            quartzPoint: quartz, windows: windows(), axRole: axRole(quartz)
+            enabled: enabled(), petVisible: petVisible(), frontmostBundle: frontmostBundle(),
+            ownPID: ownPID, quartzPoint: quartz, windows: windows(), axRole: axRole(quartz)
         ) else { return }
         onSummon(cocoaPoint)
     }
 
     private func handle(_ event: NSEvent) {
-        handle(clickCount: event.clickCount, cocoaPoint: NSEvent.mouseLocation)
+        handle(clickCount: event.clickCount, cocoaPoint: event.locationInWindow)
     }
 }

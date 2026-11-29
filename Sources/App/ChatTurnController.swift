@@ -10,6 +10,7 @@ final class ChatTurnController {
     var onAudible: (Bool) -> Void = { _ in }
     var onFailure: () -> Void = {}
     var send: (PetStateEvent) -> Void = { _ in }
+    var speakingHold: Duration = .seconds(2.5)
     private let reply: (String, Bool) -> AsyncThrowingStream<LLMOutputChunk, Error>
     private var task: Task<Void, Never>?
     private var interactionID: UUID?
@@ -73,6 +74,9 @@ final class ChatTurnController {
         if token != generation { return }
         if !visible.isEmpty, let interactionID {
             send(.aiPhaseChanged(interactionID: interactionID, phase: .speaking))
+            do { try await Task.sleep(for: speakingHold) }
+            catch { return }
+            if token != generation { return }
         }
         endInteraction()
     }

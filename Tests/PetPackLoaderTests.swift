@@ -373,6 +373,47 @@ final class PetPackLoaderTests: XCTestCase {
             XCTAssertTrue(desktop.isUsingBuiltIn)
             XCTAssertNotNil(desktop.packMessage)
             XCTAssertNil(defaults.string(forKey: PetDesktopPreferences.skinPathKey))
+            let expected = PetWindowGeometry.windowSize(frameWidth: 256, frameHeight: 256, anchorY: 0.88)
+            XCTAssertEqual(desktop.windowSize, expected)
+        }
+    }
+
+    @MainActor
+    func testDefaultStartSizesTheOverlayForThe256Bocchi() throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+        desktop.start()
+        let expected = PetWindowGeometry.windowSize(frameWidth: 256, frameHeight: 256, anchorY: 0.88)
+        XCTAssertEqual(expected, CGSize(width: 256, height: 256))
+        XCTAssertEqual(desktop.windowSize, expected)
+        XCTAssertEqual(desktop.overlayPanel?.frame.size, expected)
+    }
+
+    func testNamedPosesFallBackToSemanticActionsOnAtlasPacks() throws {
+        try inTemporaryDirectory { directory in
+            try writeNative(directory)
+            try png(width: 16, height: 8, at: directory.appendingPathComponent("atlas.png"))
+            let pack = try PetPackLoader.load(directory: directory)
+            let review = PetPose.semantic("review")
+            XCTAssertEqual(review.action, .work)
+            XCTAssertEqual(
+                pack.clip(review.action, facingRight: false, reaction: review.reaction, stateName: review.stateName).clip,
+                pack.clips[.work]
+            )
+            let wave = PetPose.semantic("waving")
+            XCTAssertEqual(wave.action, .talk)
+            XCTAssertEqual(
+                pack.clip(wave.action, facingRight: false, reaction: wave.reaction, stateName: wave.stateName).clip,
+                pack.clips[.talk]
+            )
+            let run = PetPose.semantic("run_right")
+            XCTAssertEqual(run.action, .walk)
+            XCTAssertTrue(run.facingRight)
+            let walked = pack.clip(run.action, facingRight: run.facingRight, stateName: run.stateName)
+            XCTAssertEqual(walked.clip, pack.clips[.walk])
+            XCTAssertTrue(walked.flipped)
         }
     }
 

@@ -21,7 +21,10 @@ final class PetPoseDirectorTests: XCTestCase {
         XCTAssertEqual(director.pose(state: .ai(.speaking), idleSeconds: 0, activity: .none, now: day(15)).stateName, "waving")
         XCTAssertEqual(director.pose(state: .reaction(.happy), idleSeconds: 0, activity: .none, now: day(15)).stateName, "jumping")
         XCTAssertEqual(director.pose(state: .dragging, idleSeconds: 0, activity: .none, now: day(15)).stateName, "drag")
+        XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .working, now: day(15)).action, .work)
         XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .working, now: day(15)).stateName, "review")
+        XCTAssertEqual(director.pose(state: .ai(.speaking), idleSeconds: 0, activity: .none, now: day(15)).action, .talk)
+        XCTAssertEqual(director.pose(state: .idle(.running(right: true)), idleSeconds: 0, activity: .none, now: day(15)).action, .walk)
         XCTAssertEqual(director.pose(state: .ai(.thinking), idleSeconds: 0, activity: .none, now: day(15)).stateName, "review")
         XCTAssertEqual(director.pose(state: .ai(.runningTool), idleSeconds: 0, activity: .none, now: day(15)).stateName, "review")
         XCTAssertEqual(director.pose(state: .context(.watchingVideo), idleSeconds: 0, activity: .video, now: day(15)).stateName, "watch_tv")
@@ -58,22 +61,34 @@ final class PetPoseDirectorTests: XCTestCase {
             kCGWindowBounds as String: ["X": 0.0, "Y": 0.0, "Width": 200.0, "Height": 200.0]
         ]]
         XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 10, y: 10),
+            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 10, y: 10),
             windows: windows, axRole: "AXList"))
         XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
             windows: windows, axRole: "AXIcon"))
         XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, frontmostBundle: "com.apple.Safari", ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            enabled: true, petVisible: true, frontmostBundle: "com.apple.Safari", ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
             windows: windows, axRole: "AXList"))
         XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: false, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            enabled: false, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
             windows: windows, axRole: "AXList"))
+        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
+            enabled: true, petVisible: false, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            windows: windows, axRole: "AXList"))
+        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
+            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            windows: windows, axRole: nil))
         XCTAssertTrue(DesktopSummonProbe.allowsSummon(
-            enabled: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
+            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
             windows: windows, axRole: "AXList"))
-        XCTAssertEqual(DesktopSummonProbe.quartzPoint(from: CGPoint(x: 10, y: 20), screens: [CGRect(x: 0, y: 0, width: 100, height: 80)]),
-                       CGPoint(x: 10, y: 60))
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let upper = CGRect(x: 0, y: 900, width: 1440, height: 800)
+        XCTAssertEqual(DesktopSummonProbe.quartzPoint(from: CGPoint(x: 10, y: 20), primary: primary),
+                       CGPoint(x: 10, y: 880))
+        XCTAssertEqual(DesktopSummonProbe.quartzPoint(from: CGPoint(x: 100, y: 1000), primary: primary),
+                       CGPoint(x: 100, y: -100))
+        XCTAssertEqual(DesktopSummonProbe.screen(containing: CGPoint(x: 100, y: 1000), screens: [primary, upper]), upper)
+        XCTAssertNil(DesktopSummonProbe.screen(containing: CGPoint(x: -50, y: 10), screens: [primary, upper]))
     }
 
     @MainActor
@@ -81,6 +96,7 @@ final class PetPoseDirectorTests: XCTestCase {
         var points: [CGPoint] = []
         let monitor = DesktopSummonMonitor(
             enabled: { true },
+            petVisible: { true },
             frontmostBundle: { DesktopSummonProbe.finderBundle },
             windows: { [] },
             axRole: { _ in "AXList" },
@@ -103,6 +119,7 @@ final class PetPoseDirectorTests: XCTestCase {
         }
         var failed = false
         var phases: [PetAIPhase] = []
+        chat.speakingHold = .zero
         chat.onFailure = { failed = true }
         chat.send = { event in
             if case .aiPhaseChanged(_, let phase) = event { phases.append(phase) }
@@ -111,6 +128,27 @@ final class PetPoseDirectorTests: XCTestCase {
         await chat.waitUntilIdle()
         XCTAssertTrue(failed)
         XCTAssertEqual(phases, [.thinking])
+    }
+
+    @MainActor
+    func testSuccessfulReplyHoldsSpeakingBeforeEnding() async {
+        let chat = ChatTurnController { _, _ in
+            AsyncThrowingStream { continuation in
+                continuation.yield(.text("好。"))
+                continuation.finish()
+            }
+        }
+        chat.speakingHold = .milliseconds(40)
+        var events: [PetStateEvent] = []
+        chat.send = { events.append($0) }
+        chat.submit("你好")
+        await chat.waitUntilIdle()
+        let phases = events.compactMap { event -> PetAIPhase? in
+            if case .aiPhaseChanged(_, let phase) = event { return phase }
+            return nil
+        }
+        XCTAssertEqual(phases, [.thinking, .speaking])
+        XCTAssertTrue(events.contains { if case .aiInteractionEnded = $0 { return true } else { return false } })
     }
 
     private func day(_ hour: Int, minute: Int = 0) -> Date {

@@ -8,7 +8,39 @@ struct PetPose: Equatable {
     var immediate: Bool = false
 
     static func named(_ name: String, immediate: Bool = false) -> PetPose {
-        PetPose(action: .idle, stateName: name, immediate: immediate)
+        semantic(name, immediate: immediate)
+    }
+
+    /// Named v2 clips first; atlas packs fall through to the semantic `PetAction`.
+    static func semantic(_ name: String, facingRight: Bool = false, immediate: Bool = false) -> PetPose {
+        switch name {
+        case "idle":
+            return PetPose(action: .idle, stateName: "idle", immediate: immediate)
+        case "waving":
+            return PetPose(action: .talk, reaction: .waving, stateName: "waving", immediate: immediate)
+        case "jumping":
+            return PetPose(action: .drag, reaction: .jumping, stateName: "jumping", immediate: immediate)
+        case "failed":
+            return PetPose(action: .talk, reaction: .failed, stateName: "failed", immediate: immediate)
+        case "waiting":
+            return PetPose(action: .media, reaction: .waiting, stateName: "waiting", immediate: immediate)
+        case "review":
+            return PetPose(action: .work, reaction: .review, stateName: "review", immediate: immediate)
+        case "watch_tv", "play_phone", "eat", "play_game", "play_guitar",
+             "strumming_guitar", "strumming_guitar_2":
+            return PetPose(action: .media, reaction: name == "watch_tv" ? nil : .waiting,
+                           stateName: name, immediate: immediate)
+        case "drag":
+            return PetPose(action: .drag, stateName: "drag", immediate: true)
+        case "run_left":
+            return PetPose(action: .walk, facingRight: false, stateName: "run_left", immediate: immediate)
+        case "run_right":
+            return PetPose(action: .walk, facingRight: true, stateName: "run_right", immediate: immediate)
+        case "walk_left":
+            return PetPose(action: .walk, facingRight: facingRight, stateName: "walk_left", immediate: immediate)
+        default:
+            return PetPose(action: .idle, stateName: name, immediate: immediate)
+        }
     }
 }
 
@@ -60,7 +92,7 @@ struct PetPoseDirector {
         case .hidden:
             return PetPose.named("idle")
         case .dragging:
-            return PetPose(action: .drag, stateName: "drag", immediate: true)
+            return PetPose.semantic("drag", immediate: true)
         case .sideHide, .sidePeek:
             return PetPose.named("idle")
         case .reaction(.wave):
@@ -86,7 +118,7 @@ struct PetPoseDirector {
         case .idle(.walking(let right)):
             return PetPose(action: .walk, facingRight: right)
         case .idle(.running(let right)):
-            return PetPose.named(right ? "run_right" : "run_left")
+            return PetPose.semantic(right ? "run_right" : "run_left")
         case .idle(.breathing), .idle(.daydreaming):
             return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar)
         }

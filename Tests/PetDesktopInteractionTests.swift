@@ -158,6 +158,17 @@ final class PetDesktopInteractionTests: XCTestCase {
         model.setDesktopSummonEnabled(false)
         XCTAssertFalse(PetDesktopPreferences.isDesktopSummonEnabled(in: defaults))
         XCTAssertFalse(PetDesktopController(defaults: defaults).desktopSummonEnabled)
+        let live = PetDesktopController(defaults: defaults)
+        live.start()
+        XCTAssertFalse(live.isSummonListening)
+        live.setDesktopSummonEnabled(true)
+        XCTAssertTrue(live.isSummonListening)
+        live.setFocusHidden(true)
+        XCTAssertFalse(live.isSummonListening)
+        live.setFocusHidden(false)
+        XCTAssertTrue(live.isSummonListening)
+        live.setDesktopSummonEnabled(false)
+        XCTAssertFalse(live.isSummonListening)
     }
 
     @MainActor

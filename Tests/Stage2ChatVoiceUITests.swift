@@ -16,6 +16,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let chat = ChatTurnController { text, isIncognito in
             orchestrator.reply(to: text, incognito: isIncognito)
         }
+        chat.speakingHold = .zero
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
         arbiter.handle(.sideHide(edge: .left))
         chat.send = { arbiter.handle($0) }
@@ -63,6 +64,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
                 continuation.finish()
             }
         }
+        chat.speakingHold = .zero
         chat.needsOnboarding = { false }
         var shown = ""
         chat.onVisibleText = { shown = $0 }
@@ -326,6 +328,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
                 continuation.finish(throwing: CancellationError())
             }
         }
+        chat.speakingHold = .zero
         chat.needsOnboarding = { false }
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
         arbiter.handle(.sideHide(edge: .left))

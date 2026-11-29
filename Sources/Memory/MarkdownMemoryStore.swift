@@ -1,0 +1,1491 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+enum MemoryStoreError: Error, Equatable, Sendable, CustomStringConvertible {
+    case directoriesNotIsolated
+    case pathEscape
+    case pinnedBlockInvalid
+    case coreMemoryIsRestricted
+    case documentNotFound
+    case proposalNotFound
+    case proposalAlreadyResolved
+    case changeNotFound
+    case alreadyReverted
+    case rollbackConflict
+    case invalidDate
+    case invalidText
+
+    var description: String {
+        switch self {
+        case .directoriesNotIsolated: return "记忆目录和运行时目录必须分开"
+        case .pathEscape: return "路径越出了记忆目录"
+        case .pinnedBlockInvalid: return "MEMORY.md 的用户锁定区缺失或错配"
+        case .coreMemoryIsRestricted: return "不能用普通文档接口修改 MEMORY.md"
+        case .documentNotFound: return "找不到这篇记忆"
+        case .proposalNotFound: return "找不到这条变更提案"
+        case .proposalAlreadyResolved: return "这条提案已经处理过"
+        case .changeNotFound: return "找不到这次 AI 改动"
+        case .alreadyReverted: return "这次 AI 改动已经回滚过"
+        case .rollbackConflict: return "这篇内容在 AI 改动之后又被修改了，不能静默覆盖"
+        case .invalidDate: return "日期无效"
+        case .invalidText: return "文件不是有效的 UTF-8 文本"
+        }
+    }
+}
+
+final class MemorySyncBox: @unchecked Sendable {
+    weak var store: MarkdownMemoryStore?
+}
+
+/// Markdown 记忆目录。明文和索引分开放，写入先落临时文件再替换。
+final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
+    static let pinnedStart = "<!-- USER_PINNED_START -->"
+    static let pinnedEnd = "<!-- USER_PINNED_END -->"
+    static let summaryStart = "<!-- AI_SUMMARY_START -->"
+    static let summaryEnd = "<!-- AI_SUMMARY_END -->"
+    static let coreDocumentID = "MEMORY.md"
+
+    static let template = """
+    <!-- USER_PINNED_START -->
+    <!-- USER_PINNED_END -->
+
+    <!-- AI_SUMMARY_START -->
+    <!-- AI_SUMMARY_END -->
+    """
+
+    private let memoryRoot: URL
+    private let memoryRootHandle: AnchoredRoot
+    private let runtimeRoot: URL
+    private let database: MemoryIndexDB
+    private let now: @Sendable () -> Date
+    private let calendar: Calendar
+    private let lock = NSLock()
+    private var sessionID: String?
+    private var lastActivity: Date?
+    private var selfWrites: [String: WriteFingerprint] = [:]
+    private let watcher = MemoryDirectoryWatcher()
+    private let syncBox = MemorySyncBox()
+
+    init(
+        memoryDirectory: URL,
+        runtimeDirectory: URL,
+        now: @escaping @Sendable () -> Date = Date.init,
+        calendar: Calendar = .current
+    ) throws {
+        let memory = memoryDirectory.standardizedFileURL
+        let runtime = runtimeDirectory.standardizedFileURL
+        if Self.nodeIsSymlink(memory) {
+            throw MemoryStoreError.pathEscape
+        }
+        guard Self.directoriesAreIsolated(memory.resolvingSymlinksInPath(), runtime.resolvingSymlinksInPath()) else {
+            throw MemoryStoreError.directoriesNotIsolated
+        }
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: memory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: runtime, withIntermediateDirectories: true)
+        memoryRoot = memory
+        runtimeRoot = runtime
+        self.now = now
+        self.calendar = calendar
+        memoryRootHandle = try AnchoredRoot(url: memory)
+        database = try MemoryIndexDB.onDisk(at: runtime.appendingPathComponent("index.sqlite"))
+        try prepareTree()
+        try loadSession()
+        syncBox.store = self
+    }
+
+    deinit {
+        watcher.stop()
+    }
+
+    func startExternalChangeWatch(debounce: TimeInterval = 0.3) {
+        syncBox.store = self
+        let box = syncBox
+        watcher.start(path: memoryRoot.path, debounce: debounce) { url in
+            guard let store = box.store else { return }
+            Task { try? await store.syncExternalChange(at: url) }
+        }
+    }
+
+    func stopExternalChangeWatch() {
+        watcher.stop()
+    }
+
+    func rotateSessionIfIdle(at date: Date, idleTimeout: TimeInterval) async throws -> String {
+        try withLock {
+            if let sessionID, let lastActivity, date.timeIntervalSince(lastActivity) <= idleTimeout {
+                return sessionID
+            }
+            guard MemoryRanking.isUsable(date) else { throw MemoryStoreError.invalidDate }
+            let created = UUID().uuidString
+            sessionID = created
+            lastActivity = date
+            try persistSession()
+            return created
+        }
+    }
+
+    func recentContext(sessionID requested: String, maxTurns: Int, maxTokens: Int) async throws -> [ConversationTurn] {
+        try withLock {
+            guard maxTurns > 0, maxTokens > 0 else { return [] }
+            let turns = try loadTurns().filter { $0.sessionID == requested }
+                .sorted { lhs, rhs in
+                    if lhs.user.timestamp != rhs.user.timestamp { return lhs.user.timestamp < rhs.user.timestamp }
+                    return lhs.user.id < rhs.user.id
+                }
+            let capped = Array(turns.suffix(maxTurns))
+            var chosen: [ConversationTurn] = []
+            var used = 0
+            for turn in capped.reversed() {
+                let cost = ApproxTokenCount.estimate(turn.user.text) + ApproxTokenCount.estimate(turn.assistant.text)
+                if used + cost > maxTokens { break }
+                used += cost
+                chosen.append(turn)
+            }
+            return chosen.reversed()
+        }
+    }
+
+    func recordTurn(_ turn: ConversationTurn) async throws {
+        try withLock { try recordTurnLocked(turn) }
+    }
+
+    func saveNote(_ note: MemoryNote) async throws -> String {
+        try withLock { try saveNoteLocked(note) }
+    }
+
+    func createQuickMemoryCard(from extractedText: String) async throws -> String {
+        try withLock { try quickCardLocked(extractedText) }
+    }
+
+    func search(_ query: String, limit: Int) async throws -> [MemorySearchHit] {
+        try database.search(query, limit: limit, now: now())
+    }
+
+    func coreMemoryMarkdown() async throws -> String {
+        try withLock { try readText(relative: Self.coreDocumentID) }
+    }
+
+    func updateCoreMemoryByUser(_ markdown: String) async throws {
+        try withLock {
+            guard let data = markdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            let url = try fileURL(Self.coreDocumentID)
+            try atomicWrite(data, to: url)
+            try indexMarkdown(relative: Self.coreDocumentID, data: data)
+        }
+    }
+
+    func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
+        try withLock {
+            let url = try fileURL(Self.coreDocumentID)
+            let original = try readNoFollow(Self.coreDocumentID)
+            guard let before = String(data: original, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+            let updated = try Self.spliceSummary(original, summary: summaryMarkdown)
+            try atomicWrite(updated, to: url)
+            try indexMarkdown(relative: Self.coreDocumentID, data: updated)
+            let summaryBytes = try Self.summaryRegion(updated)
+            let hadSummary = (try? Self.summaryRange(original)) != nil
+            let marker = hadSummary ? "summary:" : "summary-new:"
+            try database.insertAIChange(
+                StoredAIChange(
+                    id: UUID().uuidString,
+                    documentID: Self.coreDocumentID,
+                    action: "summary",
+                    beforeMarkdown: before,
+                    createdAt: try timestamp(),
+                    fingerprint: marker + Self.sha256(summaryBytes)
+                )
+            )
+        }
+    }
+
+    func documentMarkdown(id: String) async throws -> String {
+        try withLock {
+            if id == Self.coreDocumentID { return try readText(relative: id) }
+            guard let ref = try database.lookup(id: id) else { throw MemoryStoreError.documentNotFound }
+            if ref.path.hasSuffix(".jsonl") { return ref.content }
+            return try readText(relative: ref.path)
+        }
+    }
+
+    func updateDocumentMarkdown(id: String, markdown: String) async throws {
+        try withLock {
+            if id == Self.coreDocumentID { throw MemoryStoreError.coreMemoryIsRestricted }
+            guard let ref = try database.lookup(id: id) else { throw MemoryStoreError.documentNotFound }
+            if ref.path == Self.coreDocumentID {
+                throw MemoryStoreError.coreMemoryIsRestricted
+            }
+            guard let data = markdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            if ref.path.hasSuffix(".jsonl") {
+                try replaceSessionText(path: ref.path, messageID: id, markdown: markdown)
+                return
+            }
+            let url = try fileURL(ref.path)
+            try atomicWrite(data, to: url)
+            try indexMarkdown(relative: ref.path, data: data)
+        }
+    }
+
+    func syncExternalChange(at url: URL) async throws {
+        try withLock { try syncLocked(url) }
+    }
+
+    func rebuildIndex() async throws {
+        try withLock {
+            try database.removeAllDocuments()
+            try scanFiles()
+            try database.rebuild()
+        }
+    }
+
+    func clearAllMemories() async throws {
+        try withLock {
+            let fileManager = FileManager.default
+            let children = try fileManager.contentsOfDirectory(
+                at: memoryRoot,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+            for child in children {
+                try fileManager.removeItem(at: child)
+            }
+            try prepareTree()
+            try database.removeAllDocuments()
+            try database.removeProposalsChangesAndWatermark()
+            try database.rebuild()
+            sessionID = nil
+            lastActivity = nil
+            selfWrites.removeAll()
+            let state = runtimeRoot.appendingPathComponent("session-state.json")
+            if fileManager.fileExists(atPath: state.path) {
+                try fileManager.removeItem(at: state)
+            }
+        }
+    }
+
+    func distillationWatermark() async throws -> MemoryDistillationWatermark? {
+        try database.distillationWatermark()
+    }
+
+    func setDistillationWatermark(_ watermark: MemoryDistillationWatermark) async throws {
+        guard MemoryRanking.isUsable(now()) else { throw MemoryStoreError.invalidDate }
+        try database.setDistillationWatermark(watermark)
+    }
+
+    func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal {
+        try withLock {
+            let proposal = MemoryChangeProposal(
+                id: UUID().uuidString,
+                action: action,
+                reason: reason,
+                createdAt: try timestamp(),
+                status: .pending
+            )
+            try database.insertProposal(proposal)
+            return proposal
+        }
+    }
+
+    func proposals(status: MemoryProposalStatus?, limit: Int) async throws -> [MemoryChangeProposal] {
+        try database.listProposals(status: status, limit: limit)
+    }
+
+    func resolveProposal(id: String, decision: MemoryProposalDecision) async throws -> MemoryChangeProposal {
+        try withLock {
+            guard let current = try database.proposal(id: id) else { throw MemoryStoreError.proposalNotFound }
+            guard current.status == .pending else { throw MemoryStoreError.proposalAlreadyResolved }
+            let approved: Bool
+            switch decision {
+            case .approve:
+                approved = true
+            case .reject:
+                approved = false
+            }
+            if approved {
+                try apply(current)
+            }
+            let status: MemoryProposalStatus = approved ? .approved : .rejected
+            try database.setProposalStatus(id: id, status: status)
+            return MemoryChangeProposal(
+                id: current.id,
+                action: current.action,
+                reason: current.reason,
+                createdAt: current.createdAt,
+                status: status
+            )
+        }
+    }
+
+    func recentAIChanges(limit: Int) async throws -> [MemoryRollbackSnapshot] {
+        try database.recentAIChanges(limit: limit).map { change in
+            MemoryRollbackSnapshot(
+                changeID: change.id,
+                documentID: change.documentID,
+                beforeMarkdown: change.beforeMarkdown,
+                createdAt: change.createdAt,
+                revertedAt: change.revertedAt
+            )
+        }
+    }
+
+    func rollbackAIChange(id: String) async throws {
+        try withLock {
+            guard let change = try database.aiChange(id: id) else { throw MemoryStoreError.changeNotFound }
+            if change.revertedAt != nil { throw MemoryStoreError.alreadyReverted }
+            if change.action == "summary" || change.documentID == Self.coreDocumentID {
+                try rollbackCoreSummary(change)
+                return
+            }
+            guard let ref = try database.lookup(id: change.documentID) else { throw MemoryStoreError.documentNotFound }
+            if ref.path == Self.coreDocumentID || ref.id == Self.coreDocumentID {
+                throw MemoryStoreError.coreMemoryIsRestricted
+            }
+            guard let data = change.beforeMarkdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            guard let expected = change.fingerprint else { throw MemoryStoreError.rollbackConflict }
+            if currentFingerprint(ref.path) != expected {
+                throw MemoryStoreError.rollbackConflict
+            }
+            let url = try fileURL(ref.path)
+            try atomicWrite(data, to: url)
+            if ref.path.hasSuffix(".jsonl") {
+                try indexSession(relative: ref.path, data: data)
+            } else {
+                try indexMarkdown(relative: ref.path, data: data)
+            }
+            try database.setInvalidAt(id: ref.id, date: nil)
+            try database.markAIChangeReverted(id: id, at: try timestamp())
+        }
+    }
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    private func timestamp() throws -> Date {
+        let date = now()
+        guard MemoryRanking.isUsable(date) else { throw MemoryStoreError.invalidDate }
+        return date
+    }
+
+    private func prepareTree() throws {
+        let fileManager = FileManager.default
+        for relative in [
+            "sessions",
+            "memories/preferences",
+            "memories/plans",
+            "memories/thoughts",
+            "memories/life",
+            "notes",
+            "journal",
+        ] {
+            try fileManager.createDirectory(at: try fileURL(relative), withIntermediateDirectories: true)
+        }
+        let core = try fileURL(Self.coreDocumentID)
+        if !fileManager.fileExists(atPath: core.path) {
+            guard let data = Self.template.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+            try atomicWrite(data, to: core)
+        }
+    }
+
+    private func recordTurnLocked(_ turn: ConversationTurn) throws {
+        guard MemoryRanking.isUsable(turn.user.timestamp), MemoryRanking.isUsable(turn.assistant.timestamp) else {
+            throw MemoryStoreError.invalidDate
+        }
+        guard Self.safeMessageID(turn.user.id), Self.safeMessageID(turn.assistant.id) else {
+            throw MemoryStoreError.pathEscape
+        }
+        guard let day = dayString(turn.user.timestamp) else { throw MemoryStoreError.invalidDate }
+        let relative = "sessions/\(day).jsonl"
+        let url = try fileURL(relative)
+        var existing = Data()
+        if AnchoredFiles.regularExists(rootFD: memoryRootHandle.fd, relative: relative) {
+            existing = try readNoFollow(relative)
+        }
+        var appended = existing
+        appended.append(try lineData(turn.user, role: "user", sessionID: turn.sessionID))
+        appended.append(try lineData(turn.assistant, role: "assistant", sessionID: turn.sessionID))
+        try atomicWrite(appended, to: url)
+        let userLine = try storedLine(turn.user, role: "user", sessionID: turn.sessionID)
+        let assistantLine = try storedLine(turn.assistant, role: "assistant", sessionID: turn.sessionID)
+        try upsertTurn(relative: relative, user: userLine, assistant: assistantLine)
+        sessionID = turn.sessionID
+        let activity = max(turn.user.timestamp, turn.assistant.timestamp)
+        if lastActivity == nil || activity > (lastActivity ?? activity) {
+            lastActivity = activity
+        }
+        try persistSession()
+    }
+
+    private func saveNoteLocked(_ note: MemoryNote) throws -> String {
+        let created = try timestamp()
+        guard let day = dayString(created) else { throw MemoryStoreError.invalidDate }
+        let relative = "notes/\(day)-\(slug(note.title))-\(Self.shortID()).md"
+        let text = frontmatter(
+            id: relative,
+            title: note.title,
+            tags: note.tags,
+            created: created,
+            extra: []
+        ) + note.body
+        guard let data = text.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+        try atomicWrite(data, to: try fileURL(relative))
+        try indexMarkdown(relative: relative, data: data)
+        return relative
+    }
+
+    private func quickCardLocked(_ text: String) throws -> String {
+        let created = try timestamp()
+        guard let day = dayString(created) else { throw MemoryStoreError.invalidDate }
+        let title = String(text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text).prefix(24)
+        let relative = "memories/thoughts/\(day)-\(slug(String(title)))-\(Self.shortID()).md"
+        let body = frontmatter(
+            id: relative,
+            title: String(title),
+            tags: ["待归并"],
+            created: created,
+            extra: [("status", "pending-merge")]
+        ) + text
+        guard let data = body.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+        try atomicWrite(data, to: try fileURL(relative))
+        try indexMarkdown(relative: relative, data: data)
+        return relative
+    }
+
+    private func syncLocked(_ url: URL) throws {
+        let lookup = Self.existingParentForm(of: url)
+        if Self.shouldIgnore(lookup) { return }
+        guard isInside(lookup), let relative = relativePath(of: lookup) else { return }
+        pruneSelfWrites()
+        if !AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: relative) {
+            selfWrites.removeValue(forKey: relative)
+            try database.removeDocuments(path: relative)
+            try removeMissingDocuments()
+            return
+        }
+        if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { return }
+        if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: relative) {
+            try removeMissingDocuments()
+            return
+        }
+        let data: Data
+        do {
+            data = try readNoFollow(relative)
+        } catch {
+            return
+        }
+        if consumeSelfWrite(relative: relative, data: data) { return }
+        if relative.hasSuffix(".jsonl") {
+            try indexSession(relative: relative, data: data)
+        } else if relative.hasSuffix(".md") {
+            try indexMarkdown(relative: relative, data: data)
+        }
+    }
+
+    private func removeMissingDocuments() throws {
+        for path in try database.paths() {
+            if !AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: path) {
+                try database.removeDocuments(path: path)
+            }
+        }
+    }
+
+    private func apply(_ proposal: MemoryChangeProposal) throws {
+        let target: String
+        let action: String
+        let removeFile: Bool
+        switch proposal.action {
+        case .delete(let targetDocumentID):
+            target = targetDocumentID
+            action = "delete"
+            removeFile = true
+        case .supersede(let targetDocumentID, _):
+            target = targetDocumentID
+            action = "supersede"
+            removeFile = false
+        case .merge(let targetDocumentID, _):
+            target = targetDocumentID
+            action = "merge"
+            removeFile = false
+        }
+        if target == Self.coreDocumentID || target.hasPrefix("\(Self.coreDocumentID)#") {
+            throw MemoryStoreError.coreMemoryIsRestricted
+        }
+        guard let ref = try database.lookup(id: target) else { return }
+        if ref.path == Self.coreDocumentID || ref.id == Self.coreDocumentID {
+            throw MemoryStoreError.coreMemoryIsRestricted
+        }
+        let snapshot = (try? readText(relative: ref.path)) ?? ref.content
+        if ref.kind == .sessionTurn || ref.path.hasSuffix(".jsonl") {
+            let fingerprint = try deleteSessionTurn(ref, removeFile: removeFile)
+            try database.insertAIChange(
+                StoredAIChange(
+                    id: UUID().uuidString,
+                    documentID: target,
+                    action: action,
+                    beforeMarkdown: snapshot,
+                    createdAt: try timestamp(),
+                    fingerprint: fingerprint
+                )
+            )
+            return
+        }
+        let fingerprint: String
+        if removeFile {
+            if AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: ref.path),
+               !AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: ref.path) {
+                let url = try fileURL(ref.path)
+                try FileManager.default.removeItem(at: url)
+            }
+            fingerprint = Self.absentFingerprint
+        } else {
+            fingerprint = currentFingerprint(ref.path)
+        }
+        try database.insertAIChange(
+            StoredAIChange(
+                id: UUID().uuidString,
+                documentID: target,
+                action: action,
+                beforeMarkdown: snapshot,
+                createdAt: try timestamp(),
+                fingerprint: fingerprint
+            )
+        )
+        try database.setInvalidAt(id: target, date: try timestamp())
+    }
+
+    private func deleteSessionTurn(_ ref: StoredDocumentRef, removeFile: Bool) throws -> String {
+        if !removeFile {
+            try database.setInvalidAt(id: ref.id, date: try timestamp())
+            return currentFingerprint(ref.path)
+        }
+        let marker = ref.id.split(separator: "#").last.map(String.init) ?? ref.id
+        let lines = Self.rawLines(try readNoFollow(ref.path))
+        let matches = lines.indices.filter { Self.rawSessionFields(lines[$0])?.messageID == marker }
+        guard matches.count == 1, let index = matches.first else { throw MemoryStoreError.documentNotFound }
+        var drop: Set<Int> = [index]
+        if let user = Self.rawSessionFields(lines[index]),
+           user.role == "user",
+           index + 1 < lines.count,
+           let assistant = Self.rawSessionFields(lines[index + 1]),
+           assistant.role == "assistant",
+           assistant.sessionID == user.sessionID {
+            drop.insert(index + 1)
+        }
+        let output = lines.enumerated().reduce(into: Data()) { partial, item in
+            if !drop.contains(item.offset) { partial.append(item.element) }
+        }
+        if output.isEmpty {
+            if AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: ref.path) {
+                try FileManager.default.removeItem(at: try fileURL(ref.path))
+            }
+            try database.setInvalidAt(id: ref.id, date: try timestamp())
+            return Self.absentFingerprint
+        }
+        try atomicWrite(output, to: try fileURL(ref.path))
+        try database.setInvalidAt(id: ref.id, date: try timestamp())
+        return Self.sha256(output)
+    }
+
+    private func rollbackCoreSummary(_ change: StoredAIChange) throws {
+        guard let expected = change.fingerprint else { throw MemoryStoreError.rollbackConflict }
+        let current = try readNoFollow(Self.coreDocumentID)
+        guard let before = change.beforeMarkdown.data(using: .utf8) else { throw MemoryStoreError.invalidText }
+        let restored: Data
+        if expected.hasPrefix("summary-new:") {
+            let currentSummary = try Self.summaryRegion(current)
+            guard expected == "summary-new:\(Self.sha256(currentSummary))" else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            let stripped = try Self.removeFirstSummary(current)
+            guard try Self.pinnedSkeleton(stripped) == Self.pinnedSkeleton(before) else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            let pinned = try Self.pinnedRange(current)
+            guard stripped.count >= pinned.upperBound, Data(stripped[pinned]) == Data(current[pinned]) else {
+                throw MemoryStoreError.pinnedBlockInvalid
+            }
+            restored = stripped
+        } else if expected.hasPrefix("summary:") {
+            let currentSummary = try Self.summaryRegion(current)
+            guard expected == "summary:\(Self.sha256(currentSummary))" else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            guard try Self.skeleton(current) == Self.skeleton(before) else {
+                throw MemoryStoreError.rollbackConflict
+            }
+            restored = try Self.spliceSummary(current, summary: try Self.summaryInnerText(before))
+        } else {
+            throw MemoryStoreError.rollbackConflict
+        }
+        try atomicWrite(restored, to: try fileURL(Self.coreDocumentID))
+        try indexMarkdown(relative: Self.coreDocumentID, data: restored)
+        try database.markAIChangeReverted(id: change.id, at: try timestamp())
+    }
+
+    private func currentFingerprint(_ relative: String) -> String {
+        guard let data = try? readNoFollow(relative) else { return Self.absentFingerprint }
+        return Self.sha256(data)
+    }
+
+    private func scanFiles() throws {
+        try scanDirectory(relative: "")
+    }
+
+    private func scanDirectory(relative: String) throws {
+        let names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: relative)
+        for name in names where !Self.shouldIgnoreName(name) {
+            let child = relative.isEmpty ? name : "\(relative)/\(name)"
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: child) { continue }
+            if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: child) {
+                try scanDirectory(relative: child)
+                continue
+            }
+            let data: Data
+            do {
+                data = try readNoFollow(child)
+            } catch {
+                continue
+            }
+            if child.hasSuffix(".jsonl") {
+                try indexSession(relative: child, data: data)
+            } else if child.hasSuffix(".md") {
+                try indexMarkdown(relative: child, data: data)
+            }
+        }
+    }
+
+    private func indexMarkdown(relative: String, data: Data) throws {
+        guard let text = String(data: data, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+        let parsed = Self.parse(text)
+        let created = parsed.created ?? fileDate(relative) ?? now()
+        guard MemoryRanking.isUsable(created) else { throw MemoryStoreError.invalidDate }
+        let updated = try timestamp()
+        let content = parsed.body.isEmpty ? text : parsed.body
+        try database.upsert(
+            MemoryDocument(
+                id: relative,
+                path: relative,
+                kind: Self.kind(for: relative),
+                title: parsed.title,
+                abstract: "",
+                content: content,
+                tags: parsed.tags,
+                createdAt: created,
+                updatedAt: updated
+            )
+        )
+    }
+
+    private func indexSession(relative: String, data: Data) throws {
+        guard Self.isValidSessionName(relative) else { return }
+        try database.removeDocuments(path: relative)
+        let lines = Self.parseLines(data)
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            if line.role == "user",
+               index + 1 < lines.count,
+               lines[index + 1].role == "assistant",
+               lines[index + 1].sessionID == line.sessionID {
+                try upsertTurn(relative: relative, user: line, assistant: lines[index + 1])
+                index += 2
+            } else {
+                try upsertSingle(relative: relative, line: line)
+                index += 1
+            }
+        }
+    }
+
+    private func upsertTurn(relative: String, user: StoredLine, assistant: StoredLine) throws {
+        try database.upsert(
+            MemoryDocument(
+                id: "\(relative)#\(user.messageID)",
+                path: relative,
+                kind: .sessionTurn,
+                messageID: user.messageID,
+                title: "",
+                abstract: "",
+                content: user.text + "\n" + assistant.text,
+                createdAt: user.timestamp,
+                updatedAt: assistant.timestamp
+            )
+        )
+    }
+
+    private func upsertSingle(relative: String, line: StoredLine) throws {
+        try database.upsert(
+            MemoryDocument(
+                id: "\(relative)#\(line.messageID)",
+                path: relative,
+                kind: .sessionTurn,
+                messageID: line.messageID,
+                title: "",
+                abstract: "",
+                content: line.text,
+                createdAt: line.timestamp,
+                updatedAt: line.timestamp
+            )
+        )
+    }
+
+    private func replaceSessionText(path: String, messageID: String, markdown: String) throws {
+        let marker = messageID.split(separator: "#").last.map(String.init) ?? messageID
+        let url = try fileURL(path)
+        let lines = Self.parseLines(try readNoFollow(path))
+        var replaced = false
+        var output = Data()
+        for line in lines {
+            var current = line
+            if !replaced, current.messageID == marker || messageID.hasSuffix("#\(current.messageID)") {
+                current.text = markdown
+                replaced = true
+            }
+            output.append(try lineData(current))
+        }
+        guard replaced else { throw MemoryStoreError.documentNotFound }
+        try atomicWrite(output, to: url)
+        try indexSession(relative: path, data: output)
+    }
+
+    private func loadTurns() throws -> [ConversationTurn] {
+        let names: [String]
+        do {
+            names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: "sessions")
+        } catch {
+            return []
+        }
+        var turns: [ConversationTurn] = []
+        for name in names where name.hasSuffix(".jsonl") {
+            let relative = "sessions/\(name)"
+            guard Self.isValidSessionName(relative) else { continue }
+            if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) { continue }
+            let lines: [StoredLine]
+            do {
+                lines = Self.parseLines(try readNoFollow(relative))
+            } catch {
+                continue
+            }
+            var index = 0
+            while index < lines.count {
+                let line = lines[index]
+                if line.role == "user",
+                   index + 1 < lines.count,
+                   lines[index + 1].role == "assistant",
+                   lines[index + 1].sessionID == line.sessionID {
+                    let assistant = lines[index + 1]
+                    turns.append(
+                        ConversationTurn(
+                            sessionID: line.sessionID,
+                            user: ConversationMessage(id: line.messageID, text: line.text, timestamp: line.timestamp),
+                            assistant: ConversationMessage(id: assistant.messageID, text: assistant.text, timestamp: assistant.timestamp)
+                        )
+                    )
+                    index += 2
+                } else {
+                    index += 1
+                }
+            }
+        }
+        return turns
+    }
+
+    private func atomicWrite(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temp = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        if let relative = relativePath(of: url.standardizedFileURL),
+           AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: relative) {
+            throw MemoryStoreError.pathEscape
+        }
+        try data.write(to: temp)
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
+        if let relative = relativePath(of: url.standardizedFileURL) {
+            noteSelfWrite(relative: relative, data: data)
+        }
+    }
+
+    private func noteSelfWrite(relative: String, data: Data) {
+        pruneSelfWrites()
+        selfWrites[relative] = WriteFingerprint(hash: Self.sha256(data), until: Date().addingTimeInterval(1.5))
+    }
+
+    private func consumeSelfWrite(relative: String, data: Data) -> Bool {
+        pruneSelfWrites()
+        guard let entry = selfWrites.removeValue(forKey: relative) else { return false }
+        return Date() < entry.until && entry.hash == Self.sha256(data)
+    }
+
+    private func pruneSelfWrites() {
+        let now = Date()
+        selfWrites = selfWrites.filter { now < $0.value.until }
+    }
+
+    private func readNoFollow(_ relative: String) throws -> Data {
+        try AnchoredFiles.read(rootFD: memoryRootHandle.fd, relative: relative)
+    }
+
+    private func readText(relative: String) throws -> String {
+        let data = try readNoFollow(relative)
+        guard let text = String(data: data, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+        return text
+    }
+
+    private func fileDate(_ relative: String) -> Date? {
+        guard let url = try? fileURL(relative),
+              let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              MemoryRanking.isUsable(date) else {
+            return nil
+        }
+        return date
+    }
+
+    private func fileURL(_ relative: String) throws -> URL {
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty, parts.allSatisfy(Self.safeComponent) else { throw MemoryStoreError.pathEscape }
+        var url = memoryRoot
+        for part in parts {
+            url.appendPathComponent(part)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if values.isSymbolicLink == true {
+                    let dest = url.resolvingSymlinksInPath().standardizedFileURL
+                    guard isInside(dest) else { throw MemoryStoreError.pathEscape }
+                }
+            }
+        }
+        guard isInside(url.standardizedFileURL) else { throw MemoryStoreError.pathEscape }
+        return url
+    }
+
+    private func isInside(_ url: URL) -> Bool {
+        let root = memoryRoot.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path == root { return true }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    private func relativePath(of url: URL) -> String? {
+        let root = memoryRoot.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let relative = String(path.dropFirst(prefix.count))
+        guard !relative.isEmpty, !relative.contains("..") else { return nil }
+        return relative
+    }
+
+    private func dayString(_ date: Date) -> String? {
+        guard MemoryRanking.isUsable(date) else { return nil }
+        var calendar = calendar
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day,
+              (1970...2099).contains(year),
+              let check = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
+            return nil
+        }
+        let checkParts = calendar.dateComponents([.year, .month, .day], from: check)
+        guard checkParts.year == year, checkParts.month == month, checkParts.day == day else { return nil }
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    private func persistSession() throws {
+        guard let sessionID, let lastActivity, let stamp = Self.formatDate(lastActivity) else { return }
+        let state = SessionState(sessionID: sessionID, lastActivity: stamp)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(state)
+        try atomicWrite(data, to: runtimeRoot.appendingPathComponent("session-state.json"))
+    }
+
+    private func loadSession() throws {
+        let url = runtimeRoot.appendingPathComponent("session-state.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let data = try Data(contentsOf: url)
+        guard let state = try? JSONDecoder().decode(SessionState.self, from: data),
+              let date = Self.parseDate(state.lastActivity),
+              Self.safeMessageID(state.sessionID) else {
+            return
+        }
+        sessionID = state.sessionID
+        lastActivity = date
+    }
+
+    private func lineData(_ message: ConversationMessage, role: String, sessionID: String) throws -> Data {
+        guard let stamp = Self.formatDate(message.timestamp) else { throw MemoryStoreError.invalidDate }
+        return try lineData(
+            StoredLine(messageID: message.id, sessionID: sessionID, role: role, text: message.text, timestamp: message.timestamp, timestampText: stamp)
+        )
+    }
+
+    private func lineData(_ line: StoredLine) throws -> Data {
+        let record = SessionLine(
+            messageID: line.messageID,
+            sessionID: line.sessionID,
+            role: line.role,
+            text: line.text,
+            timestamp: line.timestampText
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = try encoder.encode(record)
+        data.append(0x0A)
+        return data
+    }
+
+    private func storedLine(_ message: ConversationMessage, role: String, sessionID: String) throws -> StoredLine {
+        guard let stamp = Self.formatDate(message.timestamp) else { throw MemoryStoreError.invalidDate }
+        return StoredLine(
+            messageID: message.id,
+            sessionID: sessionID,
+            role: role,
+            text: message.text,
+            timestamp: message.timestamp,
+            timestampText: stamp
+        )
+    }
+
+    private func frontmatter(
+        id: String,
+        title: String,
+        tags: [String],
+        created: Date,
+        extra: [(String, String)]
+    ) -> String {
+        let stamp = Self.formatDate(created) ?? ""
+        var lines = ["---", "id: \(Self.yaml(id))", "title: \(Self.yaml(title))"]
+        if tags.isEmpty {
+            lines.append("tags: []")
+        } else {
+            lines.append("tags:")
+            lines.append(contentsOf: tags.map { "  - \(Self.yaml($0))" })
+        }
+        lines.append("created: \(Self.yaml(stamp))")
+        lines.append(contentsOf: extra.map { "\($0.0): \(Self.yaml($0.1))" })
+        lines.append("---")
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    private func slug(_ title: String) -> String {
+        var output = ""
+        for scalar in title.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || scalar.properties.isIdeographic {
+                output.unicodeScalars.append(scalar)
+            } else if output.last != "-" {
+                output.append("-")
+            }
+        }
+        output = output.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if output.isEmpty { output = "note" }
+        if output.count > 24 { output = String(output.prefix(24)) }
+        return output
+    }
+
+    private static let absentFingerprint = "absent"
+
+    private static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func pinnedRange(_ data: Data) throws -> Range<Data.Index> {
+        let starts = ranges(of: Data(pinnedStart.utf8), in: data)
+        let ends = ranges(of: Data(pinnedEnd.utf8), in: data)
+        guard starts.count == 1, ends.count == 1, starts[0].lowerBound < ends[0].lowerBound else {
+            throw MemoryStoreError.pinnedBlockInvalid
+        }
+        return starts[0].lowerBound..<ends[0].upperBound
+    }
+
+    private static func summaryRange(_ data: Data) throws -> Range<Data.Index> {
+        let pinned = try pinnedRange(data)
+        let starts = ranges(of: Data(summaryStart.utf8), in: data)
+        let ends = ranges(of: Data(summaryEnd.utf8), in: data)
+        guard starts.count == 1, ends.count == 1,
+              starts[0].lowerBound >= pinned.upperBound,
+              starts[0].upperBound <= ends[0].lowerBound else {
+            throw MemoryStoreError.pinnedBlockInvalid
+        }
+        return starts[0].lowerBound..<ends[0].upperBound
+    }
+
+    private static func summaryRegion(_ data: Data) throws -> Data {
+        Data(data[try summaryRange(data)])
+    }
+
+    private static func summaryInnerText(_ data: Data) throws -> String {
+        let range = try summaryRange(data)
+        let start = Data(summaryStart.utf8).count
+        let end = Data(summaryEnd.utf8).count
+        guard range.count >= start + end else { throw MemoryStoreError.pinnedBlockInvalid }
+        var inner = Data(data[range].dropFirst(start).dropLast(end))
+        if inner.first == 0x0A { inner.removeFirst() }
+        if inner.last == 0x0A { inner.removeLast() }
+        guard let text = String(data: inner, encoding: .utf8) else { throw MemoryStoreError.invalidText }
+        return text
+    }
+
+    private static func skeleton(_ data: Data) throws -> Data {
+        let pinned = try pinnedRange(data)
+        let summary = try summaryRange(data)
+        let pieces = [(pinned, Data("PIN".utf8)), (summary, Data("SUM".utf8))]
+            .sorted { $0.0.lowerBound < $1.0.lowerBound }
+        var result = Data()
+        var cursor = data.startIndex
+        for (range, token) in pieces {
+            guard range.lowerBound >= cursor else { throw MemoryStoreError.pinnedBlockInvalid }
+            result.append(data[cursor..<range.lowerBound])
+            result.append(token)
+            cursor = range.upperBound
+        }
+        result.append(data[cursor...])
+        return result
+    }
+
+    private static func pinnedSkeleton(_ data: Data) throws -> Data {
+        let pinned = try pinnedRange(data)
+        var result = Data(data[..<pinned.lowerBound])
+        result.append(Data("PIN".utf8))
+        result.append(data[pinned.upperBound...])
+        return result
+    }
+
+    /// 首次生成摘要时多出来的那一块，连同前面补上的换行一起拿掉。
+    private static func removeFirstSummary(_ current: Data) throws -> Data {
+        let summary = try summaryRange(current)
+        var cut = summary.lowerBound
+        if cut > current.startIndex, current[current.index(before: cut)] == 0x0A {
+            cut = current.index(before: cut)
+        }
+        var result = Data(current[..<cut])
+        result.append(current[summary.upperBound...])
+        return result
+    }
+
+    private static func spliceSummary(_ original: Data, summary: String) throws -> Data {
+        let starts = ranges(of: Data(pinnedStart.utf8), in: original)
+        let ends = ranges(of: Data(pinnedEnd.utf8), in: original)
+        guard starts.count == 1, ends.count == 1, starts[0].lowerBound < ends[0].lowerBound else {
+            throw MemoryStoreError.pinnedBlockInvalid
+        }
+        let pinned = starts[0].lowerBound..<ends[0].upperBound
+        let pinnedBytes = Data(original[pinned])
+        let summaryStarts = ranges(of: Data(summaryStart.utf8), in: original)
+        let summaryEnds = ranges(of: Data(summaryEnd.utf8), in: original)
+        var result = Data()
+        if summaryStarts.count == 1,
+           summaryEnds.count == 1,
+           summaryStarts[0].lowerBound >= pinned.upperBound,
+           summaryStarts[0].upperBound <= summaryEnds[0].lowerBound {
+            result.append(original[..<summaryStarts[0].lowerBound])
+            result.append(summaryBlock(summary))
+            result.append(original[summaryEnds[0].upperBound...])
+        } else if summaryStarts.isEmpty && summaryEnds.isEmpty {
+            result.append(original)
+            result.append(Data("\n".utf8))
+            result.append(summaryBlock(summary))
+        } else {
+            throw MemoryStoreError.pinnedBlockInvalid
+        }
+        guard result.count >= pinned.upperBound, Data(result[pinned]) == pinnedBytes else {
+            throw MemoryStoreError.pinnedBlockInvalid
+        }
+        return result
+    }
+
+    private static func summaryBlock(_ summary: String) -> Data {
+        var data = Data(summaryStart.utf8)
+        data.append(Data("\n".utf8))
+        data.append(Data(summary.utf8))
+        data.append(Data("\n".utf8))
+        data.append(Data(summaryEnd.utf8))
+        return data
+    }
+
+    private static func ranges(of needle: Data, in data: Data) -> [Range<Data.Index>] {
+        var found: [Range<Data.Index>] = []
+        var search = data.startIndex..<data.endIndex
+        while let range = data.range(of: needle, in: search) {
+            found.append(range)
+            if range.upperBound >= data.endIndex { break }
+            search = range.upperBound..<data.endIndex
+        }
+        return found
+    }
+
+    private static func nodeIsSymlink(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return info.st_mode & S_IFMT == S_IFLNK
+    }
+
+    private static func directoriesAreIsolated(_ memory: URL, _ runtime: URL) -> Bool {
+        let left = memory.standardizedFileURL.path
+        let right = runtime.standardizedFileURL.path
+        if left == right { return false }
+        if right.hasPrefix(left + "/") || left.hasPrefix(right + "/") { return false }
+        return true
+    }
+
+    /// 文件被删掉后，系统事件仍可能带 `/private` 前缀，而存在时标准化会回到创建时的路径。先标准化还在的父目录，再拼回文件名。
+    private static func existingParentForm(of url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent()
+        guard parent.path != standardized.path, FileManager.default.fileExists(atPath: parent.path) else {
+            return standardized
+        }
+        return parent.standardizedFileURL.appendingPathComponent(standardized.lastPathComponent)
+    }
+
+    private static func shouldIgnore(_ url: URL) -> Bool {
+        shouldIgnoreName(url.lastPathComponent)
+    }
+
+    private static func shouldIgnoreName(_ name: String) -> Bool {
+        if name.hasPrefix(".") { return true }
+        if name.contains(".sb-") { return true }
+        if name.hasSuffix("~") || name.hasSuffix(".tmp") || name.hasSuffix(".swp") || name.hasSuffix(".part") {
+            return true
+        }
+        return false
+    }
+
+    private static func safeComponent(_ part: String) -> Bool {
+        !part.isEmpty && part != "." && part != ".." && !part.contains("\0") && !part.contains("\\")
+    }
+
+    private static func safeMessageID(_ id: String) -> Bool {
+        !id.isEmpty && id.count < 200 && !id.contains("/") && !id.contains("#") && !id.contains("\n") && !id.contains("\0")
+    }
+
+    private static func isValidSessionName(_ relative: String) -> Bool {
+        guard relative.hasPrefix("sessions/"), relative.hasSuffix(".jsonl") else { return false }
+        let day = relative.dropFirst("sessions/".count).dropLast(".jsonl".count)
+        guard day.count == 10 else { return false }
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: String(day)) else { return false }
+        return MemoryRanking.isUsable(date) && formatter.string(from: date) == String(day)
+    }
+
+    private static func kind(for relative: String) -> MemoryKind {
+        if relative.hasPrefix("notes/") { return .note }
+        if relative.hasPrefix("journal/") { return .journal }
+        if relative.hasPrefix("sessions/") { return .sessionTurn }
+        return .memory
+    }
+
+    private static func formatDate(_ date: Date) -> String? {
+        guard MemoryRanking.isUsable(date) else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
+    private static func parseDate(_ text: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: text), MemoryRanking.isUsable(date) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        if let date = formatter.date(from: text), MemoryRanking.isUsable(date) { return date }
+        return nil
+    }
+
+    private static func yaml(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private static func unquote(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") else { return trimmed }
+        let inner = trimmed.dropFirst().dropLast()
+        return inner.replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+    }
+
+    private static func parse(_ text: String) -> ParsedNote {
+        guard text.hasPrefix("---\n"), let end = text.dropFirst(4).range(of: "\n---\n") else {
+            return ParsedNote(title: "", tags: [], body: text, created: nil)
+        }
+        let header = String(text.dropFirst(4)[..<end.lowerBound])
+        let bodyStart = text.index(end.upperBound, offsetBy: 0)
+        // end is in the dropped substring; recompute on the original.
+        let headerAndOpen = "---\n" + header + "\n---\n"
+        let body = String(text.dropFirst(headerAndOpen.count))
+        _ = bodyStart
+        var title = ""
+        var tags: [String] = []
+        var created: Date?
+        var collectingTags = false
+        for rawLine in header.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if collectingTags {
+                if line.hasPrefix("  - ") {
+                    tags.append(unquote(String(line.dropFirst(4))))
+                    continue
+                }
+                collectingTags = false
+            }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if key == "tags", value.isEmpty {
+                collectingTags = true
+                continue
+            }
+            switch key {
+            case "title":
+                title = unquote(value)
+            case "created":
+                created = parseDate(unquote(value))
+            default:
+                break
+            }
+        }
+        return ParsedNote(title: title, tags: tags, body: body, created: created)
+    }
+
+    private static func parseLines(_ data: Data) -> [StoredLine] {
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        var lines: [StoredLine] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = String(raw).data(using: .utf8),
+                  let record = try? JSONDecoder().decode(SessionLine.self, from: data),
+                  safeMessageID(record.messageID),
+                  safeMessageID(record.sessionID),
+                  let date = parseDate(record.timestamp) else {
+                continue
+            }
+            lines.append(
+                StoredLine(
+                    messageID: record.messageID,
+                    sessionID: record.sessionID,
+                    role: record.role,
+                    text: record.text,
+                    timestamp: date,
+                    timestampText: record.timestamp
+                )
+            )
+        }
+        return lines
+    }
+
+    private static func rawLines(_ data: Data) -> [Data] {
+        var lines: [Data] = []
+        var current = Data()
+        for byte in data {
+            current.append(byte)
+            if byte == 0x0A {
+                lines.append(current)
+                current = Data()
+            }
+        }
+        if !current.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    private static func rawSessionFields(_ line: Data) -> (messageID: String, sessionID: String, role: String)? {
+        var body = line
+        while let last = body.last, last == 0x0A || last == 0x0D { body.removeLast() }
+        guard let record = try? JSONDecoder().decode(SessionLine.self, from: body),
+              safeMessageID(record.messageID),
+              safeMessageID(record.sessionID) else {
+            return nil
+        }
+        return (record.messageID, record.sessionID, record.role)
+    }
+
+    private static func shortID() -> String {
+        String(UUID().uuidString.prefix(8)).lowercased()
+    }
+}
+
+private struct WriteFingerprint {
+    var hash: String
+    var until: Date
+}
+
+private final class AnchoredRoot {
+    let fd: Int32
+
+    init(url: URL) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 { throw MemoryStoreError.pathEscape }
+        self.fd = fd
+    }
+
+    deinit {
+        Darwin.close(fd)
+    }
+}
+
+private enum AnchoredFiles {
+    static func read(rootFD: Int32, relative: String) throws -> Data {
+        let fd = try open(rootFD: rootFD, relative: relative, directory: false)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        return try handle.readToEnd() ?? Data()
+    }
+
+    static func nodeExists(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) != nil
+    }
+
+    static func regularExists(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFREG
+    }
+
+    static func isSymlink(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFLNK
+    }
+
+    static func isDirectory(rootFD: Int32, relative: String) -> Bool {
+        nodeKind(rootFD: rootFD, relative: relative) == S_IFDIR
+    }
+
+    static func childNames(rootFD: Int32, relative: String) throws -> [String] {
+        let fd: Int32
+        if relative.isEmpty {
+            fd = Darwin.dup(rootFD)
+            if fd < 0 { throw MemoryStoreError.pathEscape }
+        } else {
+            fd = try open(rootFD: rootFD, relative: relative, directory: true)
+        }
+        if lseek(fd, 0, SEEK_SET) < 0 {
+            Darwin.close(fd)
+            throw MemoryStoreError.pathEscape
+        }
+        guard let dir = fdopendir(fd) else {
+            Darwin.close(fd)
+            throw MemoryStoreError.pathEscape
+        }
+        defer { closedir(dir) }
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = entryName(entry)
+            if name.isEmpty || name == "." || name == ".." { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func entryName(_ entry: UnsafeMutablePointer<dirent>) -> String {
+        var name = entry.pointee.d_name
+        let size = MemoryLayout.size(ofValue: name)
+        return withUnsafePointer(to: &name) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: size) {
+                String(cString: $0)
+            }
+        }
+    }
+
+    private static func nodeKind(rootFD: Int32, relative: String) -> mode_t? {
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty, parts.allSatisfy(safe) else { return nil }
+        var fd = Darwin.dup(rootFD)
+        if fd < 0 { return nil }
+        for (index, part) in parts.enumerated() {
+            var info = stat()
+            let found = part.withCString { fstatat(fd, $0, &info, AT_SYMLINK_NOFOLLOW) }
+            if found != 0 {
+                Darwin.close(fd)
+                return nil
+            }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFLNK || index == parts.count - 1 {
+                Darwin.close(fd)
+                return kind
+            }
+            let next = part.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+            if next < 0 {
+                Darwin.close(fd)
+                return nil
+            }
+            Darwin.close(fd)
+            fd = next
+        }
+        Darwin.close(fd)
+        return nil
+    }
+
+    private static func open(rootFD: Int32, relative: String, directory: Bool) throws -> Int32 {
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty, parts.allSatisfy(safe) else { throw MemoryStoreError.pathEscape }
+        var fd = Darwin.dup(rootFD)
+        if fd < 0 { throw MemoryStoreError.pathEscape }
+        for (index, part) in parts.enumerated() {
+            let last = index == parts.count - 1
+            var flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+            if !last || directory { flags |= O_DIRECTORY }
+            let next = part.withCString { openat(fd, $0, flags) }
+            if next < 0 {
+                Darwin.close(fd)
+                throw MemoryStoreError.pathEscape
+            }
+            Darwin.close(fd)
+            fd = next
+        }
+        return fd
+    }
+
+    private static func safe(_ part: String) -> Bool {
+        !part.isEmpty && part != "." && part != ".." && !part.contains("\0") && !part.contains("\\")
+    }
+}
+
+private struct ParsedNote {
+    var title: String
+    var tags: [String]
+    var body: String
+    var created: Date?
+}
+
+private struct StoredLine {
+    var messageID: String
+    var sessionID: String
+    var role: String
+    var text: String
+    var timestamp: Date
+    var timestampText: String
+}
+
+private struct SessionLine: Codable {
+    var messageID: String
+    var sessionID: String
+    var role: String
+    var text: String
+    var timestamp: String
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case sessionID = "session_id"
+        case role
+        case text
+        case timestamp
+    }
+}
+
+private struct SessionState: Codable {
+    var sessionID: String
+    var lastActivity: String
+}

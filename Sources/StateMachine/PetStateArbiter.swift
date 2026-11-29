@@ -58,7 +58,8 @@ struct PetStateArbiter {
     private var pauseStart: TimeInterval?
     private var pausedDuration: TimeInterval = 0
     private var ai: Interaction?
-    private var retiredAI: [UUID] = []
+    // Late phase events can arrive at any time during this arbiter's lifetime.
+    private var retiredAI: Set<UUID> = []
     private var activity: PetState?
     private var activityDeadline: TimeInterval?
     private var idle: PetIdleBehavior = .breathing
@@ -110,7 +111,7 @@ struct PetStateArbiter {
             return
         case .aiPhaseChanged(let id, let phase):
             guard !retiredAI.contains(id) else { return }
-            if let old = ai?.id, old != id { retire(old) }
+            if let old = ai?.id, old != id { retiredAI.insert(old) }
             ai = Interaction(id: id, phase: phase, interrupted: ai?.interrupted ?? baseState)
             updateClock()
             return
@@ -118,7 +119,7 @@ struct PetStateArbiter {
             guard let interaction = ai, interaction.id == id else { return }
             restore(interaction.interrupted)
             ai = nil
-            retire(id)
+            retiredAI.insert(id)
             updateClock()
             return
         case .contextChanged(let signal):
@@ -227,11 +228,6 @@ struct PetStateArbiter {
         case .idle(let behavior): idle = behavior
         case .hidden, .ai: break
         }
-    }
-
-    private mutating func retire(_ id: UUID) {
-        retiredAI.append(id)
-        if retiredAI.count > 32 { retiredAI.removeFirst() }
     }
 
     private mutating func beginPeek(_ edge: PetScreenEdge) {

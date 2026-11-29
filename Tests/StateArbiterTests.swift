@@ -56,6 +56,30 @@ final class StateArbiterTests: XCTestCase {
         XCTAssertEqual(arbiter.state, .sideHide(.left))
     }
 
+    func testFirstAIInteractionCannotResumeAfterFortyCompletedInteractions() {
+        var arbiter = PetStateArbiter(now: { 0 }, random: { 0.25 })
+        let firstID = UUID()
+        let interactions = [firstID] + (1..<40).map { _ in UUID() }
+        let idle = arbiter.state
+        for id in interactions {
+            arbiter.handle(.aiPhaseChanged(interactionID: id, phase: .thinking))
+            XCTAssertEqual(arbiter.state, .ai(.thinking))
+            arbiter.handle(.aiInteractionEnded(interactionID: id))
+        }
+
+        arbiter.handle(.aiPhaseChanged(interactionID: firstID, phase: .speaking))
+        XCTAssertEqual(arbiter.state, idle)
+        arbiter.handle(.tapped)
+        XCTAssertEqual(arbiter.state, .reaction(.wave))
+        arbiter.handle(.dragBegan)
+        XCTAssertEqual(arbiter.state, .dragging)
+        let point = CGPoint(x: 90, y: 120)
+        arbiter.handle(.dragged(screenLocation: point))
+        XCTAssertEqual(arbiter.dragLocation, point)
+        arbiter.handle(.dragEnded(screenLocation: point))
+        XCTAssertEqual(arbiter.state, .reaction(.landed))
+    }
+
     func testRecoverPositionWhileFocusHiddenClearsUnderlyingDockState() {
         var arbiter = PetStateArbiter(now: { 0 }, random: { 0.5 })
         arbiter.handle(.sideHide(edge: .right))

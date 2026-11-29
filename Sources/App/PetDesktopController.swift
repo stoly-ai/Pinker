@@ -36,6 +36,8 @@ final class PetDesktopController {
     @ObservationIgnored private var builtIn: PetPack?
     @ObservationIgnored private var wakeTask: Task<Void, Never>?
     @ObservationIgnored private var walkTask: Task<Void, Never>?
+    @ObservationIgnored private var travelGeneration = 0
+    @ObservationIgnored private var summonWaveCount = 0
     @ObservationIgnored private var renderedState: PetState?
     @ObservationIgnored private var desktopOrigin: CGPoint?
     @ObservationIgnored private var dragOffset: CGPoint?
@@ -293,6 +295,8 @@ final class PetDesktopController {
     }
 
     var isSummoning: Bool { summonTarget != nil }
+    var heldPoseNameForTests: String? { heldPose?.name }
+    var summonWaveCountForTests: Int { summonWaveCount }
 
     func noteFailure() {
         panicUntil = Date().addingTimeInterval(3)
@@ -312,6 +316,7 @@ final class PetDesktopController {
         summonBounds = bounds
         panicUntil = nil
         heldPose = nil
+        summonWaveCount = 0
         let originX = desktopOrigin?.x ?? overlay?.frame.minX ?? target.x
         startTravel(right: target.x >= originX, running: true, target: target)
         synchronize(force: true)
@@ -497,27 +502,37 @@ final class PetDesktopController {
     }
 
     private func startTravel(right: Bool, running: Bool, target: CGPoint? = nil) {
+        travelGeneration += 1
+        let token = travelGeneration
         walkTask?.cancel()
         walkTask = nil
         guard !reduceMotion else {
             if let target {
                 desktopOrigin = target
                 overlay?.setFrameOrigin(target)
-                finishSummon(arrivedAt: target)
+                finishSummon(arrivedAt: target, generation: token)
             }
             return
         }
         walkTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.travelGeneration == token {
+                    self.walkTask = nil
+                }
+            }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(33)) }
                 catch { return }
-                guard let self, self.advanceTravel(right: right, running: running, target: target) else { return }
+                guard let self, self.travelGeneration == token, !Task.isCancelled else { return }
+                guard self.advanceTravel(right: right, running: running, target: target, generation: token)
+                else { return }
             }
         }
     }
 
-    private func advanceTravel(right: Bool, running: Bool, target: CGPoint?) -> Bool {
-        guard let origin = desktopOrigin, let bounds = screenForDesktop()?.visibleFrame,
+    private func advanceTravel(right: Bool, running: Bool, target: CGPoint?, generation: Int) -> Bool {
+        guard travelGeneration == generation,
+              let origin = desktopOrigin, let bounds = screenForDesktop()?.visibleFrame,
               let overlay else { return false }
         if let target {
             guard summonTarget == target else { return false }
@@ -528,7 +543,7 @@ final class PetDesktopController {
                 desktopOrigin = dest
                 overlay.setFrameOrigin(dest)
                 persistPosition()
-                finishSummon(arrivedAt: target)
+                finishSummon(arrivedAt: target, generation: generation)
                 return false
             }
             let step: CGFloat = 8
@@ -546,17 +561,19 @@ final class PetDesktopController {
         return true
     }
 
-    private func finishSummon(arrivedAt target: CGPoint) {
-        guard summonTarget == target else { return }
+    private func finishSummon(arrivedAt target: CGPoint, generation: Int) {
+        guard travelGeneration == generation, summonTarget == target else { return }
         summonTarget = nil
         summonBounds = nil
         walkTask = nil
+        summonWaveCount += 1
         heldPose = (resolvedPose("waving"), Date().addingTimeInterval(3))
         persistPosition()
         synchronize(force: true)
     }
 
     private func cancelTravel(includingSummon: Bool) {
+        travelGeneration += 1
         walkTask?.cancel()
         walkTask = nil
         if includingSummon {

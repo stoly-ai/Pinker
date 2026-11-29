@@ -328,16 +328,25 @@ enum PetPackLoader {
         guard (0...1).contains(baseline) else { throw Error.invalidManifest("baselineRatio") }
 
         guard states["idle"] != nil else { throw Error.missingIdle }
-        var loose: [CGImage] = []
-        var stateClips: [String: PetClip] = [:]
+        var declaredFrames = 0
         for stateName in states.keys.sorted() {
             guard stateName.range(of: "^[a-z0-9_-]{1,64}$", options: .regularExpression) != nil,
-                  let state = states[stateName] else {
+                  let state = states[stateName],
+                  (1...maximumFramesPerState).contains(state.frames), (1...60).contains(state.fps) else {
                 throw Error.invalidFrames(stateName)
             }
-            guard (1...maximumFramesPerState).contains(state.frames), (1...60).contains(state.fps) else {
-                throw Error.invalidFrames(stateName)
+            declaredFrames += state.frames
+            guard declaredFrames <= maximumSequenceFrames else { throw Error.tooLarge(stateName) }
+            if let expectedSize {
+                let estimated = declaredFrames * expectedSize.width * expectedSize.height
+                guard estimated <= maximumSequencePixels else { throw Error.tooLarge(stateName) }
             }
+        }
+        var loose: [CGImage] = []
+        var decodedPixels = 0
+        var stateClips: [String: PetClip] = [:]
+        for stateName in states.keys.sorted() {
+            let state = states[stateName]!
             let digits = max(2, String(state.frames).count)
             var indices: [Int] = []
             for number in 1...state.frames {
@@ -349,9 +358,10 @@ enum PetPackLoader {
                 if let first = loose.first, decoded.width != first.width || decoded.height != first.height {
                     throw Error.invalidFrames(stateName)
                 }
+                decodedPixels += decoded.width * decoded.height
+                guard decodedPixels <= maximumSequencePixels else { throw Error.tooLarge(stateName) }
                 indices.append(loose.count)
                 loose.append(decoded)
-                guard loose.count <= maximumSequenceFrames else { throw Error.tooLarge(stateName) }
             }
             let interval = Duration.milliseconds(1000 / state.fps)
             let clip: PetClip
@@ -363,8 +373,6 @@ enum PetPackLoader {
             }
             stateClips[stateName] = clip
         }
-        let pixels = loose.reduce(0) { $0 + $1.width * $1.height }
-        guard pixels <= maximumSequencePixels else { throw Error.tooLarge("states") }
         guard let idle = stateClips["idle"] else { throw Error.missingIdle }
         let idleFrames = idle.start + idle.loop + idle.end
         guard idleFrames.contains(where: { hasVisiblePixels(loose[$0]) }) else { throw Error.missingIdle }
@@ -454,6 +462,10 @@ enum PetPackLoader {
 
     /// Open relative to an already-open directory. O_NOFOLLOW applies to every component,
     /// so a path cannot escape even if a component is replaced while we read the pack.
+    static func readBounded(_ path: String, root: Int32, limit: Int) throws -> Data? {
+        try read(path, root: root, limit: limit, optional: true)
+    }
+
     private static func read(_ path: String, root: Int32, limit: Int, optional: Bool = false) throws -> Data? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard path.utf8.count <= 1024, !path.contains("\\"), !path.contains("\0"), !path.contains(":"),

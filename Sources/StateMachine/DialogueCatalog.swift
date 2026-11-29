@@ -42,17 +42,13 @@ struct DialogueBook: Equatable {
 }
 
 enum DialogueCatalog {
+    static let maximumBytes = 64 * 1024
+
     static func load(from directory: URL) -> DialogueBook? {
-        let file = directory.appendingPathComponent("dialogues.json")
-        let root = directory.standardizedFileURL.path
-        let path = file.standardizedFileURL.path
-        guard path == root || path.hasPrefix(root + "/") else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
-            return nil
-        }
-        if (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) != nil { return nil }
-        guard let data = try? Data(contentsOf: file), data.count <= 64 * 1024,
+        let root = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard root >= 0 else { return nil }
+        defer { close(root) }
+        guard let data = try? PetPackLoader.readBounded("dialogues.json", root: root, limit: maximumBytes),
               let raw = try? JSONDecoder().decode([String: [String]].self, from: data) else { return nil }
         var lines: [DialogueScene: [String]] = [:]
         for scene in DialogueScene.allCases {
@@ -60,6 +56,11 @@ enum DialogueCatalog {
             if !values.isEmpty { lines[scene] = values }
         }
         return lines.isEmpty ? nil : DialogueBook(lines: lines)
+    }
+
+    static func book(forImported directory: URL?) -> DialogueBook {
+        if let directory, let loaded = load(from: directory) { return loaded }
+        return .fallback
     }
 
     static func bundled(in bundle: Bundle = .main) -> DialogueBook {
@@ -77,6 +78,8 @@ enum DialogueCatalog {
 
 struct DialogueRotator: Equatable {
     private var remaining: [DialogueScene: [String]] = [:]
+
+    mutating func reset() { remaining.removeAll() }
 
     mutating func next(_ scene: DialogueScene, from book: DialogueBook,
                        random: (Int) -> Int = { upper in Int.random(in: 0..<upper) }) -> String {

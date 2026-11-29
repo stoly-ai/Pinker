@@ -80,7 +80,10 @@ final class ChatExperience {
         }
         surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
         surface.onTextInput = { [weak self] in self?.openTextInput() }
-        let companion = CompanionScheduler(desktop: desktop) { [weak self] in
+        let companion = CompanionScheduler(
+            desktop: desktop,
+            defaults: container?.defaults ?? .standard
+        ) { [weak self] in
             if let pace = self?.settingsModel?.companionPace { return pace }
             let raw = self?.container?.defaults.string(forKey: ModelPreferenceKey.companionPace) ?? ""
             return CompanionPace(rawValue: raw) ?? .quiet

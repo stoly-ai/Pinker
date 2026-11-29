@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import XCTest
 @testable import PixelPet
 
@@ -6,59 +7,108 @@ final class CompanionDirectorTests: XCTestCase {
     private let calendar = Calendar(identifier: .gregorian)
 
     func testContinuousActivityRemindsAtFortyFiveMinutesAndThreeIdleMinutesReset() {
-        var director = CompanionDirector()
+        var director = isolatedDirector()
         let start = date(hour: 10)
-        XCTAssertNil(director.tick(sample(start, idle: 0)))
-        XCTAssertNil(director.tick(sample(start.addingTimeInterval(20 * 60), idle: 0)))
-        XCTAssertNil(director.tick(sample(start.addingTimeInterval(20 * 60), idle: 180)))
-        let resumed = start.addingTimeInterval(20 * 60 + 1)
-        XCTAssertNil(director.tick(sample(resumed, idle: 0)))
-        XCTAssertNil(director.tick(sample(resumed.addingTimeInterval(44 * 60), idle: 0)))
-        XCTAssertEqual(director.tick(sample(resumed.addingTimeInterval(45 * 60), idle: 0)), .overwork)
+        XCTAssertNil(work(&director, from: start, duration: 20 * 60))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(20 * 60 + 5), idle: 180)))
+        let resumed = start.addingTimeInterval(20 * 60 + 10)
+        XCTAssertEqual(work(&director, from: resumed, duration: 45 * 60), .overwork)
         XCTAssertNil(director.tick(sample(resumed.addingTimeInterval(45 * 60 + 5), idle: 0)))
         XCTAssertEqual(DialogueScene.overwork.pose, "failed")
     }
 
     func testIdleReminderFiresOnceUntilTheUserReturnsAndSkipsVideo() {
-        var director = CompanionDirector()
+        var director = isolatedDirector()
         let start = date(hour: 15)
         XCTAssertEqual(director.tick(sample(start, idle: 6 * 60, pace: .moderate)), .idle)
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(30), idle: 7 * 60, pace: .moderate)))
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(60), idle: 20, pace: .moderate)))
         XCTAssertEqual(director.tick(sample(start.addingTimeInterval(11 * 60), idle: 6 * 60, pace: .moderate)), .idle)
-        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(22 * 60), idle: 6 * 60, activity: .video, pace: .moderate)), .appVideo)
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(22 * 60), idle: 6 * 60, activity: .video, pace: .moderate)))
+        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(22 * 60 + 20), idle: 6 * 60, activity: .video, pace: .moderate)), .appVideo)
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(23 * 60), idle: 8 * 60, activity: .video, pace: .moderate)))
         XCTAssertEqual(DialogueScene.idle.pose, "play_phone")
         XCTAssertEqual(DialogueScene.meal.pose, "eat")
     }
 
     func testMeetingFullscreenStealthAndCooldownStayQuiet() {
-        var director = CompanionDirector()
+        var director = isolatedDirector()
         let start = date(hour: 11)
         XCTAssertNil(director.tick(sample(start, idle: 6 * 60, meeting: true)))
         XCTAssertNil(director.tick(sample(start, idle: 6 * 60, fullscreen: true)))
         XCTAssertNil(director.tick(sample(start, idle: 6 * 60, hidden: true)))
         XCTAssertNil(director.tick(sample(start, idle: 0, pace: .off)))
-        XCTAssertEqual(director.tick(sample(start, idle: 30, activity: .working, pace: .moderate)), .appWorking)
+        XCTAssertNil(director.tick(sample(start, idle: 30, activity: .working, pace: .moderate)))
+        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(20), idle: 30, activity: .working, pace: .moderate)), .appWorking)
         XCTAssertNil(director.tick(sample(start.addingTimeInterval(5 * 60), idle: 30, activity: .music, pace: .moderate)))
-        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(10 * 60), idle: 30, activity: .music, pace: .moderate)), .appMusic)
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(10 * 60), idle: 30, activity: .music, pace: .moderate)))
+        XCTAssertEqual(
+            director.tick(sample(start.addingTimeInterval(10 * 60 + 40), idle: 30, activity: .music, pace: .moderate)),
+            .appMusic
+        )
     }
 
-    func testRecentTypingDefersAChattyLineButNotTheRestReminder() {
-        var director = CompanionDirector()
+    func testRecentTypingDefersAChattyLineAndKeepsDeferringWhileTyping() {
+        var director = isolatedDirector()
         let start = date(hour: 16)
         XCTAssertNil(director.tick(sample(start, idle: 1, activity: .working, pace: .moderate)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(20), idle: 1, activity: .working, pace: .moderate)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(24), idle: 1, activity: .working, pace: .moderate)))
         XCTAssertEqual(
-            director.tick(sample(start.addingTimeInterval(4), idle: 1, activity: .working, pace: .moderate)),
+            director.tick(sample(start.addingTimeInterval(28), idle: 4, activity: .working, pace: .moderate)),
             .appWorking
         )
-        var resting = CompanionDirector()
+        var resting = isolatedDirector()
         XCTAssertNil(resting.tick(sample(start, idle: 0, pace: .moderate)))
+        XCTAssertNil(work(&resting, from: start, duration: 44 * 60, pace: .moderate))
         XCTAssertEqual(resting.tick(sample(start.addingTimeInterval(45 * 60), idle: 1, pace: .moderate)), .overwork)
     }
 
+    func testOverworkPendingIsClearedAfterAThreeMinuteBreakEvenIfTheNextSampleIsActive() {
+        var director = isolatedDirector()
+        let start = date(hour: 14)
+        XCTAssertNil(director.tick(sample(start, idle: 0)))
+        XCTAssertNil(work(&director, from: start, duration: 44 * 60))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(45 * 60), idle: 0, hidden: true)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(45 * 60 + 181), idle: 181)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(45 * 60 + 185), idle: 0)))
+        let resumed = start.addingTimeInterval(45 * 60 + 185)
+        XCTAssertEqual(work(&director, from: resumed, duration: 45 * 60), .overwork)
+    }
+
+    func testRestBetweenSamplesResetsOverworkEvenWhenIdleIsAlreadyShort() {
+        var director = isolatedDirector()
+        let start = date(hour: 14)
+        XCTAssertNil(director.tick(sample(start, idle: 0)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(5), idle: 0)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(5 + 240), idle: 8)))
+        XCTAssertNil(work(&director, from: start.addingTimeInterval(5 + 245), duration: 44 * 60))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(5 + 245 + 44 * 60), idle: 0)))
+    }
+
+    func testAppCareWaitsForAStableDwell() {
+        var director = isolatedDirector()
+        let start = date(hour: 11)
+        XCTAssertNil(director.tick(sample(start, idle: 30, activity: .working, pace: .moderate)))
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(10), idle: 30, activity: .working, pace: .moderate)))
+        XCTAssertEqual(director.tick(sample(start.addingTimeInterval(20), idle: 30, activity: .working, pace: .moderate)), .appWorking)
+        XCTAssertNil(director.tick(sample(start.addingTimeInterval(21), idle: 30, activity: .video, pace: .moderate)))
+    }
+
+    func testGreetingOncePerSlotSurvivesARestartViaDefaults() {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        var first = CompanionDirector(defaults: defaults)
+        let morning = date(hour: 8, minute: 30)
+        XCTAssertEqual(first.tick(sample(morning, idle: 200, pace: .moderate)), .morning)
+        var second = CompanionDirector(defaults: defaults)
+        XCTAssertNil(second.tick(sample(morning.addingTimeInterval(60), idle: 200, pace: .moderate)))
+        XCTAssertEqual(second.tick(sample(date(hour: 8, minute: 30, day: 2), idle: 200, pace: .moderate)), .morning)
+    }
+
     func testGreetingsHappenOncePerSlotAndLinkToEat() {
-        var director = CompanionDirector()
+        var director = isolatedDirector()
         let morning = date(hour: 8, minute: 30)
         XCTAssertEqual(director.tick(sample(morning, idle: 200, pace: .moderate)), .morning)
         XCTAssertNil(director.tick(sample(morning.addingTimeInterval(40 * 60), idle: 200, pace: .moderate)))
@@ -71,7 +121,7 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertNil(director.tick(sample(date(hour: 1, minute: 10, day: 3), idle: 200, pace: .moderate)))
     }
 
-    func testDialogueRotationDoesNotRepeatUntilThePoolWrapsAndFallsBack() {
+    func testDialogueRotationDoesNotRepeatUntilThePoolWrapsAndFallsBack() throws {
         var rotator = DialogueRotator()
         let book = DialogueBook(lines: [.click: ["甲", "乙", "丙"]])
         var seen: [String] = []
@@ -80,9 +130,24 @@ final class CompanionDirectorTests: XCTestCase {
         }
         XCTAssertEqual(Set(seen), Set(["甲", "乙", "丙"]))
         XCTAssertEqual(rotator.next(.click, from: book) { _ in 0 }, seen[0])
+        rotator.reset()
+        XCTAssertEqual(rotator.next(.click, from: book) { _ in 0 }, seen[0])
         let fallback = rotator.next(.idle, from: DialogueBook(lines: [:])) { _ in 0 }
         XCTAssertFalse(fallback.isEmpty)
         XCTAssertNotEqual(fallback, "……")
+        XCTAssertEqual(DialogueBook.fallback.lines[.click]?.first, "在呢。")
+        XCTAssertNotEqual(DialogueCatalog.bundled().lines[.click]?.first, DialogueBook.fallback.lines[.click]?.first)
+        try inTemporaryDirectory { directory in
+            XCTAssertEqual(DialogueCatalog.book(forImported: directory), .fallback)
+            XCTAssertNotEqual(DialogueCatalog.book(forImported: PetPackLoader.bundledDirectory()), .fallback)
+        }
+    }
+
+    private func inTemporaryDirectory(_ work: (URL) throws -> Void) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try work(url)
     }
 
     @MainActor
@@ -98,6 +163,39 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertEqual(ChatExperience.prompt(opening: opened ?? "", typed: "我还在写"),
                        "（桌宠刚说：太晚啦。）\n用户接着说：我还在写")
         XCTAssertFalse(panel.isVisible)
+        XCTAssertNil(panel.remainingFade)
+    }
+
+    @MainActor
+    func testHoverStoresRemainingFadeAndRestoresItOnExit() throws {
+        let panel = CompanionBubblePanel()
+        panel.present("在呢。", above: CGRect(x: 20, y: 20, width: 100, height: 100),
+                      in: CGRect(x: 0, y: 0, width: 800, height: 600), seconds: 6)
+        panel.setHoveringForTests(true)
+        let held = try XCTUnwrap(panel.remainingFade)
+        XCTAssertGreaterThan(held, 5)
+        panel.setHoveringForTests(false)
+        let resumed = try XCTUnwrap(panel.remainingFade)
+        XCTAssertEqual(resumed, held, accuracy: 0.3)
+        panel.orderOut(nil)
+        XCTAssertNil(panel.remainingFade)
+    }
+
+    func testFullscreenUsesTheScreenThatContainsTheWindow() {
+        let secondary = CGRect(x: 1920, y: 0, width: 1280, height: 800)
+        XCTAssertTrue(CompanionFullscreen.covers(window: CGRect(x: 1920, y: 0, width: 1280, height: 800), screen: secondary))
+        XCTAssertFalse(CompanionFullscreen.covers(window: CGRect(x: 1920, y: 0, width: 400, height: 300), screen: secondary))
+        XCTAssertFalse(CompanionFullscreen.covers(window: CGRect(x: 0, y: 0, width: 1280, height: 800),
+                                                  screen: CGRect(x: 0, y: 0, width: 1920, height: 1080)))
+    }
+
+    func testMeetingOccupancyORsInjectedCameraAndMicrophoneChecks() {
+        let occupied = MeetingOccupancy(cameraInUse: { false }, microphoneInUse: { true })
+        XCTAssertTrue(occupied.isMeeting())
+        let quiet = MeetingOccupancy(cameraInUse: { false }, microphoneInUse: { false })
+        XCTAssertFalse(quiet.isMeeting())
+        XCTAssertFalse(MeetingHardware.bufferListIsValid(byteCount: 2, bufferCount: 1))
+        XCTAssertTrue(MeetingHardware.bufferListIsValid(byteCount: 4 + MemoryLayout<AudioBuffer>.size, bufferCount: 1))
     }
 
     private func sample(_ now: Date, idle: TimeInterval, activity: CompanionActivity = .none,
@@ -105,6 +203,26 @@ final class CompanionDirectorTests: XCTestCase {
                         meeting: Bool = false, pace: CompanionPace = .quiet) -> CompanionSample {
         CompanionSample(now: now, idleSeconds: idle, activity: activity, fullscreen: fullscreen,
                         hidden: hidden, paused: paused, meeting: meeting, pace: pace)
+    }
+
+    private func isolatedDirector() -> CompanionDirector {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defaults.removePersistentDomain(forName: domain)
+        return CompanionDirector(defaults: defaults)
+    }
+
+    @discardableResult
+    private func work(_ director: inout CompanionDirector, from start: Date, duration: TimeInterval,
+                      idle: TimeInterval = 0, pace: CompanionPace = .quiet,
+                      step: TimeInterval = 30) -> DialogueScene? {
+        var t = start
+        let end = start.addingTimeInterval(duration)
+        while true {
+            if let scene = director.tick(sample(t, idle: idle, pace: pace)) { return scene }
+            if t >= end { return nil }
+            t = min(t.addingTimeInterval(step), end)
+        }
     }
 
     private func date(hour: Int, minute: Int = 0, day: Int = 1) -> Date {

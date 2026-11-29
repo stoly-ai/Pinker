@@ -38,12 +38,15 @@ struct CompanionSample: Equatable {
 /// Decides when a local line may appear. It never reads keystrokes, only idle seconds and categories.
 struct CompanionDirector {
     private var activeSince: Date?
+    private var lastInputAt: Date?
     private var overworkReady = false
     private var idleSpoken = false
     private var lastCasual: Date?
     private var announcedActivity: CompanionActivity?
-    private var spokenSlots: Set<String> = []
+    private var activitySince: Date?
+    private var spokenSlots: Set<String>
     private var deferred: (scene: DialogueScene, until: Date)?
+    private let store: UserDefaults
 
     static let activeResetIdle: TimeInterval = 3 * 60
     static let overworkAfter: TimeInterval = 45 * 60
@@ -51,6 +54,13 @@ struct CompanionDirector {
     static let idleUpper: TimeInterval = 10 * 60
     static let typingGrace: TimeInterval = 3
     static let deferral: TimeInterval = 4
+    static let activityDwell: TimeInterval = 20
+    static let greetingKey = "PixelPet.companion.spokenSlots"
+
+    init(defaults: UserDefaults = .standard) {
+        store = defaults
+        spokenSlots = Set(defaults.stringArray(forKey: Self.greetingKey) ?? [])
+    }
 
     mutating func tick(_ sample: CompanionSample, calendar: Calendar = .current) -> DialogueScene? {
         noteActivity(sample)
@@ -61,6 +71,10 @@ struct CompanionDirector {
         }
         if let waiting = deferred {
             guard sample.now >= waiting.until else { return nil }
+            if sample.idleSeconds < Self.typingGrace {
+                deferred = (waiting.scene, sample.now.addingTimeInterval(Self.deferral))
+                return nil
+            }
             deferred = nil
             if stillWanted(waiting.scene, sample, calendar: calendar), cooldownAllows(waiting.scene, sample) {
                 commit(waiting.scene, sample, calendar: calendar)
@@ -77,8 +91,13 @@ struct CompanionDirector {
     }
 
     private mutating func noteActivity(_ sample: CompanionSample) {
-        if sample.idleSeconds >= Self.activeResetIdle {
-            activeSince = nil
+        let inputAt = sample.now.addingTimeInterval(-sample.idleSeconds)
+        if crossedRest(sample, inputAt: inputAt) {
+            overworkReady = false
+            deferred = nil
+            activeSince = sample.idleSeconds < Self.activeResetIdle
+                ? sample.now.addingTimeInterval(-sample.idleSeconds)
+                : nil
         } else if activeSince == nil {
             activeSince = sample.now.addingTimeInterval(-min(sample.idleSeconds, Self.overworkAfter))
         }
@@ -87,6 +106,19 @@ struct CompanionDirector {
             self.activeSince = sample.now
         }
         if sample.idleSeconds < 60 { idleSpoken = false }
+        if sample.activity == announcedActivity || sample.activity == .none {
+            activitySince = nil
+        } else if activitySince == nil {
+            activitySince = sample.now
+        }
+        lastInputAt = inputAt
+    }
+
+    /// Idle ≥ 3 minutes now, or a rest between the previous input and this one that the sampler missed.
+    private func crossedRest(_ sample: CompanionSample, inputAt: Date) -> Bool {
+        if sample.idleSeconds >= Self.activeResetIdle { return true }
+        guard let lastInputAt else { return false }
+        return inputAt.timeIntervalSince(lastInputAt) >= Self.activeResetIdle
     }
 
     private func choose(_ sample: CompanionSample, calendar: Calendar) -> DialogueScene? {
@@ -94,7 +126,8 @@ struct CompanionDirector {
         if let slot = timeSlot(sample.now, calendar: calendar), !spokenSlots.contains(slot.key) {
             return slot.scene
         }
-        if sample.activity != announcedActivity, let scene = sceneFor(sample.activity) {
+        if sample.activity != announcedActivity, let scene = sceneFor(sample.activity),
+           let activitySince, sample.now.timeIntervalSince(activitySince) >= Self.activityDwell {
             return scene
         }
         if !idleSpoken, sample.activity != .video,
@@ -141,7 +174,10 @@ struct CompanionDirector {
             announcedActivity = sample.activity
             lastCasual = sample.now
         case .morning, .meal, .lateNight:
-            if let slot = timeSlot(sample.now, calendar: calendar) { spokenSlots.insert(slot.key) }
+            if let slot = timeSlot(sample.now, calendar: calendar) {
+                spokenSlots.insert(slot.key)
+                store.set(Array(spokenSlots), forKey: Self.greetingKey)
+            }
             lastCasual = sample.now
         case .click, .petting:
             break

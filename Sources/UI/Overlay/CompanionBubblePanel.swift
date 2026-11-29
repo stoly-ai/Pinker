@@ -6,7 +6,9 @@ final class CompanionBubblePanel: NSPanel {
     private let label = NSTextField(wrappingLabelWithString: "")
     private var text = ""
     private var hideAt: Date?
+    private var remaining: TimeInterval = 0
     private var hovering = false
+    private var fading = false
     private var timer: Timer?
 
     init() {
@@ -42,7 +44,9 @@ final class CompanionBubblePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func present(_ text: String, above pet: CGRect, in bounds: CGRect, seconds: TimeInterval) {
+        clearState()
         self.text = text
+        remaining = seconds
         label.stringValue = text
         let width = min(280, max(140, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 260, height: 80)).width ?? 180) + 24)
         let height = min(84, max(40, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 20, height: 90)).height ?? 20) + 16)
@@ -57,16 +61,37 @@ final class CompanionBubblePanel: NSPanel {
         arm()
     }
 
+    /// Test helper: remaining fade seconds, or nil when hidden.
+    var remainingFade: TimeInterval? {
+        guard isVisible else { return nil }
+        if hovering { return remaining }
+        guard let hideAt else { return remaining }
+        return max(0, hideAt.timeIntervalSinceNow)
+    }
+
+    func setHoveringForTests(_ inside: Bool) { setHovering(inside) }
+
     private func setHovering(_ inside: Bool) {
-        hovering = inside
-        if inside { alphaValue = 1 }
+        if inside {
+            if let hideAt { remaining = max(0, hideAt.timeIntervalSinceNow) }
+            hovering = true
+            fading = false
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                animator().alphaValue = 1
+            }
+            hideAt = nil
+        } else if hovering {
+            hovering = false
+            hideAt = Date().addingTimeInterval(max(0.2, remaining))
+            arm()
+        }
     }
 
     func performClick() { activate() }
 
     private func activate() {
         let line = text
-        timer?.invalidate()
         orderOut(nil)
         onActivate?(line)
     }
@@ -79,23 +104,38 @@ final class CompanionBubblePanel: NSPanel {
     }
 
     private func tick() {
-        guard let hideAt else { return }
-        if hovering { return }
-        guard Date() >= hideAt else { return }
+        guard !hovering, let hideAt, Date() >= hideAt else { return }
+        fading = true
+        timer?.invalidate()
+        timer = nil
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.35
             animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            guard let self, !self.hovering, self.alphaValue < 0.05 else { return }
+            guard let self else { return }
+            if self.hovering {
+                self.fading = false
+                self.alphaValue = 1
+                return
+            }
             self.orderOut(nil)
         }
-        timer?.invalidate()
     }
 
     override func orderOut(_ sender: Any?) {
+        clearState()
+        super.orderOut(sender)
+    }
+
+    private func clearState() {
         timer?.invalidate()
         timer = nil
-        super.orderOut(sender)
+        hideAt = nil
+        remaining = 0
+        hovering = false
+        fading = false
+        text = ""
+        alphaValue = 1
     }
 }
 

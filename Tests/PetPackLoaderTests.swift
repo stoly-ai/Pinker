@@ -24,6 +24,25 @@ final class PetPackLoaderTests: XCTestCase {
         XCTAssertNil(DialogueCatalog.load(from: directory.deletingLastPathComponent()))
     }
 
+    func testDialogueCatalogRejectsSymlinkAndOversizeWithoutReadingTheWholeFile() throws {
+        try inTemporaryDirectory { directory in
+            let file = directory.appendingPathComponent("dialogues.json")
+            try Data(#"{"click":["你好"]}"#.utf8).write(to: file)
+            let book = try XCTUnwrap(DialogueCatalog.load(from: directory))
+            XCTAssertEqual(book.lines[.click], ["你好"])
+
+            let outside = directory.appendingPathComponent("outside.json")
+            try Data(#"{"click":["外面"]}"#.utf8).write(to: outside)
+            try FileManager.default.removeItem(at: file)
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+            XCTAssertNil(DialogueCatalog.load(from: directory))
+
+            try FileManager.default.removeItem(at: file)
+            try Data(repeating: 0x61, count: DialogueCatalog.maximumBytes + 8).write(to: file)
+            XCTAssertNil(DialogueCatalog.load(from: directory))
+        }
+    }
+
     func testNativeFillsMissingActionsUsingFallbackChainAndIdle() throws {
         try inTemporaryDirectory { directory in
             try writeNative(directory, overrides: ["fallbacks": ["work": "media", "media": "talk"]])
@@ -241,6 +260,31 @@ final class PetPackLoaderTests: XCTestCase {
             try write(["idle": ["dir": "frames/idle", "frames": 2, "fps": 8]])
             XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
                 XCTAssertEqual($0 as? PetPackLoader.Error, .missing("frames/idle/02.png"))
+            }
+
+            try json([
+                "id": "bad", "name": "Bad", "frameSize": [4096, 4096],
+                "states": [
+                    "idle": ["dir": "frames/idle", "frames": 64, "fps": 8],
+                    "walk_left": ["dir": "frames/walk", "frames": 64, "fps": 8]
+                ]
+            ], at: directory.appendingPathComponent("pet.json"))
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
+            }
+            try write([
+                "a": ["dir": "frames/a", "frames": 64, "fps": 8],
+                "b": ["dir": "frames/b", "frames": 64, "fps": 8],
+                "c": ["dir": "frames/c", "frames": 64, "fps": 8],
+                "d": ["dir": "frames/d", "frames": 64, "fps": 8],
+                "e": ["dir": "frames/e", "frames": 64, "fps": 8],
+                "f": ["dir": "frames/f", "frames": 64, "fps": 8],
+                "g": ["dir": "frames/g", "frames": 64, "fps": 8],
+                "h": ["dir": "frames/h", "frames": 64, "fps": 8],
+                "idle": ["dir": "frames/idle", "frames": 1, "fps": 8]
+            ])
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .tooLarge("idle"))
             }
 
             try png(width: 2, height: 2, at: idle.appendingPathComponent("02.png"))

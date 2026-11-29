@@ -18,7 +18,14 @@ enum MemoryRanking {
         }
     }
 
+    /// 1970 到 2100 以外的时间戳不当成真实记忆日期，衰减直接按 1，避免脏数据把排序打穿。
+    static func isUsable(_ date: Date) -> Bool {
+        let seconds = date.timeIntervalSince1970
+        return seconds.isFinite && seconds >= 0 && seconds < 4_102_444_800
+    }
+
     static func decay(kind: MemoryKind, path: String, createdAt: Date, now: Date) -> Double {
+        guard isUsable(createdAt), isUsable(now) else { return 1 }
         guard decays(kind: kind, path: path) else { return 1 }
         let ageDays = now.timeIntervalSince(createdAt) / 86_400
         let clamped = ageDays.isFinite ? max(0, ageDays) : 0
@@ -215,10 +222,231 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    func paths() throws -> [String] {
+        try queue.read { db in
+            try String.fetchAll(db, sql: "SELECT DISTINCT path FROM documents")
+        }
+    }
+
     func documentCount() throws -> Int {
         try queue.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM documents") ?? 0
         }
+    }
+
+    func lookup(id: String) throws -> StoredDocumentRef? {
+        try queue.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT id, path, kind, content_raw, invalid_at FROM documents WHERE id = ?",
+                arguments: [id]
+            ) else { return nil }
+            return StoredDocumentRef(row: row)
+        }
+    }
+
+    func setInvalidAt(id: String, date: Date?) throws {
+        try queue.write { db in
+            try db.execute(
+                sql: "UPDATE documents SET invalid_at = ? WHERE id = ?",
+                arguments: [date, id]
+            )
+        }
+    }
+
+    func removeAllDocuments() throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM documents")
+        }
+    }
+
+    func removeDocuments(path: String) throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM documents WHERE path = ?", arguments: [path])
+        }
+    }
+
+    func removeProposalsChangesAndWatermark() throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM memory_proposals")
+            try db.execute(sql: "DELETE FROM ai_change_log")
+            try db.execute(
+                sql: "DELETE FROM meta WHERE key IN (?, ?)",
+                arguments: [Self.distilledMessageKey, Self.distilledHashKey]
+            )
+        }
+    }
+
+    func distillationWatermark() throws -> MemoryDistillationWatermark? {
+        try queue.read { db in
+            let messageID = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.distilledMessageKey]
+            )
+            let hash = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.distilledHashKey]
+            )
+            guard let messageID, let hash, !messageID.isEmpty, !hash.isEmpty else { return nil }
+            return MemoryDistillationWatermark(messageID: messageID, contentHash: hash)
+        }
+    }
+
+    func setDistillationWatermark(_ watermark: MemoryDistillationWatermark?) throws {
+        try queue.write { db in
+            if let watermark {
+                try Self.setMeta(db, key: Self.distilledMessageKey, value: watermark.messageID)
+                try Self.setMeta(db, key: Self.distilledHashKey, value: watermark.contentHash)
+            } else {
+                try db.execute(
+                    sql: "DELETE FROM meta WHERE key IN (?, ?)",
+                    arguments: [Self.distilledMessageKey, Self.distilledHashKey]
+                )
+            }
+        }
+    }
+
+    func insertProposal(_ proposal: MemoryChangeProposal) throws {
+        let encoded = ProposalCoding.encode(proposal)
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO memory_proposals
+                    (id, action, target_doc_id, replacement_doc_id, reason, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    encoded.id,
+                    encoded.action,
+                    encoded.target,
+                    encoded.replacement,
+                    encoded.reason,
+                    encoded.status,
+                    encoded.createdAt,
+                ]
+            )
+        }
+    }
+
+    func proposal(id: String) throws -> MemoryChangeProposal? {
+        try queue.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM memory_proposals WHERE id = ?",
+                arguments: [id]
+            ) else { return nil }
+            return ProposalCoding.decode(row)
+        }
+    }
+
+    func listProposals(status: MemoryProposalStatus?, limit: Int) throws -> [MemoryChangeProposal] {
+        guard limit > 0 else { return [] }
+        return try queue.read { db in
+            let rows: [Row]
+            if let status {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT * FROM memory_proposals
+                    WHERE status = ?
+                    ORDER BY created_at DESC, id ASC
+                    LIMIT ?
+                    """,
+                    arguments: [status.rawValue, limit]
+                )
+            } else {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT * FROM memory_proposals
+                    ORDER BY created_at DESC, id ASC
+                    LIMIT ?
+                    """,
+                    arguments: [limit]
+                )
+            }
+            return rows.compactMap(ProposalCoding.decode)
+        }
+    }
+
+    func setProposalStatus(id: String, status: MemoryProposalStatus) throws {
+        try queue.write { db in
+            try db.execute(
+                sql: "UPDATE memory_proposals SET status = ? WHERE id = ?",
+                arguments: [status.rawValue, id]
+            )
+        }
+    }
+
+    func insertAIChange(_ change: StoredAIChange) throws {
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO ai_change_log
+                    (id, doc_id, action, snapshot_before, created_at, reverted_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    change.id,
+                    change.documentID,
+                    change.action,
+                    change.beforeMarkdown,
+                    change.createdAt,
+                    change.revertedAt,
+                ]
+            )
+        }
+    }
+
+    func aiChange(id: String) throws -> StoredAIChange? {
+        try queue.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM ai_change_log WHERE id = ?",
+                arguments: [id]
+            ) else { return nil }
+            return StoredAIChange(row: row)
+        }
+    }
+
+    func recentAIChanges(limit: Int) throws -> [StoredAIChange] {
+        guard limit > 0 else { return [] }
+        return try queue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM ai_change_log
+                ORDER BY created_at DESC, id ASC
+                LIMIT ?
+                """,
+                arguments: [limit]
+            )
+            return rows.compactMap { StoredAIChange(row: $0) }
+        }
+    }
+
+    func markAIChangeReverted(id: String, at date: Date) throws {
+        try queue.write { db in
+            try db.execute(
+                sql: "UPDATE ai_change_log SET reverted_at = ? WHERE id = ?",
+                arguments: [date, id]
+            )
+        }
+    }
+
+    private static let distilledMessageKey = "last_distilled_message_id"
+    private static let distilledHashKey = "last_distilled_hash"
+
+    private static func setMeta(_ db: Database, key: String, value: String) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            arguments: [key, value]
+        )
     }
 
     func virtualTableSQL() throws -> String {
@@ -239,6 +467,7 @@ final class MemoryIndexDB: Sendable {
         guard limit > 0, let match = ChineseTokenizer.matchExpression(for: query, scope: scope) else {
             return []
         }
+        let effectiveNow = MemoryRanking.isUsable(now) ? now : Date(timeIntervalSince1970: 0)
         return try queue.read { db in
             let rows = try Row.fetchAll(
                 db,
@@ -260,7 +489,7 @@ final class MemoryIndexDB: Sendable {
                 ORDER BY score DESC, d.id ASC
                 LIMIT ?
                 """,
-                arguments: [now.timeIntervalSince1970, match, limit]
+                arguments: [effectiveNow.timeIntervalSince1970, match, limit]
             )
             return rows.compactMap { Self.hit(from: $0, query: query) }
         }
@@ -297,6 +526,23 @@ final class MemoryIndexDB: Sendable {
         try db.create(table: "meta", ifNotExists: true) { table in
             table.primaryKey("key", .text)
             table.column("value", .text).notNull()
+        }
+        try db.create(table: "memory_proposals", ifNotExists: true) { table in
+            table.primaryKey("id", .text)
+            table.column("action", .text).notNull()
+            table.column("target_doc_id", .text).notNull()
+            table.column("replacement_doc_id", .text)
+            table.column("reason", .text).notNull()
+            table.column("status", .text).notNull()
+            table.column("created_at", .datetime).notNull()
+        }
+        try db.create(table: "ai_change_log", ifNotExists: true) { table in
+            table.primaryKey("id", .text)
+            table.column("doc_id", .text).notNull()
+            table.column("action", .text).notNull()
+            table.column("snapshot_before", .text).notNull()
+            table.column("created_at", .datetime).notNull()
+            table.column("reverted_at", .datetime)
         }
         let ftsExists = try Bool.fetchOne(
             db,
@@ -481,5 +727,136 @@ private struct DocumentRow: Codable, FetchableRecord, PersistableRecord {
             .map { ChineseTokenizer.columns(for: $0).naturalLanguageText }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
+    }
+}
+
+struct StoredDocumentRef: Equatable, Sendable {
+    var id: String
+    var path: String
+    var kind: MemoryKind
+    var content: String
+    var invalidAt: Date?
+
+    init?(row: Row) {
+        guard let id: String = row["id"],
+              let path: String = row["path"],
+              let kindRaw: String = row["kind"],
+              let kind = MemoryKind(rawValue: kindRaw),
+              let content: String = row["content_raw"] else {
+            return nil
+        }
+        self.id = id
+        self.path = path
+        self.kind = kind
+        self.content = content
+        self.invalidAt = row["invalid_at"]
+    }
+}
+
+struct StoredAIChange: Equatable, Sendable {
+    var id: String
+    var documentID: String
+    var action: String
+    var beforeMarkdown: String
+    var createdAt: Date
+    var revertedAt: Date?
+
+    init(id: String, documentID: String, action: String, beforeMarkdown: String, createdAt: Date, revertedAt: Date? = nil) {
+        self.id = id
+        self.documentID = documentID
+        self.action = action
+        self.beforeMarkdown = beforeMarkdown
+        self.createdAt = createdAt
+        self.revertedAt = revertedAt
+    }
+
+    init?(row: Row) {
+        guard let id: String = row["id"],
+              let documentID: String = row["doc_id"],
+              let action: String = row["action"],
+              let beforeMarkdown: String = row["snapshot_before"],
+              let createdAt: Date = row["created_at"] else {
+            return nil
+        }
+        self.id = id
+        self.documentID = documentID
+        self.action = action
+        self.beforeMarkdown = beforeMarkdown
+        self.createdAt = createdAt
+        self.revertedAt = row["reverted_at"]
+    }
+}
+
+private enum ProposalCoding {
+    struct Encoded {
+        var id: String
+        var action: String
+        var target: String
+        var replacement: String?
+        var reason: String
+        var status: String
+        var createdAt: Date
+    }
+
+    static func encode(_ proposal: MemoryChangeProposal) -> Encoded {
+        let action: String
+        let target: String
+        let replacement: String?
+        switch proposal.action {
+        case .delete(let targetDocumentID):
+            action = "delete"
+            target = targetDocumentID
+            replacement = nil
+        case .supersede(let targetDocumentID, let replacementDocumentID):
+            action = "supersede"
+            target = targetDocumentID
+            replacement = replacementDocumentID
+        case .merge(let targetDocumentID, let replacementDocumentID):
+            action = "merge"
+            target = targetDocumentID
+            replacement = replacementDocumentID
+        }
+        return Encoded(
+            id: proposal.id,
+            action: action,
+            target: target,
+            replacement: replacement,
+            reason: proposal.reason,
+            status: proposal.status.rawValue,
+            createdAt: proposal.createdAt
+        )
+    }
+
+    static func decode(_ row: Row) -> MemoryChangeProposal? {
+        guard let id: String = row["id"],
+              let action: String = row["action"],
+              let target: String = row["target_doc_id"],
+              let reason: String = row["reason"],
+              let statusRaw: String = row["status"],
+              let status = MemoryProposalStatus(rawValue: statusRaw),
+              let createdAt: Date = row["created_at"] else {
+            return nil
+        }
+        let replacement: String? = row["replacement_doc_id"]
+        let decoded: MemoryProposalAction
+        switch action {
+        case "delete":
+            decoded = .delete(targetDocumentID: target)
+        case "supersede":
+            guard let replacement else { return nil }
+            decoded = .supersede(targetDocumentID: target, replacementDocumentID: replacement)
+        case "merge":
+            guard let replacement else { return nil }
+            decoded = .merge(targetDocumentID: target, replacementDocumentID: replacement)
+        default:
+            return nil
+        }
+        return MemoryChangeProposal(
+            id: id,
+            action: decoded,
+            reason: reason,
+            createdAt: createdAt,
+            status: status
+        )
     }
 }

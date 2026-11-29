@@ -32,6 +32,7 @@ enum ChineseTokenizer {
     }
 
     /// 两列用 OR 合并。每一列内部的词用 AND，避免单个汉字把无关文档全部召回。
+    /// 默认检索同时查 `tags`。单列对照测试不查标签，避免把基线测成另一件事。
     static func matchExpression(for query: String, scope: ColumnScope = .dual) -> String? {
         let columns = columns(for: query)
         var parts: [String] = []
@@ -39,6 +40,9 @@ enum ChineseTokenizer {
             parts.append(clause)
         }
         if scope != .naturalLanguageOnly, let clause = clause(column: "tokenized_bigram", tokens: columns.bigrams) {
+            parts.append(clause)
+        }
+        if scope == .dual, let clause = clause(column: "tags", tokens: columns.naturalLanguage) {
             parts.append(clause)
         }
         guard !parts.isEmpty else { return nil }
@@ -49,11 +53,23 @@ enum ChineseTokenizer {
         "\"" + token.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
+    /// 过长的 MATCH 会让 FTS5 直接报错。每列最多 16 个词，拼出来的正文也不超过 360 个字符。
+    private static let maxTokensPerClause = 16
+    private static let maxClauseCharacters = 360
+
     private static func clause(column: String, tokens: [String]) -> String? {
-        let unique = uniqueTokens(tokens)
+        var unique = Array(uniqueTokens(tokens).prefix(maxTokensPerClause))
         guard !unique.isEmpty else { return nil }
-        let body = unique.map(literal).joined(separator: " AND ")
+        while unique.count > 1 && clauseBody(unique).count > maxClauseCharacters {
+            unique.removeLast()
+        }
+        let body = clauseBody(unique)
+        guard body.count <= maxClauseCharacters else { return nil }
         return "\(column) : (\(body))"
+    }
+
+    private static func clauseBody(_ tokens: [String]) -> String {
+        tokens.map(literal).joined(separator: " AND ")
     }
 
     private static func uniqueTokens(_ tokens: [String]) -> [String] {

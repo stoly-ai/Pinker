@@ -79,6 +79,26 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
             now: now
         )
         XCTAssertEqual(future, 1)
+        XCTAssertEqual(
+            MemoryRanking.decay(
+                kind: .sessionTurn,
+                path: "sessions/a.md",
+                createdAt: Date(timeIntervalSince1970: -10),
+                now: now
+            ),
+            1
+        )
+        XCTAssertEqual(
+            MemoryRanking.decay(
+                kind: .sessionTurn,
+                path: "sessions/a.md",
+                createdAt: Date(timeIntervalSince1970: 5_000_000_000),
+                now: now
+            ),
+            1
+        )
+        XCTAssertFalse(MemoryRanking.isUsable(Date(timeIntervalSince1970: -1)))
+        XCTAssertFalse(MemoryRanking.isUsable(Date(timeIntervalSince1970: 5_000_000_000)))
     }
 
     func testWeightOrderAndBm25Direction() throws {
@@ -146,7 +166,7 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
         let now = GoldenClock.now
         try insert(db, id: "doc", kind: .note, path: "notes/doc.md", content: "初始词 alphaone", at: now, tags: ["独有标签zxcv"])
         XCTAssertEqual(try db.search("alphaone", limit: 3, now: now).map(\.documentID), ["doc"])
-        XCTAssertTrue(try db.search("独有标签zxcv", limit: 3, now: now).isEmpty)
+        XCTAssertEqual(try db.search("独有标签zxcv", limit: 3, now: now).map(\.documentID), ["doc"])
 
         try db.upsert(document(id: "doc", kind: .note, path: "notes/doc.md", content: "换成 betatwo", at: now))
         XCTAssertTrue(try db.search("alphaone", limit: 3, now: now).isEmpty)
@@ -192,6 +212,27 @@ final class TokenizerAndRecallGoldenTests: XCTestCase {
         }
         XCTAssertEqual(try db.documentCount(), 1)
         XCTAssertEqual(try db.search("桌宠", limit: 1, now: GoldenClock.now).map(\.documentID), ["pet"])
+        XCTAssertNoThrow(try db.search(String(repeating: "词", count: 80), limit: 5, now: GoldenClock.now))
+        let long = (1...40).map { "token\($0)" }.joined(separator: " ")
+        let expression = try XCTUnwrap(ChineseTokenizer.matchExpression(for: long))
+        XCTAssertLessThan(expression.count, 1_200)
+        XCTAssertNoThrow(try db.search(long, limit: 5, now: Date(timeIntervalSince1970: -1)))
+    }
+
+    func testTagOnlyQueryReturnsTheDocument() throws {
+        let db = try MemoryIndexDB.inMemory()
+        try insert(
+            db,
+            id: "tagged",
+            kind: .note,
+            path: "notes/tagged.md",
+            content: "正文里没有那个标记",
+            at: GoldenClock.now,
+            tags: ["星标归档"]
+        )
+        let hits = try db.search("星标归档", limit: 3, now: GoldenClock.now)
+        XCTAssertEqual(hits.map(\.documentID), ["tagged"])
+        XCTAssertEqual(hits.first?.matchedColumns, [])
     }
 
     func testReopenRebuildsWhenTokenizerVersionIsMissingOrStale() throws {

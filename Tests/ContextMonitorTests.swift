@@ -1,0 +1,98 @@
+import Foundation
+import XCTest
+@testable import PixelPet
+
+final class ContextMonitorTests: XCTestCase {
+    func testRulesDistinguishWorkMediaAndBrowserAudioOrIdle() {
+        let rules = AppContextRules()
+        XCTAssertEqual(rules.appSignal(bundleID: "com.apple.dt.Xcode"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "org.videolan.vlc"), .watchingVideo)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.apple.Music"), .listeningToMusic)
+        for browser in ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser",
+                        "com.microsoft.edgemac", "org.mozilla.firefox"] {
+            XCTAssertTrue(rules.isSupportedBrowser(browser))
+            XCTAssertNil(rules.appSignal(bundleID: browser))
+        }
+        XCTAssertNil(rules.browserSignal(title: "YouTube", idleSeconds: 30, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 31, audioActive: false), .watchingVideo)
+        XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: true), .watchingVideo)
+        XCTAssertEqual(rules.browserSignal(title: "Spotify", idleSeconds: 0, audioActive: false), .listeningToMusic)
+        XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: true))
+    }
+
+    @MainActor
+    func testTitleIsReadOnlyForTrustedBrowserAndNeverAppearsInDefaults() throws {
+        let marker = UUID().uuidString
+        let defaultsBefore = UserDefaults.standard.dictionaryRepresentation()
+        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 51)
+        var trusted = false
+        var trustChecks = 0
+        var reads = 0
+        var signals: [PetContextSignal?] = []
+        let sources = ContextMonitor.Sources(foreground: { frontmost }, isTrusted: {
+            trustChecks += 1
+            return trusted
+        }, windowTitle: { pid in
+            reads += 1
+            XCTAssertEqual(pid, 99)
+            return "YouTube \(marker)"
+        }, idleSeconds: { 41 }, externalAudio: {
+            XCTFail("A strong idle signal does not need an audio read")
+            return false
+        })
+        let monitor = ContextMonitor(sources: sources) { signals.append($0) }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(signals, [.working])
+        XCTAssertEqual(trustChecks, 0)
+
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.Safari", pid: 99)
+        monitor.refreshForeground()
+        XCTAssertEqual(trustChecks, 1)
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(signals, [.working, nil])
+
+        trusted = true
+        monitor.refreshForeground()
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(signals, [.working, nil, .watchingVideo])
+        let before = try PropertyListSerialization.data(fromPropertyList: defaultsBefore, format: .xml, options: 0)
+        let after = try PropertyListSerialization.data(fromPropertyList: UserDefaults.standard.dictionaryRepresentation(),
+                                                       format: .xml, options: 0)
+        XCTAssertNil(before.range(of: Data(marker.utf8)))
+        XCTAssertNil(after.range(of: Data(marker.utf8)))
+        monitor.stop()
+        monitor.refreshForeground()
+        XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
+    func testSpeakingMasksAudioButPreservesOtherBrowserSignals() {
+        var title = "YouTube"
+        var audioReads = 0
+        var signals: [PetContextSignal?] = []
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.google.chrome", pid: 21) },
+            isTrusted: { true },
+            windowTitle: { _ in title },
+            idleSeconds: { 0 },
+            externalAudio: {
+                audioReads += 1
+                return true
+            }
+        )) { signals.append($0) }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(signals, [.watchingVideo])
+        XCTAssertEqual(audioReads, 1)
+
+        monitor.suppressAudio(true)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.watchingVideo, nil])
+        XCTAssertEqual(audioReads, 1)
+        title = "Spotify"
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.watchingVideo, nil, .listeningToMusic])
+        XCTAssertEqual(audioReads, 1)
+    }
+}

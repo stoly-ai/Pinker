@@ -4,11 +4,28 @@ import SwiftUI
 @main
 struct PixelPetApp: App {
     @NSApplicationDelegateAdaptor(PixelPetAppDelegate.self) private var appDelegate
-    @State private var m0Probe = M0DesktopVoiceController()
-
     var body: some Scene {
+        let desktop = appDelegate.desktop
         MenuBarExtra("PixelPet", systemImage: "pawprint") {
-            Menu("M0 实机验证") { M0DesktopVoiceMenu(probe: m0Probe) }
+            Toggle("彻底隐身 / 专注模式", isOn: Binding(
+                get: { desktop.focusHidden }, set: desktop.setFocusHidden
+            ))
+            Toggle("无痕对话模式", isOn: Binding(get: { desktop.incognito }, set: desktop.setIncognito))
+            Text("无痕对话不写入本地记忆库。使用云端模型时，消息仍会发送给模型提供商。")
+            Divider()
+            Menu("切换 / 导入宠物包") {
+                Text("当前角色  \(desktop.petName)")
+                Button("导入宠物包文件夹…") { desktop.choosePack() }
+                Button("使用默认小狐狸") { desktop.useBuiltIn() }
+                    .disabled(desktop.isUsingBuiltIn)
+                if let message = desktop.packMessage { Text(message) }
+            }
+            Button("恢复位置") { desktop.restorePosition() }
+            Toggle("开机自启", isOn: Binding(get: { desktop.loginEnabled }, set: desktop.setLoginEnabled))
+            if let message = desktop.loginMessage { Text(message) }
+            Divider()
+            Menu("M0 实机验证") { M0DesktopVoiceMenu(probe: appDelegate.m0Probe) }
+                .onAppear { desktop.refreshLogin() }
             Divider()
             Button("Quit PixelPet") {
                 NSApplication.shared.terminate(nil)
@@ -18,9 +35,15 @@ struct PixelPetApp: App {
     }
 }
 
+@MainActor
 private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
+    let desktop = PetDesktopController()
+    let m0Probe = M0DesktopVoiceController()
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        desktop.onPause = { [weak self] in self?.m0Probe.setSuspended($0) }
+        desktop.prepareLifecycle()
     }
 
     #if DEBUG
@@ -29,8 +52,10 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         activationNotifications += 1
     }
+    #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
         switch CommandLine.arguments.dropFirst().first {
         case "--m0-speech":
             Task {
@@ -40,8 +65,10 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
                 print("麦克风: \(result.microphone)")
                 NSApplication.shared.terminate(nil)
             }
+            return
         case "--m0-window":
             Task { await checkPanels() }
+            return
         case "--m0-audio":
             if #available(macOS 14.2, *) {
                 Task {
@@ -60,10 +87,14 @@ private final class PixelPetAppDelegate: NSObject, NSApplicationDelegate {
                 FileHandle.standardError.write(Data("音频进程查询需要 macOS 14.2+\n".utf8))
                 exit(EXIT_FAILURE)
             }
+            return
         default: break
         }
+        #endif
+        desktop.start()
     }
 
+    #if DEBUG
     @MainActor
     private func checkPanels() async {
         let app = NSApplication.shared

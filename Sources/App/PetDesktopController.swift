@@ -53,6 +53,11 @@ final class PetDesktopController {
     @ObservationIgnored private var holdingFidget = false
     @ObservationIgnored private var desktopIdleStarted: Date?
     @ObservationIgnored private var fidgetReleaseTask: Task<Void, Never>?
+    @ObservationIgnored private var videoSustainStartedAt: Date?
+    @ObservationIgnored private var videoSustainBreakUntil: Date?
+    @ObservationIgnored private var lastPoseActivityForSustain: CompanionActivity = .none
+    static let videoSustainDuration: TimeInterval = 10 * 60
+    static let videoSustainBreakDuration: TimeInterval = 4 * 60
     @ObservationIgnored private var panicUntil: Date?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
     @ObservationIgnored private var music = MusicRotation()
@@ -462,10 +467,43 @@ final class PetDesktopController {
         return Self.activity(signal: contextSignal, bundleID: snap.bundleID, bundleURL: snap.bundleURL)
     }
 
+    private func quietVideoCompanionEnabled() -> Bool {
+        if defaults.object(forKey: ModelPreferenceKey.quietVideoCompanion) == nil { return true }
+        return defaults.bool(forKey: ModelPreferenceKey.quietVideoCompanion)
+    }
+
+    private func sustainedVideoActivityForPose(now: Date = Date()) -> CompanionActivity {
+        guard quietVideoCompanionEnabled(), lastActivity == .video else { return lastActivity }
+        if let breakUntil = videoSustainBreakUntil {
+            if now < breakUntil { return .none }
+            videoSustainBreakUntil = nil
+            videoSustainStartedAt = now
+            return .video
+        }
+        if let started = videoSustainStartedAt,
+           now.timeIntervalSince(started) >= Self.videoSustainDuration {
+            videoSustainBreakUntil = now.addingTimeInterval(Self.videoSustainBreakDuration)
+            videoSustainStartedAt = nil
+            return .none
+        }
+        return .video
+    }
+
+    private func shouldSustainVideoLoop(now: Date = Date()) -> Bool {
+        quietVideoCompanionEnabled() && sustainedVideoActivityForPose(now: now) == .video
+    }
+
     @discardableResult
     private func adoptActivity(_ activity: CompanionActivity) -> Bool {
         let changed = activity != lastActivity
         guard changed else { return false }
+        if activity == .video {
+            videoSustainStartedAt = Date()
+            videoSustainBreakUntil = nil
+        } else {
+            videoSustainStartedAt = nil
+            videoSustainBreakUntil = nil
+        }
         if activity == .none {
             lastIdleSeconds = 0
             desktopIdleStarted = Date()
@@ -573,7 +611,9 @@ final class PetDesktopController {
         let activityChanged = adoptActivity(currentActivity())
         let next = arbiter.state
         let previous = renderedState
-        if next != previous || force || activityChanged {
+        let poseActivity = sustainedVideoActivityForPose()
+        let sustainVisualChanged = lastActivity == .video && poseActivity != lastPoseActivityForSustain
+        if next != previous || force || activityChanged || sustainVisualChanged {
             renderedState = next
             render(next, after: previous)
             monitor.suppressAudio(next == .ai(.speaking))
@@ -586,10 +626,27 @@ final class PetDesktopController {
         scheduleUpdate()
     }
 
+    private func videoSustainWakeDelay() -> TimeInterval? {
+        guard quietVideoCompanionEnabled(), lastActivity == .video else { return nil }
+        let now = Date()
+        if let breakUntil = videoSustainBreakUntil, breakUntil > now {
+            return breakUntil.timeIntervalSince(now)
+        }
+        if let started = videoSustainStartedAt {
+            let deadline = started.addingTimeInterval(Self.videoSustainDuration)
+            if deadline > now { return deadline.timeIntervalSince(now) }
+        }
+        return nil
+    }
+
     private func scheduleUpdate() {
         wakeTask?.cancel()
         wakeTask = nil
-        guard let delay = arbiter.secondsUntilUpdate, delay.isFinite else { return }
+        var delay = arbiter.secondsUntilUpdate
+        if let sustain = videoSustainWakeDelay() {
+            if delay == nil || sustain < delay! { delay = sustain }
+        }
+        guard let delay, delay.isFinite else { return }
         wakeTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(max(0.001, delay))) }
             catch { return }
@@ -661,7 +718,11 @@ final class PetDesktopController {
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
-        let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: lastActivity, now: Date())
+        let now = Date()
+        let activityForPose = sustainedVideoActivityForPose(now: now)
+        lastPoseActivityForSustain = activityForPose
+        PetClipPolicy.sustainVideoLoop = shouldSustainVideoLoop(now: now)
+        let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: activityForPose, now: now)
         lockFiniteFidget(ifNeeded: pose, state: state)
         play(pose)
         if let travel = Self.travelIntent(state: state, pose: pose, blocksTravel: blocksTravel) {
@@ -753,6 +814,7 @@ final class PetDesktopController {
     }
 
     private func clipFinished(_ name: String?) {
+        if name == "watch_tv", quietVideoCompanionEnabled() { return }
         if previewingPoseId != nil {
             previewingPoseId = nil
             previewTravel = nil

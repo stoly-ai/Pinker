@@ -77,6 +77,10 @@ final class PetPackLoaderTests: XCTestCase {
         XCTAssertEqual(PetClipPolicy.mode(for: "waving"), .once)
         XCTAssertEqual(PetClipPolicy.mode(for: "walk_left"), .untilTold)
         XCTAssertEqual(PetClipPolicy.timedLoopSeconds(for: "watch_tv"), 8)
+        PetClipPolicy.sustainVideoLoop = true
+        XCTAssertNil(PetClipPolicy.timedLoopSeconds(for: "watch_tv"))
+        XCTAssertEqual(PetClipPolicy.mode(for: "watch_tv"), .forever)
+        PetClipPolicy.sustainVideoLoop = false
         XCTAssertNil(PetClipPolicy.timedLoopSeconds(for: "waiting"))
         let game = try XCTUnwrap(pack.stateClips["play_game"])
         XCTAssertEqual(game.loop.count, 5)

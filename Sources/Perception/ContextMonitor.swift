@@ -165,18 +165,23 @@ final class ContextMonitor: NSObject {
     }
 
     private func sampleBrowser(_ foreground: Foreground) {
-        guard let title = sources.windowTitle(foreground.pid) else {
-            deliver(backgroundMusicSignal(), foreground: foreground)
-            return
+        let audioActive = !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID)
+        let isMeeting = sources.isMeeting()
+        let signal: PetContextSignal?
+        if let title = sources.windowTitle(foreground.pid) {
+            // Only the classified enum leaves this scope. The title is never retained by the monitor.
+            signal = rules.browserSignal(
+                title: title,
+                idleSeconds: sources.idleSeconds(),
+                audioActive: audioActive,
+                isMeeting: isMeeting
+            )
+        } else if !isMeeting, audioActive {
+            signal = .watchingVideo
+        } else {
+            signal = nil
         }
-        // Only the classified enum leaves this scope. The title is never retained by the monitor.
-        let browserSignal = rules.browserSignal(
-            title: title,
-            idleSeconds: sources.idleSeconds(),
-            audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID),
-            isMeeting: sources.isMeeting()
-        )
-        deliver(browserSignal ?? backgroundMusicSignal(), foreground: foreground)
+        deliver(signal ?? backgroundMusicSignal(), foreground: foreground)
     }
 
     private func backgroundMusicSignal() -> PetContextSignal? {

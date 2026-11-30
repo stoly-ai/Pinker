@@ -9,11 +9,11 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(rules.appSignal(bundleID: "org.videolan.vlc"), .watchingVideo)
         XCTAssertEqual(rules.appSignal(bundleID: "com.apple.Music"), .listeningToMusic)
         for browser in ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser",
-                        "com.microsoft.edgemac", "org.mozilla.firefox"] {
+                        "com.microsoft.edgemac", "org.mozilla.firefox", "com.citrolabs.ego.lite"] {
             XCTAssertTrue(rules.isSupportedBrowser(browser))
             XCTAssertNil(rules.appSignal(bundleID: browser))
         }
-        XCTAssertNil(rules.browserSignal(title: "YouTube", idleSeconds: 9, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 0, audioActive: false), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 10, audioActive: false), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", idleSeconds: 0, audioActive: false), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "某番剧第 1 集 - 哔哩哔哩", idleSeconds: 0, audioActive: false), .watchingVideo)
@@ -68,10 +68,7 @@ final class ContextMonitorTests: XCTestCase {
             reads += 1
             XCTAssertEqual(pid, 99)
             return "YouTube \(marker)"
-        }, idleSeconds: { 41 }, outputActiveForApp: { _, _ in
-            XCTFail("A strong idle signal does not need an audio read")
-            return false
-        }, isMeeting: { false })
+        }, idleSeconds: { 41 }, outputActiveForApp: { _, _ in false }, isMeeting: { false })
         let monitor = ContextMonitor(sources: sources) { signals.append($0) }
         monitor.start()
         defer { monitor.stop() }
@@ -121,11 +118,11 @@ final class ContextMonitorTests: XCTestCase {
 
         monitor.suppressAudio(true)
         monitor.refreshForeground()
-        XCTAssertEqual(signals, [.watchingVideo, nil])
+        XCTAssertEqual(signals, [.watchingVideo])
         XCTAssertEqual(audioReads, 1)
         title = "Spotify"
         monitor.refreshForeground()
-        XCTAssertEqual(signals, [.watchingVideo, nil, .listeningToMusic])
+        XCTAssertEqual(signals, [.watchingVideo, .listeningToMusic])
         XCTAssertEqual(audioReads, 1)
     }
 
@@ -189,6 +186,22 @@ final class ContextMonitorTests: XCTestCase {
         monitor.refreshForeground()
         XCTAssertEqual(signals, [.working, nil])
         XCTAssertNil(monitor.lastSnapshot.bundleID)
+    }
+
+    @MainActor
+    func testBrowserOutputWithoutReadableTitleSignalsVideo() {
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.citrolabs.ego.lite", pid: 77) },
+            isTrusted: { true },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in true },
+            isMeeting: { false }
+        )) { _ in }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(monitor.lastSnapshot.signal, .watchingVideo)
+        XCTAssertEqual(monitor.lastSnapshot.bundleID, "com.citrolabs.ego.lite")
     }
 
     @MainActor

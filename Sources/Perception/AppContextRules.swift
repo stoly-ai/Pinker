@@ -30,15 +30,17 @@ struct AppContextRules {
         "company.thebrowser.dia", "com.microsoft.edgemac", "org.mozilla.firefox",
         "com.brave.browser", "com.kagi.orion", "com.operasoftware.opera",
         "com.vivaldi.vivaldi", "com.duckduckgo.macos.browser",
-        "com.apple.safaritechnologypreview",
+        "com.apple.safaritechnologypreview", "com.citrolabs.ego.lite",
     ]
     var games: Set<String> = [
         "com.valvesoftware.steam", "com.epicgames.launcher", "com.riotgames.leagueoflegends",
         "com.blizzard.worldofwarcraft", "com.mojang.minecraftlauncher",
     ]
-    var videoKeywords = ["bilibili", "哔哩哔哩", "b23.tv", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
-    /// 浏览器标题命中这些词时立刻判为看视频（频道规则）；其余视频站仍保留有声 / 闲置门槛，避免 TTS 期间仅靠 “YouTube” 标题误判。
-    private let immediateBrowserVideoKeywords = ["bilibili", "哔哩哔哩", "b23.tv"]
+    var videoKeywords = ["bilibili", "哔哩哔哩", "b23.tv", "youtube", "youtu.be", "netflix", "爱奇艺", "腾讯视频", "优酷"]
+    /// 浏览器标题命中这些词时立刻判为看视频（频道规则）。
+    private let immediateBrowserVideoKeywords = [
+        "bilibili", "哔哩哔哩", "b23.tv", "youtube", "youtu.be", "netflix", "爱奇艺", "腾讯视频", "优酷",
+    ]
     var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
     var workKeywords = [
         "github", "gitlab", "figma", "notion", "飞书", "feishu", "lark",
@@ -58,7 +60,7 @@ struct AppContextRules {
     private let browserPrefixes = [
         "com.google.chrome", "org.mozilla.firefox", "com.brave.browser",
         "com.microsoft.edgemac", "company.thebrowser.", "com.operasoftware.opera",
-        "com.vivaldi.",
+        "com.vivaldi.", "com.citrolabs.ego",
     ]
     private let ownBundles: Set<String> = ["ai.stoly.pixelpet", "ai.stoly.pixelpettests"]
 
@@ -153,15 +155,15 @@ struct AppContextRules {
         }
 
         let allowVideo = !isMeeting
-        let separators = [" - ", " — ", " | ", " · "]
+        let separators = [" - ", " — ", " – ", " | ", " · "]
         if let tail = separators.compactMap({ normalized.components(separatedBy: $0).last }).min(by: { $0.count < $1.count }),
            tail != normalized {
             let tailResult = classifyTail(tail, allowVideo: allowVideo)
             if tailResult.matched {
-                if tailResult.signal == nil,
-                   let prefix = titlePrefix(beforeShortestTail: separators),
+                if let prefix = titlePrefix(beforeShortestTail: separators),
                    prefixSuggestsWork(prefix) {
-                    return .working
+                    if tailResult.signal == nil { return .working }
+                    if tailResult.signal == .watchingVideo, !audioActive() { return .working }
                 }
                 return tailResult.signal
             }

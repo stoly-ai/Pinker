@@ -2,6 +2,38 @@ import AppKit
 import ApplicationServices
 
 @MainActor
+final class AccessibilityStatus: ObservableObject {
+    static let shared = AccessibilityStatus()
+    @Published private(set) var isTrusted: Bool = AXIsProcessTrusted()
+    private var activeObserver: NSObjectProtocol?
+
+    private init() {
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
+    func refresh() {
+        isTrusted = AXIsProcessTrusted()
+    }
+
+    func requestAndOpenSettings() {
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        refresh()
+    }
+}
+
+@MainActor
 final class ContextMonitor: NSObject {
     struct Foreground {
         let bundleID: String?
@@ -21,10 +53,17 @@ final class ContextMonitor: NSObject {
                 .combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!
             )
         }
-        var externalAudio: () -> Bool = {
+        var outputActiveForApp: (_ pid: pid_t, _ bundleID: String?) -> Bool = { pid, bundleID in
             guard #available(macOS 14.2, *), let sample = try? AudioProcessProbe.snapshot() else { return false }
-            return sample.activeOutputCount > (sample.ownOutputActive ? 1 : 0)
+            if sample.activeOutputPIDs.contains(pid) { return true }
+            if let id = bundleID?.lowercased(), sample.activeOutputBundleIDs.contains(id) { return true }
+            return false
         }
+        var activeOutputBundleIDs: () -> Set<String> = {
+            guard #available(macOS 14.2, *), let sample = try? AudioProcessProbe.snapshot() else { return [] }
+            return sample.activeOutputBundleIDs
+        }
+        var isMeeting: () -> Bool = { MeetingOccupancy.live.isMeeting() }
     }
 
     private let rules: AppContextRules
@@ -50,6 +89,14 @@ final class ContextMonitor: NSObject {
             object: nil
         )
         refreshForeground()
+        browserSampling = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) }
+                catch { return }
+                guard let self, self.running else { return }
+                self.refreshForeground()
+            }
+        }
     }
 
     func stop() {
@@ -61,37 +108,24 @@ final class ContextMonitor: NSObject {
     }
 
     func suppressAudio(_ suppressed: Bool) {
+        guard audioSuppressed != suppressed else { return }
         audioSuppressed = suppressed
+        refreshForeground()
     }
 
     func refreshForeground() {
         guard running else { return }
-        browserSampling?.cancel()
-        browserSampling = nil
         let frontmost = sources.foreground()
         guard let foreground = frontmost, rules.isSupportedBrowser(foreground.bundleID) else {
-            deliver(rules.appSignal(bundleID: frontmost?.bundleID))
+            let signal = rules.appSignal(bundleID: frontmost?.bundleID) ?? backgroundMusicSignal()
+            deliver(signal)
             return
         }
         guard sources.isTrusted() else {
-            deliver(nil)
+            deliver(backgroundMusicSignal())
             return
         }
         sampleBrowser(foreground)
-        let browserPID = foreground.pid
-        browserSampling = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3)) }
-                catch { return }
-                guard let self, self.running, let current = self.sources.foreground(),
-                      current.pid == browserPID, self.rules.isSupportedBrowser(current.bundleID) else { return }
-                guard self.sources.isTrusted() else {
-                    self.deliver(nil)
-                    return
-                }
-                self.sampleBrowser(current)
-            }
-        }
     }
 
     @objc nonisolated private func frontmostDidChange(_ notification: Notification) {
@@ -100,12 +134,23 @@ final class ContextMonitor: NSObject {
 
     private func sampleBrowser(_ foreground: Foreground) {
         guard let title = sources.windowTitle(foreground.pid) else {
-            deliver(nil)
+            deliver(backgroundMusicSignal())
             return
         }
         // Only the classified enum leaves this scope. The title is never retained by the monitor.
-        deliver(rules.browserSignal(title: title, idleSeconds: sources.idleSeconds(),
-                                    audioActive: !audioSuppressed && sources.externalAudio()))
+        let browserSignal = rules.browserSignal(
+            title: title,
+            idleSeconds: sources.idleSeconds(),
+            audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID),
+            isMeeting: sources.isMeeting()
+        )
+        deliver(browserSignal ?? backgroundMusicSignal())
+    }
+
+    private func backgroundMusicSignal() -> PetContextSignal? {
+        guard !audioSuppressed else { return nil }
+        let activeBundles = sources.activeOutputBundleIDs()
+        return activeBundles.contains(where: { rules.music.contains($0.lowercased()) }) ? .listeningToMusic : nil
     }
 
     private func deliver(_ signal: PetContextSignal?) {

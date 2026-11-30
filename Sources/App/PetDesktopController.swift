@@ -217,7 +217,7 @@ final class PetDesktopController {
         }
         let wasDragging = arbiter.state == .dragging
         let displayRevision = arbiter.displayRevision
-        let videoWasActive = contextSignal == .watchingVideo
+        let videoWasActive = stableContextSignal == .watchingVideo
         if case .contextChanged(let signal) = event { contextSignal = signal }
         arbiter.handle(event)
         guard started else { return }
@@ -248,7 +248,7 @@ final class PetDesktopController {
             finishInterruptedDrag = false
             arbiter.handle(.dragEnded(screenLocation: arbiter.dragLocation ?? .zero))
         }
-        let walkAvailabilityChanged = videoWasActive != (contextSignal == .watchingVideo)
+        let walkAvailabilityChanged = videoWasActive != (stableContextSignal == .watchingVideo)
         synchronize(force: displayRevision != arbiter.displayRevision || walkAvailabilityChanged)
     }
 
@@ -270,16 +270,21 @@ final class PetDesktopController {
 
     var activePackDirectory: URL? { packDirectory }
 
+    private var stableContextSignal: PetContextSignal? {
+        if case .context(let signal) = arbiter.state { return signal }
+        return nil
+    }
+
     func companionSampleFlags() -> (hidden: Bool, paused: Bool, activity: CompanionActivity) {
         let app = NSWorkspace.shared.frontmostApplication
-        let activity = Self.activity(signal: contextSignal, bundleID: app?.bundleIdentifier, bundleURL: app?.bundleURL)
+        let activity = Self.activity(signal: stableContextSignal, bundleID: app?.bundleIdentifier, bundleURL: app?.bundleURL)
         return (focusHidden, arbiter.state == .hidden, activity)
     }
 
     func noteAmbient(idleSeconds: TimeInterval, activity: CompanionActivity) {
         lastIdleSeconds = idleSeconds
         lastActivity = activity
-        let listening = activity == .music || contextSignal == .listeningToMusic
+        let listening = activity == .music || stableContextSignal == .listeningToMusic
         switch music.setListening(listening, now: musicClock()) {
         case .entered:
             poseDirector.resetMusic()
@@ -461,9 +466,9 @@ final class PetDesktopController {
         let pose = poseDirector.pose(state: state, idleSeconds: lastIdleSeconds, activity: lastActivity, now: Date())
         play(pose)
         switch state {
-        case .idle(.walking(let right)) where contextSignal != .watchingVideo:
+        case .idle(.walking(let right)) where stableContextSignal != .watchingVideo:
             startTravel(right: right, running: false)
-        case .idle(.running(let right)) where contextSignal != .watchingVideo:
+        case .idle(.running(let right)) where stableContextSignal != .watchingVideo:
             startTravel(right: right, running: true)
         default: break
         }

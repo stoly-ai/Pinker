@@ -26,6 +26,12 @@ struct AppContextRules {
     ]
     var videoKeywords = ["bilibili", "哔哩哔哩", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
     var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
+    var workKeywords = [
+        "github", "gitlab", "figma", "notion", "飞书", "feishu", "lark",
+        "语雀", "yuque", "linear", "jira", "google docs", "docs.google",
+        "chatgpt", "claude", "gemini", "stack overflow", "mdn",
+        "localhost", "127.0.0.1", "vercel", "supabase", "cloudflare", "xcode"
+    ]
 
     func appSignal(bundleID: String?) -> PetContextSignal? {
         guard let id = bundleID?.lowercased() else { return nil }
@@ -51,16 +57,39 @@ struct AppContextRules {
     }
 
     func browserSignal(title: String?, idleSeconds: TimeInterval,
-                       audioActive: @autoclosure () -> Bool) -> PetContextSignal? {
+                       audioActive: @autoclosure () -> Bool,
+                       isMeeting: Bool = false) -> PetContextSignal? {
         guard let title else { return nil }
         let normalized = title.lowercased()
-        func matches(_ keyword: String) -> Bool {
-            !keyword.isEmpty && normalized.contains(keyword.lowercased())
+        func matches(_ text: String, keyword: String) -> Bool {
+            !keyword.isEmpty && text.contains(keyword.lowercased())
         }
-        if musicKeywords.contains(where: matches) { return .listeningToMusic }
-        if videoKeywords.contains(where: matches), idleSeconds > 30 || audioActive() {
-            return .watchingVideo
+        func classifyTail(_ text: String, allowVideo: Bool) -> (matched: Bool, signal: PetContextSignal?) {
+            if musicKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .listeningToMusic) }
+            if workKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .working) }
+            if videoKeywords.contains(where: { matches(text, keyword: $0) }) {
+                guard allowVideo else { return (true, nil) }
+                return (true, (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil)
+            }
+            return (false, nil)
         }
+
+        let allowVideo = !isMeeting
+        let separators = [" - ", " — ", " | ", " · "]
+        if let tail = separators.compactMap({ normalized.components(separatedBy: $0).last }).min(by: { $0.count < $1.count }),
+           tail != normalized {
+            let tailResult = classifyTail(tail, allowVideo: allowVideo)
+            if tailResult.matched {
+                return tailResult.signal
+            }
+        }
+
+        if workKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .working }
+        if musicKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .listeningToMusic }
+        if allowVideo, videoKeywords.contains(where: { matches(normalized, keyword: $0) }) {
+            return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
+        }
+        if allowVideo, audioActive() { return .watchingVideo }
         return nil
     }
 }

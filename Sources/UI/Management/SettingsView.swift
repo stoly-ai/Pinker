@@ -188,7 +188,7 @@ struct SettingsModelView: View {
                 Section {
                     LabeledContent("辅助功能", value: accessibility.isTrusted
                                    ? "已授权，可读取浏览器窗口标题"
-                                   : "未授权，目前只能按应用判断")
+                                   : "未授权时无法读取窗口标题，仍可根据前台浏览器音频识别视频")
                     LabeledContent("网络", value: model.diagnostics.network)
                     if !accessibility.isTrusted {
                         Button("开启辅助功能权限…") {
@@ -205,7 +205,7 @@ struct SettingsModelView: View {
                 } footer: {
                     Text(accessibility.isTrusted
                          ? "看视频、逛网页要靠窗口标题判断，权限已开即可。"
-                         : "未授权时，只能按前台 App 判断，浏览器里的视频页可能跟不上。")
+                         : "未授权时无法读取窗口标题，仍可根据前台浏览器音频识别视频。")
                 }
             }
             .formStyle(.grouped)

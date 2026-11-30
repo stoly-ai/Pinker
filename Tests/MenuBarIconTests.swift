@@ -40,4 +40,34 @@ final class MenuBarIconTests: XCTestCase {
         XCTAssertGreaterThan(light, 4000, "the provided portrait fill must remain")
         XCTAssertGreaterThan(ink, 40, "eyes and outlines must remain")
     }
+
+    func testMissingOrInvalidMenuBarIconFallsBackToVisibleSymbol() throws {
+        let missing = MenuBarIcon.makeImage(relativePath: "Skins/DefaultBocchi/missing-menubar.png")
+        try assertVisibleFallback(missing)
+
+        let junk = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PixelPet-invalid-menubar-\(UUID().uuidString).png")
+        try Data("not a png".utf8).write(to: junk)
+        defer { try? FileManager.default.removeItem(at: junk) }
+        let invalid = MenuBarIcon.makeImage(from: junk)
+        try assertVisibleFallback(invalid)
+    }
+
+    private func assertVisibleFallback(_ image: NSImage) throws {
+        XCTAssertEqual(image.size, MenuBarIcon.pointSize)
+        XCTAssertFalse(image.representations.isEmpty)
+        let tiff = try XCTUnwrap(image.tiffRepresentation)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        XCTAssertGreaterThan(bitmap.pixelsWide, 0)
+        XCTAssertGreaterThan(bitmap.pixelsHigh, 0)
+        var opaque = 0
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                if (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 {
+                    opaque += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(opaque, 10, "fallback must not be a blank 22pt canvas")
+    }
 }

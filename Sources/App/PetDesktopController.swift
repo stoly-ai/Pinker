@@ -678,7 +678,7 @@ final class PetDesktopController {
                 return
             }
         }
-        if chatting, state != .hidden, state != .dragging {
+        if chatting, Self.acceptsPose(state) {
             cancelTravel()
             play(PetPose.semantic(heldPose?.name ?? resolvedPose("waiting"), immediate: true))
             overlay.keepAnimating()

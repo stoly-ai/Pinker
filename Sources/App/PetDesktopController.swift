@@ -436,6 +436,20 @@ final class PetDesktopController {
         }
     }
 
+    static func travelIntent(state: PetState, pose: PetPose, blocksTravel: Bool) -> (right: Bool, running: Bool)? {
+        guard !blocksTravel, pose.stateName != "waiting" else { return nil }
+        switch state {
+        case .idle(.walking(let right)):
+            guard pose.action == .walk, pose.stateName?.hasPrefix("run_") != true else { return nil }
+            return (right, false)
+        case .idle(.running(let right)):
+            guard pose.stateName == (right ? "run_right" : "run_left") else { return nil }
+            return (right, true)
+        default:
+            return nil
+        }
+    }
+
     private var blocksTravel: Bool {
         switch lastActivity {
         case .working, .video, .music, .browsing, .gaming: true
@@ -650,12 +664,8 @@ final class PetDesktopController {
         let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: lastActivity, now: Date())
         lockFiniteFidget(ifNeeded: pose, state: state)
         play(pose)
-        switch state {
-        case .idle(.walking(let right)) where !blocksTravel:
-            startTravel(right: right, running: false)
-        case .idle(.running(let right)) where !blocksTravel:
-            startTravel(right: right, running: true)
-        default: break
+        if let travel = Self.travelIntent(state: state, pose: pose, blocksTravel: blocksTravel) {
+            startTravel(right: travel.right, running: travel.running)
         }
         if case .reaction(let response) = state, let bubble = response.bubble {
             let panel = reaction ?? PetReactionPanel()

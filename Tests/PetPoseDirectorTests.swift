@@ -68,6 +68,22 @@ final class PetPoseDirectorTests: XCTestCase {
             director.pose(state: .idle(.breathing), idleSeconds: 400, activity: .working, now: day(23, minute: 50)).stateName,
             "review"
         )
+        XCTAssertEqual(
+            director.pose(state: .idle(.walking(right: true)), idleSeconds: 300, activity: .none, now: day(23, minute: 40)).stateName,
+            "waiting"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.running(right: false)), idleSeconds: 300, activity: .none, now: day(23, minute: 40)).stateName,
+            "waiting"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.walking(right: true)), idleSeconds: 300, activity: .working, now: day(23, minute: 40)).stateName,
+            "review"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.running(right: true)), idleSeconds: 300, activity: .video, now: day(23, minute: 40)).stateName,
+            "watch_tv"
+        )
     }
 
     func testMusicRotatesLightStrumThenInsertsOneGuitarSolo() {

@@ -118,9 +118,15 @@ struct PetPoseDirector {
                            now: now, calendar: calendar)
         case .idle(.walking(let right)):
             if let scene = scenePose(activity) { return scene }
+            if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
+                return PetPose.named("waiting")
+            }
             return PetPose(action: .walk, facingRight: right)
         case .idle(.running(let right)):
             if let scene = scenePose(activity) { return scene }
+            if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
+                return PetPose.named("waiting")
+            }
             return PetPose.semantic(right ? "run_right" : "run_left")
         case .idle(.breathing), .idle(.daydreaming):
             return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar)

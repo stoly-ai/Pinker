@@ -188,4 +188,30 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(signals, [.working, nil])
         XCTAssertNil(monitor.lastSnapshot.bundleID)
     }
+
+    @MainActor
+    func testPlainBrowserToFinderNotifiesEvenWhenSignalStaysNil() {
+        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.Safari", pid: 40)
+        var title = "Home"
+        var callbacks = 0
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { frontmost },
+            isTrusted: { true },
+            windowTitle: { _ in title },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in false },
+            activeOutputBundleIDs: { [] }
+        )) { _ in callbacks += 1 }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(callbacks, 1)
+        XCTAssertEqual(monitor.lastSnapshot.bundleID, "com.apple.Safari")
+        XCTAssertNil(monitor.lastSnapshot.signal)
+
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
+        monitor.refreshForeground()
+        XCTAssertEqual(callbacks, 2)
+        XCTAssertNil(monitor.lastSnapshot.bundleID)
+        XCTAssertNil(monitor.lastSnapshot.signal)
+    }
 }

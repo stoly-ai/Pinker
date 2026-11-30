@@ -272,6 +272,30 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testLateNightAwaySkipsIdleWalkTravel() throws {
+        let late = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 4, hour: 23, minute: 40))!
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: nil, signal: nil, idleSeconds: 300, now: late,
+                                                    idleBehavior: .walking(right: true)),
+            "waiting"
+        )
+        XCTAssertNil(PetDesktopController.travelIntent(
+            state: .idle(.walking(right: true)),
+            pose: PetPose.named("waiting"),
+            blocksTravel: false
+        ))
+        XCTAssertNotNil(PetDesktopController.travelIntent(
+            state: .idle(.walking(right: true)),
+            pose: PetPose(action: .walk, facingRight: true),
+            blocksTravel: false
+        ))
+    }
+
+    @MainActor
     func testBrowserToFinderDropsPhoneEvenWithStaleIdleSeconds() throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

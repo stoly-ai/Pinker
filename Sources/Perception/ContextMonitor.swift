@@ -186,8 +186,9 @@ final class ContextMonitor: NSObject {
     }
 
     private func deliver(_ signal: PetContextSignal?, foreground: Foreground?) {
-        lastSnapshot = Snapshot(signal: signal, bundleID: foreground?.bundleID, bundleURL: foreground?.bundleURL)
-        guard lastSignal != signal else { return }
+        let snapshot = Snapshot(signal: signal, bundleID: foreground?.bundleID, bundleURL: foreground?.bundleURL)
+        guard lastSnapshot != snapshot else { return }
+        lastSnapshot = snapshot
         lastSignal = signal
         onSignal(signal)
     }

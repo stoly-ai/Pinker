@@ -1,12 +1,50 @@
 import AppKit
 import SwiftUI
 
+enum MenuBarIcon {
+    static let relativePath = "Skins/DefaultBocchi/menubar-bocchi.png"
+    static let pointSize = NSSize(width: 22, height: 22)
+    static let fallbackSymbolName = "person.crop.circle.fill"
+
+    static func makeImage(in bundle: Bundle = .main, relativePath: String = relativePath) -> NSImage {
+        makeImage(from: bundle.resourceURL?.appendingPathComponent(relativePath))
+    }
+
+    static func makeImage(from url: URL?) -> NSImage {
+        if let url,
+           let source = NSImage(contentsOf: url),
+           source.isValid,
+           let tiff = source.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiff),
+           let cgImage = bitmap.cgImage,
+           cgImage.width > 0,
+           cgImage.height > 0 {
+            let image = NSImage(size: pointSize)
+            image.isTemplate = false
+            let representation = NSBitmapImageRep(cgImage: cgImage)
+            representation.size = pointSize
+            image.addRepresentation(representation)
+            return image
+        }
+        return fallbackImage()
+    }
+
+    static func fallbackImage() -> NSImage {
+        let symbol = NSImage(systemSymbolName: fallbackSymbolName, accessibilityDescription: "PixelPet")
+        let configured = symbol?.withSymbolConfiguration(.init(pointSize: pointSize.width, weight: .medium))
+        let image = configured ?? symbol ?? NSImage(size: pointSize)
+        image.size = pointSize
+        image.isTemplate = true
+        return image
+    }
+}
+
 @main
 struct PixelPetApp: App {
     @NSApplicationDelegateAdaptor(PixelPetAppDelegate.self) private var appDelegate
     var body: some Scene {
         let desktop = appDelegate.desktop
-        MenuBarExtra("PixelPet", systemImage: "pawprint") {
+        MenuBarExtra {
             Toggle("彻底隐身", isOn: Binding(
                 get: { desktop.focusHidden }, set: desktop.setFocusHidden
             ))
@@ -39,6 +77,10 @@ struct PixelPetApp: App {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+        } label: {
+            Image(nsImage: MenuBarIcon.makeImage())
+                .renderingMode(.original)
+                .accessibilityLabel("PixelPet")
         }
     }
 }

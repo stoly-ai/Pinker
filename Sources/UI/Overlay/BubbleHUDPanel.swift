@@ -107,8 +107,10 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         }
         layoutContent(above: overlay)
         armDismissMonitors()
+        overlay.keepAnimating()
         makeKeyAndOrderFront(nil)
         makeFirstResponder(input)
+        overlay.keepAnimating()
     }
 
     func presentReply(above overlay: PetOverlayPanel) {
@@ -119,8 +121,10 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         replyScroll.isHidden = hidden
         layoutContent(above: overlay)
         armDismissMonitors()
+        overlay.keepAnimating()
         orderFrontRegardless()
         makeFirstResponder(input)
+        overlay.keepAnimating()
     }
 
     func setReply(_ text: String) {

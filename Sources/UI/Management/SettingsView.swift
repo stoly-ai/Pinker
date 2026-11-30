@@ -154,52 +154,61 @@ struct SettingsModelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingsPageHeader(title: "模型与外观", subtitle: "聊天与整理使用同一个云端模型")
+            SettingsPageHeader(title: "模型与外观", subtitle: "聊天和睡眠整理都用下面这个云端模型")
             Form {
-            Section {
-                Picker("厂商", selection: $model.models.preset) {
-                    ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
-                        Text(preset.displayName).tag(preset)
+                Section {
+                    Picker("厂商", selection: $model.models.preset) {
+                        ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
+                            Text(preset.displayName).tag(preset)
+                        }
                     }
+                    .onChange(of: model.models.preset) { _, preset in
+                        model.models.apply(preset: preset)
+                    }
+                    TextField("地址", text: $model.models.baseURL)
+                    TextField("模型", text: $model.models.modelName)
+                    SecureField("密钥", text: $model.models.keyField)
+                    HStack(spacing: 12) {
+                        Button("测试连接") { Task { await model.models.testConnection() } }
+                        Button("保存") { try? model.models.save() }
+                        Spacer(minLength: 0)
+                    }
+                    if !model.models.status.isEmpty {
+                        Text(model.models.status)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } header: {
+                    Text("模型")
+                } footer: {
+                    Text("密钥只保存在本机钥匙串，不会写进聊天记录。")
                 }
-                .onChange(of: model.models.preset) { _, preset in
-                    model.models.apply(preset: preset)
-                }
-                TextField("地址", text: $model.models.baseURL)
-                TextField("模型", text: $model.models.modelName)
-                SecureField("API Key", text: $model.models.keyField)
-                HStack {
-                    Button("测试连接") { Task { await model.models.testConnection() } }
-                    Spacer()
-                    Button("保存") { try? model.models.save() }
-                }
-            } header: {
-                Text("模型")
-            } footer: {
-                Text(model.models.status.isEmpty ? "密钥只保存在本机钥匙串。" : model.models.status)
-            }
-            Section("诊断") {
-                Text(accessibility.isTrusted ? "辅助功能权限：已授权（可读取浏览器窗口标题）" : "辅助功能权限：未授权（仅按应用判断）")
-                Text(model.diagnostics.network)
-                HStack {
+
+                Section {
+                    LabeledContent("辅助功能", value: accessibility.isTrusted
+                                   ? "已授权，可读取浏览器窗口标题"
+                                   : "未授权时无法读取窗口标题，仍可根据前台浏览器音频识别视频")
+                    LabeledContent("网络", value: model.diagnostics.network)
                     if !accessibility.isTrusted {
                         Button("开启辅助功能权限…") {
                             accessibility.requestAndOpenSettings()
                             Task { await model.refreshDiagnostics() }
                         }
-                    } else {
-                        Button("辅助功能权限已开启") {}
-                            .disabled(true)
                     }
                     Button("刷新诊断") {
                         accessibility.refresh()
                         Task { await model.refreshDiagnostics() }
                     }
+                } header: {
+                    Text("诊断")
+                } footer: {
+                    Text(accessibility.isTrusted
+                         ? "看视频、逛网页要靠窗口标题判断，权限已开即可。"
+                         : "未授权时无法读取窗口标题，仍可根据前台浏览器音频识别视频。")
                 }
             }
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+            .formStyle(.grouped)
             .task {
                 accessibility.refresh()
                 await model.refreshDiagnostics()

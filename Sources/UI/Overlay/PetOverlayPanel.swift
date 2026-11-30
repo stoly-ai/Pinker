@@ -75,8 +75,18 @@ final class PetOverlayPanel: NSPanel {
     func setDesktopFrame(_ frame: CGRect) {
         animationAllowed = true
         if self.frame != frame { setFrame(frame, display: true) }
+        keepAnimating()
+    }
+
+    /// Keep the sprite clock running without raising this panel over the chat HUD.
+    func keepAnimating() {
+        animationAllowed = true
         petView.sprite.setPlaying(isVisible && animationAllowed)
     }
+
+    var isSpritePlayingForTests: Bool { petView.sprite.playbackRunningForTests }
+    var playingStateNameForTests: String? { petView.sprite.playingStateNameForTests }
+    func setPlayingForTests(_ playing: Bool) { petView.sprite.setPlaying(playing) }
 
     func setReduceMotion(_ reduce: Bool) { petView.sprite.setReduceMotion(reduce) }
 

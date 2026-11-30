@@ -181,6 +181,53 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testChattingWaitingDoesNotCoverPetAIOrDrag() throws {
+        let pet = try liveDesktop()
+        defer { pet.setFocusHidden(true) }
+        pet.setReduceMotionForTests(false)
+        pet.setChatting(true)
+        XCTAssertEqual(try XCTUnwrap(pet.overlayPanel).playingStateNameForTests, "waiting")
+        pet.send(.petted)
+        XCTAssertEqual(pet.arbiterStateForTests, .reaction(.happy))
+        XCTAssertEqual(try XCTUnwrap(pet.overlayPanel).playingStateNameForTests, "jumping")
+
+        let thinking = try liveDesktop()
+        defer { thinking.setFocusHidden(true) }
+        thinking.setReduceMotionForTests(false)
+        thinking.setChatting(true)
+        thinking.send(.aiPhaseChanged(interactionID: UUID(), phase: .thinking))
+        XCTAssertEqual(thinking.arbiterStateForTests, .ai(.thinking))
+        XCTAssertEqual(try XCTUnwrap(thinking.overlayPanel).playingStateNameForTests, "review")
+
+        let drag = try liveDesktop()
+        defer { drag.setFocusHidden(true) }
+        drag.setReduceMotionForTests(false)
+        drag.setChatting(true)
+        drag.send(.dragBegan)
+        XCTAssertEqual(drag.arbiterStateForTests, .dragging)
+        XCTAssertEqual(try XCTUnwrap(drag.overlayPanel).playingStateNameForTests, "drag")
+    }
+
+    @MainActor
+    func testChattingLeavesCompanionGuitarAndKeepsWaitingAnimating() throws {
+        let desktop = try liveDesktop()
+        defer { desktop.setFocusHidden(true) }
+        desktop.setReduceMotionForTests(false)
+        desktop.previewPose("play_guitar")
+        let overlay = try XCTUnwrap(desktop.overlayPanel)
+        XCTAssertEqual(overlay.playingStateNameForTests, "play_guitar")
+        desktop.setChatting(true)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "waiting")
+        XCTAssertEqual(overlay.playingStateNameForTests, "waiting")
+        XCTAssertTrue(overlay.isSpritePlayingForTests)
+        overlay.setPlayingForTests(false)
+        XCTAssertFalse(overlay.isSpritePlayingForTests)
+        overlay.keepAnimating()
+        XCTAssertTrue(overlay.isSpritePlayingForTests)
+        XCTAssertEqual(overlay.playingStateNameForTests, "waiting")
+    }
+
+    @MainActor
     func testPosePreviewLocksNamedClipAndWalkStartsTravel() throws {
         let desktop = try liveDesktop()
         defer { desktop.setFocusHidden(true) }

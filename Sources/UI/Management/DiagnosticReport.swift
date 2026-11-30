@@ -21,7 +21,7 @@ struct DiagnosticReport: Equatable {
             }
             return "非本机 HTTP 可能被 ATS 拦截。"
         }
-        return "HTTPS 地址"
+        return "当前地址走 HTTPS"
     }
 }
 

@@ -405,7 +405,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let traffic = RequestLog()
-        let plan = #"{"summary":"今天记得想出门","cards":[{"category":"plans","title":"周末出门","body":"想出门走走","confidence":0.95}],"proposals":[],"journal":"记下了出门的打算"}"#
+        let plan = #"{"upserts":[{"text":"喜欢周末散步","category":"preference"}],"removeIDs":[]}"#
         let container = try AppContainer(
             memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
             runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
@@ -416,7 +416,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         )
         let when = Date(timeIntervalSince1970: 1_796_000_000)
         let session = try await container.memory.rotateSessionIfIdle(at: when, idleTimeout: 1800)
-        let spoken = "周末想去散步"
+        let spoken = "天气好的时候我喜欢周末散步"
         try await container.memory.recordTurn(ConversationTurn(
             sessionID: session,
             user: ConversationMessage(id: "u-wire", text: spoken, timestamp: when),
@@ -439,8 +439,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(traffic.calls, 0)
         XCTAssertTrue(wired.settings.sleepHint.contains("没有发送"))
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
-        let blocked = try await container.memory.search("周末出门", limit: 5)
-        XCTAssertTrue(blocked.isEmpty)
+        let blocked = try await container.memory.search("周末散步", limit: 5)
+        XCTAssertFalse(blocked.contains { $0.kind == .memory })
 
         wired.settings.models.apply(preset: .ollama)
         wired.settings.models.modelName = "pixel-pet-local"
@@ -452,12 +452,14 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
         XCTAssertTrue(posted.contains("pixel-pet-local"))
         XCTAssertFalse(posted.contains("sk-"))
-        XCTAssertTrue(wired.settings.sleepHint.contains("写入 1 张记忆卡"))
-        XCTAssertTrue(wired.settings.sleepHint.contains("0 条待确认"))
-        XCTAssertTrue(wired.settings.sleepHint.contains("写了一篇短日记"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理完成"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("关于我"))
+        XCTAssertFalse(wired.settings.sleepHint.contains("写了一篇短日记"))
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
-        let found = try await container.memory.search("周末出门", limit: 5)
-        XCTAssertEqual(found.count, 1)
+        let found = try await container.memory.search("周末散步", limit: 5)
+        XCTAssertEqual(found.filter { $0.kind == .memory }.count, 1)
+        let about = try await container.memory.listAboutMe()
+        XCTAssertEqual(about.map(\.text), ["喜欢周末散步"])
 
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 1)

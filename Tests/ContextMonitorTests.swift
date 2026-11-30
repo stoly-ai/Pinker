@@ -8,40 +8,25 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(rules.appSignal(bundleID: "com.apple.dt.Xcode"), .working)
         XCTAssertEqual(rules.appSignal(bundleID: "org.videolan.vlc"), .watchingVideo)
         XCTAssertEqual(rules.appSignal(bundleID: "com.apple.Music"), .listeningToMusic)
-        XCTAssertEqual(rules.appSignal(bundleID: "dev.zed.zed", category: "public.app-category.developer-tools"),
-                       .working)
-        XCTAssertEqual(rules.appSignal(bundleID: "com.apple.Notes", category: "public.app-category.productivity"),
-                       .working)
-        XCTAssertNil(rules.appSignal(bundleID: "com.apple.Safari", category: "public.app-category.productivity"))
-        XCTAssertTrue(rules.isOwnApp("ai.stoly.PixelPet"))
         for browser in ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser",
-                        "com.microsoft.edgemac", "org.mozilla.firefox", "com.brave.Browser",
-                        "com.google.Chrome.canary"] {
+                        "com.microsoft.edgemac", "org.mozilla.firefox"] {
             XCTAssertTrue(rules.isSupportedBrowser(browser))
             XCTAssertNil(rules.appSignal(bundleID: browser))
         }
-        XCTAssertEqual(rules.appSignal(bundleID: "com.electron.lark"), .working)
-        XCTAssertEqual(rules.appSignal(bundleID: "studio.lark.client", category: "public.app-category.business"),
-                       .working)
-        XCTAssertTrue(rules.isDesktopShell("com.apple.finder"))
-        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 0, audioActive: false), .watchingVideo)
-        XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "YouTube", idleSeconds: 9, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 10, audioActive: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", idleSeconds: 0, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: true), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "Spotify", idleSeconds: 0, audioActive: false), .listeningToMusic)
-        XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: true))
-        XCTAssertTrue(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome.helper",
-                                                       frontBundle: "com.google.chrome"))
-        XCTAssertTrue(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome",
-                                                       frontBundle: "com.google.chrome"))
-        XCTAssertFalse(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome",
-                                                        frontBundle: "com.google.chrome.canary"))
-        XCTAssertFalse(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome.canary",
-                                                        frontBundle: "com.google.chrome"))
-        XCTAssertFalse(BrowserAudioAttribution.isHelper(audioBundle: "com.google.Chrome.canary.gpu",
-                                                        frontBundle: "com.google.chrome"))
-        XCTAssertTrue(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome.canary.gpu",
-                                                       frontBundle: "com.google.chrome.canary"))
-        XCTAssertTrue(BrowserAudioAttribution.isHelper(audioBundle: "com.google.chrome.helper.plugin",
-                                                       frontBundle: "com.google.chrome"))
+        XCTAssertEqual(rules.browserSignal(title: "stoly-ai/PixelPet - GitHub", idleSeconds: 0, audioActive: false), .working)
+        XCTAssertEqual(rules.browserSignal(title: "Fix YouTube embed · Issue #1 · GitHub", idleSeconds: 30, audioActive: false), .working)
+        XCTAssertEqual(rules.browserSignal(title: "Xcode Tutorial - YouTube", idleSeconds: 0, audioActive: true), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "Xcode Tutorial - YouTube", idleSeconds: 0, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "GitHub - Spotify API · Issue #42", idleSeconds: 0, audioActive: false), .working)
+        XCTAssertEqual(rules.browserSignal(title: "某小众网课站点", idleSeconds: 0, audioActive: true, isMeeting: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "Meet - abc-defg-hij", idleSeconds: 0, audioActive: true, isMeeting: true))
+        XCTAssertNil(rules.browserSignal(title: "YouTube - Meeting", idleSeconds: 30, audioActive: true, isMeeting: true))
+        XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: false))
         XCTAssertTrue(rules.isGame(bundleID: "com.valvesoftware.steam"))
         XCTAssertTrue(rules.isGame(bundleID: "studio.example.game", category: "public.app-category.games"))
         XCTAssertFalse(rules.isGame(bundleID: "com.apple.Safari", category: "public.app-category.productivity"))
@@ -63,7 +48,10 @@ final class ContextMonitorTests: XCTestCase {
             reads += 1
             XCTAssertEqual(pid, 99)
             return "YouTube \(marker)"
-        }, idleSeconds: { 41 }, externalAudio: { false }, hasOnscreenWindows: { _ in true })
+        }, idleSeconds: { 41 }, outputActiveForApp: { _, _ in
+            XCTFail("A strong idle signal does not need an audio read")
+            return false
+        }, isMeeting: { false })
         let monitor = ContextMonitor(sources: sources) { signals.append($0) }
         monitor.start()
         defer { monitor.stop() }
@@ -93,144 +81,65 @@ final class ContextMonitorTests: XCTestCase {
     @MainActor
     func testSpeakingMasksAudioButPreservesOtherBrowserSignals() {
         var title = "YouTube"
+        var audioReads = 0
         var signals: [PetContextSignal?] = []
         let monitor = ContextMonitor(sources: .init(
             foreground: { .init(bundleID: "com.google.chrome", pid: 21) },
             isTrusted: { true },
             windowTitle: { _ in title },
             idleSeconds: { 0 },
-            externalAudio: { true },
-            hasOnscreenWindows: { _ in true }
+            outputActiveForApp: { _, _ in
+                audioReads += 1
+                return true
+            },
+            isMeeting: { false }
         )) { signals.append($0) }
         monitor.start()
         defer { monitor.stop() }
         XCTAssertEqual(signals, [.watchingVideo])
+        XCTAssertEqual(audioReads, 1)
 
         monitor.suppressAudio(true)
         monitor.refreshForeground()
-        XCTAssertEqual(signals, [.watchingVideo])
-        title = "Untitled"
-        monitor.refreshForeground()
         XCTAssertEqual(signals, [.watchingVideo, nil])
+        XCTAssertEqual(audioReads, 1)
         title = "Spotify"
         monitor.refreshForeground()
         XCTAssertEqual(signals, [.watchingVideo, nil, .listeningToMusic])
+        XCTAssertEqual(audioReads, 1)
     }
 
     @MainActor
-    func testUntrustedBrowserWithExternalAudioCountsAsVideo() {
-        var signals: [PetContextSignal?] = []
-        let monitor = ContextMonitor(sources: .init(
-            foreground: { .init(bundleID: "com.google.chrome", pid: 8) },
-            isTrusted: { false },
-            windowTitle: { _ in XCTFail("Untrusted browsers must not read titles"); return nil },
-            idleSeconds: { 0 },
-            externalAudio: { true },
-            hasOnscreenWindows: { _ in true },
-            outputActiveForApp: { pid, bundle in
-                XCTAssertEqual(pid, 8)
-                XCTAssertEqual(bundle, "com.google.chrome")
-                return true
-            }
-        )) { signals.append($0) }
-        monitor.start()
-        defer { monitor.stop() }
-        XCTAssertEqual(signals, [.watchingVideo])
-    }
-
-    @MainActor
-    func testUntrustedBrowserIgnoresUnrelatedSystemAudio() {
-        var signals: [PetContextSignal?] = []
-        let monitor = ContextMonitor(sources: .init(
-            foreground: { .init(bundleID: "com.apple.Safari", pid: 8) },
-            isTrusted: { false },
-            windowTitle: { _ in XCTFail("Untrusted browsers must not read titles"); return nil },
-            idleSeconds: { 0 },
-            externalAudio: { true },
-            hasOnscreenWindows: { _ in true },
-            outputActiveForApp: { _, _ in false }
-        )) { signals.append($0) }
-        monitor.start()
-        defer { monitor.stop() }
-        XCTAssertEqual(signals, [nil])
-    }
-
-    @MainActor
-    func testOwnAppFrontmostKeepsThePreviousForeignApp() {
-        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 11)
+    func testBackgroundMusicTriggersWhenIdleAndDoesNotOverrideWorking() {
+        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
+        var activeBundles: Set<String> = ["com.spotify.client"]
         var signals: [PetContextSignal?] = []
         let monitor = ContextMonitor(sources: .init(
             foreground: { frontmost },
-            isTrusted: { false },
+            isTrusted: { true },
             windowTitle: { _ in nil },
             idleSeconds: { 0 },
-            externalAudio: { false },
-            hasOnscreenWindows: { _ in true }
+            outputActiveForApp: { _, _ in false },
+            activeOutputBundleIDs: { activeBundles }
         )) { signals.append($0) }
         monitor.start()
         defer { monitor.stop() }
-        XCTAssertEqual(signals, [.working])
-        frontmost = .init(bundleID: "ai.stoly.PixelPet", pid: 1)
-        monitor.refreshForeground()
-        XCTAssertEqual(signals, [.working])
-    }
+        XCTAssertEqual(signals, [.listeningToMusic])
 
-    @MainActor
-    func testFinderAndMinimizedAppsReturnToIdle() {
-        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 11)
-        var onscreen = true
-        var signals: [PetContextSignal?] = []
-        let monitor = ContextMonitor(sources: .init(
-            foreground: { frontmost },
-            isTrusted: { false },
-            windowTitle: { _ in nil },
-            idleSeconds: { 0 },
-            externalAudio: { false },
-            hasOnscreenWindows: { _ in onscreen }
-        )) { signals.append($0) }
-        monitor.start()
-        defer { monitor.stop() }
-        XCTAssertEqual(signals, [.working])
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 20)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.listeningToMusic, .working])
 
-        frontmost = .init(bundleID: "com.apple.finder", pid: 2)
+        activeBundles = []
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
         monitor.refreshForeground()
-        XCTAssertEqual(signals, [.working, nil])
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil])
 
-        frontmost = .init(bundleID: "com.apple.dt.Xcode", pid: 11)
+        activeBundles = ["com.netease.163music"]
         monitor.refreshForeground()
-        XCTAssertEqual(signals, [.working, nil, .working])
-        onscreen = false
-        monitor.refreshForeground()
-        XCTAssertEqual(signals, [.working, nil, .working, nil])
-    }
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil, .listeningToMusic])
 
-    @MainActor
-    func testBrowserToFinderAndMinimizeNotifyEvenWhenSignalStaysNil() {
-        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.Safari", pid: 9)
-        var onscreen = true
-        var signals: [PetContextSignal?] = []
-        let monitor = ContextMonitor(sources: .init(
-            foreground: { frontmost },
-            isTrusted: { false },
-            windowTitle: { _ in nil },
-            idleSeconds: { 90 },
-            externalAudio: { false },
-            hasOnscreenWindows: { _ in onscreen },
-            outputActiveForApp: { _, _ in false }
-        )) { signals.append($0) }
-        monitor.start()
-        defer { monitor.stop() }
-        XCTAssertEqual(signals, [nil])
-
-        frontmost = .init(bundleID: "com.apple.finder", pid: 2)
-        monitor.refreshForeground()
-        XCTAssertEqual(signals, [nil, nil])
-
-        frontmost = .init(bundleID: "com.apple.Safari", pid: 9)
-        monitor.refreshForeground()
-        XCTAssertEqual(signals, [nil, nil, nil])
-        onscreen = false
-        monitor.refreshForeground()
-        XCTAssertEqual(signals, [nil, nil, nil, nil])
+        monitor.suppressAudio(true)
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil, .listeningToMusic, nil])
     }
 }

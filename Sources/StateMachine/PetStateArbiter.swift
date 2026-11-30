@@ -116,7 +116,7 @@ struct PetStateArbiter {
         case .contextChanged(let signal):
             guard signal != candidateContext else { return }
             candidateContext = signal
-            contextDeadline = signal == context ? nil : time + (signal == nil ? 5 : 20)
+            contextDeadline = signal == context ? nil : time + (signal == nil ? 3 : 6)
             return
         case .returnToDesktop:
             return

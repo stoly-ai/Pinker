@@ -444,8 +444,8 @@ final class PetDesktopController {
     }
 
     private func currentActivity() -> CompanionActivity {
-        let snap = monitor.lastSnapshot
-        return Self.activity(signal: contextSignal, bundleID: snap.bundleID, bundleURL: snap.bundleURL)
+        let app = NSWorkspace.shared.frontmostApplication
+        return Self.activity(signal: contextSignal, bundleID: app?.bundleIdentifier, bundleURL: app?.bundleURL)
     }
 
     @discardableResult
@@ -528,7 +528,7 @@ final class PetDesktopController {
     static func activity(signal: PetContextSignal?, bundleID: String?, bundleURL: URL? = nil) -> CompanionActivity {
         let rules = AppContextRules()
         let category = AppContextRules.category(from: bundleURL)
-        if bundleID == nil || rules.isDesktopShell(bundleID) { return .none }
+        if bundleID == nil || bundleID == "com.apple.finder" { return .none }
         if rules.isGame(bundleID: bundleID, category: category) {
             return .gaming
         }
@@ -544,7 +544,7 @@ final class PetDesktopController {
         case .watchingVideo: return .video
         case .listeningToMusic: return .music
         case nil:
-            switch rules.appSignal(bundleID: bundleID, category: category) {
+            switch rules.appSignal(bundleID: bundleID) {
             case .working: return .working
             case .watchingVideo: return .video
             case .listeningToMusic: return .music

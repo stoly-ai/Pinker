@@ -1,5 +1,5 @@
+import AVFoundation
 import CoreAudio
-import Darwin
 import Foundation
 
 @available(macOS 14.2, *)
@@ -19,14 +19,24 @@ enum AudioProcessProbe {
         let bundleIDCount: Int
         let unreadableCount: Int
         let ownOutputActive: Bool
+        let activeOutputPIDs: Set<pid_t>
+        let activeOutputBundleIDs: Set<String>
+    }
+
+    struct PlaybackCheck {
+        let before: Snapshot
+        let during: Snapshot
+        let after: Snapshot
     }
 
     enum ProbeError: LocalizedError {
         case processList(OSStatus)
+        case testSound
 
         var errorDescription: String? {
             switch self {
             case .processList(let status): "读取 Core Audio 进程列表失败（OSStatus \(status)）"
+            case .testSound: "无法播放系统测试音"
             }
         }
     }
@@ -87,46 +97,47 @@ enum AudioProcessProbe {
         return ProcessState(
             pid: pid, isRunning: running != 0, isRunningOutput: output != 0,
             hasBundleID: readBundle && (bundleID.map { !$0.isEmpty } ?? false),
-            bundleID: bundleID
+            bundleID: readBundle ? bundleID?.lowercased() : nil
         )
-    }
-
-    static func isOutputActive(for pid: pid_t, bundleID: String?) -> Bool {
-        guard let states = try? processIDs().compactMap(readState) else { return false }
-        let group = getpgid(pid)
-        return states.contains { state in
-            guard state.isRunningOutput else { return false }
-            if state.pid == pid { return true }
-            if group > 0, getpgid(state.pid) == group { return true }
-            return BrowserAudioAttribution.isHelper(audioBundle: state.bundleID, frontBundle: bundleID)
-        }
     }
 
     static func snapshot() throws -> Snapshot {
         let ids = try processIDs()
         let states = ids.compactMap(readState)
+        let activeOutputs = states.filter(\.isRunningOutput)
         return Snapshot(
             processCount: ids.count,
-            activeOutputCount: states.count(where: \.isRunningOutput),
+            activeOutputCount: activeOutputs.count,
             activeIOCount: states.count(where: \.isRunning),
             bundleIDCount: states.count(where: \.hasBundleID),
             unreadableCount: ids.count - states.count,
-            ownOutputActive: states.contains { $0.pid == getpid() && $0.isRunningOutput }
+            ownOutputActive: activeOutputs.contains { $0.pid == getpid() },
+            activeOutputPIDs: Set(activeOutputs.map(\.pid)),
+            activeOutputBundleIDs: Set(activeOutputs.compactMap(\.bundleID))
         )
     }
-}
 
-enum BrowserAudioAttribution {
-    static func isHelper(audioBundle: String?, frontBundle: String?) -> Bool {
-        guard let audio = audioBundle?.lowercased(), let front = frontBundle?.lowercased() else { return false }
-        if audio == front { return true }
-        guard audio.hasPrefix(front + ".") else { return false }
-        let rest = audio.dropFirst(front.count + 1)
-        let component = rest.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
-            .first.map(String.init) ?? String(rest)
-        switch component {
-        case "helper", "plugin", "gpu", "webkit", "renderer": return true
-        default: return false
+    @MainActor
+    static func checkPlayback() async throws -> PlaybackCheck {
+        let before = try snapshot()
+        let sound = URL(fileURLWithPath: "/System/Library/Sounds/Glass.aiff")
+        let player = try AVAudioPlayer(contentsOf: sound)
+        player.volume = 0.05
+        player.numberOfLoops = -1
+        guard player.play() else { throw ProbeError.testSound }
+        defer { player.stop() }
+
+        var during = try snapshot()
+        for _ in 0..<15 where !during.ownOutputActive {
+            try await Task.sleep(for: .milliseconds(100))
+            during = try snapshot()
         }
+        player.stop()
+        var after = try snapshot()
+        for _ in 0..<20 where after.ownOutputActive {
+            try await Task.sleep(for: .milliseconds(100))
+            after = try snapshot()
+        }
+        return PlaybackCheck(before: before, during: during, after: after)
     }
 }

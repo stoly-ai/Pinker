@@ -136,6 +136,7 @@ struct SettingsToolsView: View {
 
 struct SettingsModelView: View {
     @Bindable var model: SettingsModel
+    @ObservedObject private var accessibility = AccessibilityStatus.shared
 
     var body: some View {
         Form {
@@ -162,16 +163,30 @@ struct SettingsModelView: View {
             } footer: {
                 Text(model.models.status.isEmpty ? "密钥只保存在本机钥匙串。" : model.models.status)
             }
-
-            Section {
-                LabeledContent("辅助功能", value: model.diagnostics.accessibility)
-                LabeledContent("网络", value: model.diagnostics.network)
-                Button("刷新诊断") { Task { await model.refreshDiagnostics() } }
-            } header: {
-                Text("诊断")
+            Section("诊断") {
+                Text(accessibility.isTrusted ? "辅助功能权限：已授权（可读取浏览器窗口标题）" : "辅助功能权限：未授权（仅按应用判断）")
+                Text(model.diagnostics.network)
+                HStack {
+                    if !accessibility.isTrusted {
+                        Button("开启辅助功能权限…") {
+                            accessibility.requestAndOpenSettings()
+                            Task { await model.refreshDiagnostics() }
+                        }
+                    } else {
+                        Button("辅助功能权限已开启") {}
+                            .disabled(true)
+                    }
+                    Button("刷新诊断") {
+                        accessibility.refresh()
+                        Task { await model.refreshDiagnostics() }
+                    }
+                }
             }
         }
-        .formStyle(.grouped)
-        .task { await model.refreshDiagnostics() }
+            .padding(8)
+        .task {
+            accessibility.refresh()
+            await model.refreshDiagnostics()
+        }
     }
 }

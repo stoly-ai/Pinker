@@ -84,29 +84,29 @@ final class StateArbiterTests: XCTestCase {
         XCTAssertEqual(arbiter.state, .idle(.breathing))
     }
 
-    func testP3RequiresTwentySecondsToEnterFiveToExitAndCoalescesSignals() {
+    func testP3RequiresSixSecondsToEnterThreeToExitAndCoalescesSignals() {
         let clock = TestClock()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { 0.75 })
         arbiter.handle(.contextChanged(.working))
-        clock.time = 19.9
+        clock.time = 5.9
         arbiter.update()
         XCTAssertEqual(arbiter.state.priority, .idle)
         arbiter.handle(.contextChanged(.working))
-        clock.time = 20
+        clock.time = 6
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
 
         arbiter.handle(.contextChanged(nil))
-        clock.time = 24.9
+        clock.time = 8.9
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
         arbiter.handle(.contextChanged(.working))
-        clock.time = 25
+        clock.time = 9
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
 
         arbiter.handle(.contextChanged(nil))
-        clock.time = 30
+        clock.time = 12
         arbiter.update()
         XCTAssertEqual(arbiter.state.priority, .idle)
     }

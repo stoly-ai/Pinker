@@ -38,6 +38,8 @@ final class ChatExperience {
     private var idleSleepTask: Task<Void, Never>?
     private var activeIdleSleepTask: Task<SleepConsolidationResult, Error>?
     private var idleConsolidating = false
+    private var cachedDueTodo: (id: String, title: String)?
+    private var cachedDueReview: (id: String, topic: String)?
     var autoConsolidateForTests: (@Sendable () async throws -> SleepConsolidationResult)?
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
@@ -63,7 +65,16 @@ final class ChatExperience {
             guard let self, let container = self.container else {
                 return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
             }
-            return container.reply(to: text, incognito: incognito)
+            return container.reply(to: text, incognito: incognito) { notice in
+                Task { @MainActor [weak self] in
+                    self?.showCaptureNotice("已顺手记下：\(notice.summary)") {
+                        Task { @MainActor [weak self] in
+                            await self?.container?.deleteCapturedMemory(notice)
+                            await self?.memoryBook?.loadAll()
+                        }
+                    }
+                }
+            }
         }
         turn.incognito = { [weak self] in self?.desktop.incognito ?? false }
         turn.needsOnboarding = { [weak self] in self?.container?.settings.hasUsableModel != true }
@@ -92,6 +103,28 @@ final class ChatExperience {
             return CompanionPace(rawValue: raw) ?? .quiet
         }
         companion.onOpenChat = { [weak self] line in self?.openTextInput(preface: line) }
+        companion.nextDueTodo = { [weak self] now in
+            guard let self else { return nil }
+            Task { @MainActor [weak self] in await self?.refreshDueReminders(at: now) }
+            return self.cachedDueTodo
+        }
+        companion.onTodoReminded = { [weak self] id, now in
+            self?.cachedDueTodo = nil
+            Task { @MainActor [weak self] in
+                try? await self?.container?.memory.markReminded(id: id, at: now)
+            }
+        }
+        companion.nextDueReviewCard = { [weak self] now in
+            guard let self else { return nil }
+            Task { @MainActor [weak self] in await self?.refreshDueReminders(at: now) }
+            return self.cachedDueReview
+        }
+        companion.onReviewPrompted = { [weak self] id, now in
+            self?.cachedDueReview = nil
+            Task { @MainActor [weak self] in
+                try? await self?.container?.memory.recordReviewed(id: id, at: now)
+            }
+        }
         companion.start()
         self.companion = companion
         startIdleSleepScheduler()
@@ -237,6 +270,20 @@ final class ChatExperience {
         self.container = container
     }
 
+    private func refreshDueReminders(at now: Date) async {
+        guard let memory = container?.memory else { return }
+        if let todo = (try? await memory.dueItems(at: now))?.first {
+            cachedDueTodo = (todo.id, todo.title)
+        } else {
+            cachedDueTodo = nil
+        }
+        if let card = (try? await memory.dueCards(at: now, limit: 1))?.first {
+            cachedDueReview = (card.id, card.topic)
+        } else {
+            cachedDueReview = nil
+        }
+    }
+
     func connect(_ container: AppContainer) -> (memory: MemoryBookModel, settings: SettingsModel) {
         self.container = container
         if let memoryBook, let settingsModel {
@@ -264,6 +311,9 @@ final class ChatExperience {
             }
         )
         memoryBook = memory
+        settings.onSleepEnabledChanged = { [weak self] enabled in
+            if !enabled { self?.cancelIdleSleepRun() }
+        }
         settingsModel = settings
         return (memory, settings)
     }
@@ -327,7 +377,10 @@ final class ChatExperience {
         case .rejectedRemoteEndpoint:
             return "已开启仅本地整理，当前地址不是本机，没有发送。"
         case .completed(let report):
-            var text = "整理完成：写入 \(report.cardsWritten) 张记忆卡，\(report.proposalsFiled) 条待确认。"
+            var text = "整理完成：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            if report.partialFailure != nil {
+                text = "整理部分完成：已更新 \(report.aboutEntriesWritten) 条「关于我」，但进度保存遇到异常，可稍后重试。"
+            }
             if report.summarized { text += "核心印象的摘要已更新。" }
             if report.journalWritten { text += "写了一篇短日记。" }
             return text

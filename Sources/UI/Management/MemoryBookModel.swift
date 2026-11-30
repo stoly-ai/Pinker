@@ -47,6 +47,7 @@ struct MemoryBookDataProvider: Sendable {
     var markReviewMastered: @Sendable (String) async throws -> Void = { _ in }
     var deleteReviewCard: @Sendable (String) async throws -> Void = { _ in }
     var clearAll: @Sendable () async throws -> Void = {}
+    var loadReadErrors: @Sendable () async -> [String: String] = { [:] }
 
     static func inMemory(
         aboutMe: [AboutMeEntryView] = [],
@@ -184,9 +185,14 @@ final class MemoryBookModel {
             async let a = provider.loadAboutMe()
             async let t = provider.loadTodos()
             async let r = provider.loadReviewCards()
+            async let errs = provider.loadReadErrors()
             aboutMeEntries = try await a
             todos = try await t
             reviewCards = try await r
+            let readErrors = await errs
+            if !readErrors.isEmpty {
+                status = readErrors.values.joined(separator: "；")
+            }
         } catch {
             status = error.localizedDescription
         }

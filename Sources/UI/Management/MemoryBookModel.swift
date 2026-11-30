@@ -144,6 +144,7 @@ final class MemoryBookModel {
     var newTodoTitle = ""
     var editingAboutMeID: String?
     var editingAboutMeText = ""
+    var editingAboutMeVersionHash: String? = nil
     var status = ""
     var confirmClear = false
     private var clearArmed = false
@@ -211,21 +212,35 @@ final class MemoryBookModel {
     func beginEditAboutMe(_ entry: AboutMeEntryView) {
         editingAboutMeID = entry.id
         editingAboutMeText = entry.text
+        // 固定打开编辑那一刻的版本，后台刷新后旧草稿不会拿到新版本而绕过校验。
+        editingAboutMeVersionHash = entry.versionHash
+    }
+
+    func cancelEditAboutMe() {
+        editingAboutMeID = nil
+        editingAboutMeText = ""
+        editingAboutMeVersionHash = nil
     }
 
     func saveEditAboutMe() async {
         guard let id = editingAboutMeID else { return }
         let text = editingAboutMeText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let expectedHash = aboutMeEntries.first(where: { $0.id == id })?.versionHash
+        let expectedHash = editingAboutMeVersionHash
         do {
             try await provider.updateAboutMe(id, text, expectedHash)
             aboutMeEntries = try await provider.loadAboutMe()
             editingAboutMeID = nil
             editingAboutMeText = ""
+            editingAboutMeVersionHash = nil
             status = "已更新"
         } catch {
-            status = error.localizedDescription
+            // 冲突或保存失败时保留草稿，避免用户输入丢失，并提示该条记忆已被更新。
+            if let storeError = error as? MemoryStoreError, storeError == .versionConflict {
+                status = "这条记忆已有更新，请刷新后再保存；你的草稿已保留"
+            } else {
+                status = error.localizedDescription
+            }
         }
     }
 
@@ -234,8 +249,7 @@ final class MemoryBookModel {
             try await provider.deleteAboutMe(id)
             aboutMeEntries.removeAll { $0.id == id }
             if editingAboutMeID == id {
-                editingAboutMeID = nil
-                editingAboutMeText = ""
+                cancelEditAboutMe()
             }
             status = "已删除"
         } catch {
@@ -328,8 +342,7 @@ final class MemoryBookModel {
             aboutMeEntries = []
             todos = []
             reviewCards = []
-            editingAboutMeID = nil
-            editingAboutMeText = ""
+            cancelEditAboutMe()
             status = "已清空所有记忆"
         } catch {
             status = error.localizedDescription

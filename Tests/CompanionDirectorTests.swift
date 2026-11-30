@@ -604,6 +604,54 @@ final class CompanionDirectorTests: XCTestCase {
     }
 
     @MainActor
+    func testStaleEditDraftAfterBackgroundRefreshDoesNotOverwrite() async throws {
+        let suite = "PixelPet.Tests.StaleEditDraft.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let memDir = dir.appendingPathComponent("memory")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gateway = KeychainGateway(
+            read: { _ in nil }, update: { _, _ in .updated }, add: { _, _ in }, remove: { _ in }
+        )
+        let container = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book = container.makeMemoryBook()
+        book.newAboutMeText = "喜欢绿茶"
+        await book.addAboutMe()
+        let opened = try XCTUnwrap(book.aboutMeEntries.first)
+
+        // 打开编辑后，另一路写入并刷新列表，模拟编辑期间后台自动整理。
+        book.beginEditAboutMe(opened)
+        book.editingAboutMeText = "喜欢红茶"
+        let listed = try await container.memory.listAboutMe()
+        let oldHash = try XCTUnwrap(listed.first?.versionHash)
+        var newer = try XCTUnwrap(listed.first)
+        newer.text = "喜欢乌龙茶"
+        newer.updatedAt = Date().addingTimeInterval(1)
+        _ = try await container.memory.updateAboutMe(newer, expectedHash: oldHash)
+        await book.loadAll()
+        XCTAssertEqual(book.aboutMeEntries.map(\.text), ["喜欢乌龙茶"])
+
+        // 提交旧草稿应触发版本冲突，草稿保留，磁盘上的较新内容不被覆盖。
+        await book.saveEditAboutMe()
+        XCTAssertTrue(book.status.contains("已有更新"), book.status)
+        XCTAssertEqual(book.editingAboutMeID, opened.id)
+        XCTAssertEqual(book.editingAboutMeText, "喜欢红茶")
+
+        let reopened = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book2 = reopened.makeMemoryBook()
+        await book2.loadAll()
+        XCTAssertEqual(book2.aboutMeEntries.map(\.text), ["喜欢乌龙茶"])
+    }
+
+    @MainActor
     func testCaptureNoticeUndoDeletesFromRealStore() async throws {
         let suite = "PixelPet.Tests.CaptureUndo.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

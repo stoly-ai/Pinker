@@ -86,7 +86,7 @@ struct MemoryBookView: View {
                                 TextField("", text: $model.editingAboutMeText)
                                     .textFieldStyle(.roundedBorder)
                                 Button("保存") { Task { await model.saveEditAboutMe() } }
-                                Button("取消") { model.editingAboutMeID = nil }
+                                Button("取消") { model.cancelEditAboutMe() }
                             }
                         } else {
                             HStack(spacing: 8) {

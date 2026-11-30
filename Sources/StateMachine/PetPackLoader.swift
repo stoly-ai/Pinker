@@ -56,6 +56,11 @@ enum PetClipLoopMode: Equatable {
 enum PetClipPolicy {
     static let timedLoopSeconds: TimeInterval = 8
 
+    static let sustainedScenePoses: Set<String> = [
+        "watch_tv", "play_game", "review", "play_phone",
+        "strumming_guitar", "strumming_guitar_2", "play_guitar",
+    ]
+
     static func mode(for stateName: String?) -> PetClipLoopMode {
         switch stateName {
         case "walk", "walk_left", "run_left", "run_right": return .untilTold
@@ -74,6 +79,25 @@ enum PetClipPolicy {
             return timedLoopSeconds
         default: return nil
         }
+    }
+}
+
+/// 单次播放的循环策略，避免全局开关串扰桌面发呆与并行测试。
+struct PetClipPlaybackOptions: Equatable {
+    var loopMode: PetClipLoopMode
+    var timedLoopSeconds: TimeInterval?
+
+    static func forState(_ stateName: String?, companionSustain: Bool, restPeriod: Bool,
+                         companionExiting: Bool = false) -> PetClipPlaybackOptions {
+        if (companionSustain || companionExiting),
+           let stateName, PetClipPolicy.sustainedScenePoses.contains(stateName) {
+            return PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        }
+        let mode = PetClipPolicy.mode(for: stateName)
+        if restPeriod {
+            return PetClipPlaybackOptions(loopMode: mode, timedLoopSeconds: nil)
+        }
+        return PetClipPlaybackOptions(loopMode: mode, timedLoopSeconds: PetClipPolicy.timedLoopSeconds(for: stateName))
     }
 }
 
@@ -152,9 +176,22 @@ struct PetClipSequencer: Equatable {
         return prefix.isEmpty ? loop.first : prefix[min(index, max(prefix.count - 1, 0))]
     }
 
+    var isFinishRequested: Bool { finishRequested }
+    var isFinishing: Bool { finishing }
+
     mutating func requestFinish() {
         finishRequested = true
         if looping, loop.isEmpty { enterSuffix() }
+    }
+
+    /// Drop a leftover timed-loop finish so the same pose can keep looping without replaying intro.
+    mutating func cancelFinishAndResumeLoop() {
+        finishRequested = false
+        guard finishing || isFinished else { return }
+        finishing = false
+        isFinished = false
+        looping = !loop.isEmpty
+        index = 0
     }
 
     mutating func advance() -> Int? {

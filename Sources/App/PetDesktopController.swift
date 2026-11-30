@@ -53,6 +53,9 @@ final class PetDesktopController {
     @ObservationIgnored private var holdingFidget = false
     @ObservationIgnored private var desktopIdleStarted: Date?
     @ObservationIgnored private var fidgetReleaseTask: Task<Void, Never>?
+    @ObservationIgnored private var activityCadence = CompanionActivityCadence()
+    @ObservationIgnored private var lastRenderedCadencePose: String?
+    @ObservationIgnored private var exitingFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var panicUntil: Date?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
     @ObservationIgnored private var music = MusicRotation()
@@ -466,6 +469,15 @@ final class PetDesktopController {
     private func adoptActivity(_ activity: CompanionActivity) -> Bool {
         let changed = activity != lastActivity
         guard changed else { return false }
+        exitingFallbackTask?.cancel()
+        exitingFallbackTask = nil
+        if activity == .none {
+            activityCadence.resetAll()
+        } else {
+            activityCadence.adopt(contextActivity: activity)
+        }
+        clearFidgetHold()
+        lastRenderedCadencePose = nil
         if activity == .none {
             lastIdleSeconds = 0
             desktopIdleStarted = Date()
@@ -571,9 +583,16 @@ final class PetDesktopController {
     private func synchronize(force: Bool = false) {
         guard started else { return }
         let activityChanged = adoptActivity(currentActivity())
+        let now = Date()
+        activityCadence.adopt(contextActivity: lastActivity)
+        if let transition = activityCadence.tick(contextActivity: lastActivity) {
+            applyCadenceTransition(transition)
+        }
         let next = arbiter.state
         let previous = renderedState
-        if next != previous || force || activityChanged {
+        let forced = activityCadence.forcedPoseName(at: now)
+        let cadenceVisualChanged = forced != lastRenderedCadencePose
+        if next != previous || force || activityChanged || cadenceVisualChanged {
             renderedState = next
             render(next, after: previous)
             monitor.suppressAudio(next == .ai(.speaking))
@@ -586,10 +605,40 @@ final class PetDesktopController {
         scheduleUpdate()
     }
 
+    private func applyCadenceTransition(_ transition: CompanionRhythmTransition) {
+        switch transition {
+        case .requestSceneOutro:
+            let scene = CompanionActivityCadence.scenePoseName(for: lastActivity)
+            if reduceMotion {
+                activityCadence.forceEnterRestIfExitingStuck(sceneName: scene)
+            } else {
+                overlay?.finishLooping()
+            }
+            scheduleExitingFallback(sceneName: scene)
+        case .resumeAccompany, .restPoseChanged:
+            break
+        }
+    }
+
+    private func scheduleExitingFallback(sceneName: String?) {
+        exitingFallbackTask?.cancel()
+        exitingFallbackTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return }
+            guard let self, self.activityCadence.phase == .exiting else { return }
+            self.activityCadence.forceEnterRestIfExitingStuck(sceneName: sceneName)
+            self.synchronize(force: true)
+        }
+    }
+
     private func scheduleUpdate() {
         wakeTask?.cancel()
         wakeTask = nil
-        guard let delay = arbiter.secondsUntilUpdate, delay.isFinite else { return }
+        var delay = arbiter.secondsUntilUpdate
+        if let cadence = activityCadence.nextWakeDelay() {
+            if delay == nil || cadence < delay! { delay = cadence }
+        }
+        guard let delay, delay.isFinite else { return }
         wakeTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(max(0.001, delay))) }
             catch { return }
@@ -661,9 +710,14 @@ final class PetDesktopController {
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
-        let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: lastActivity, now: Date())
+        let now = Date()
+        let activityForPose = activityCadence.activityForPose(contextActivity: lastActivity)
+        let ambientRest = activityCadence.phase == .rest ? activityCadence.forcedPoseName(at: now) : nil
+        lastRenderedCadencePose = ambientRest
+        let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: activityForPose, now: now,
+                                     ambientRestPose: ambientRest)
         lockFiniteFidget(ifNeeded: pose, state: state)
-        play(pose)
+        play(pose, now: now)
         if let travel = Self.travelIntent(state: state, pose: pose, blocksTravel: blocksTravel) {
             startTravel(right: travel.right, running: travel.running)
         }
@@ -753,6 +807,22 @@ final class PetDesktopController {
     }
 
     private func clipFinished(_ name: String?) {
+        if activityCadence.shouldSuppressClipFinish(for: name) { return }
+        if activityCadence.phase == .exiting,
+           let name, CompanionActivityCadence.scenePoseNames.contains(name) {
+            exitingFallbackTask?.cancel()
+            exitingFallbackTask = nil
+            activityCadence.sceneOutroFinished(sceneName: name)
+            if started { synchronize(force: true) }
+            return
+        }
+        if activityCadence.phase == .rest {
+            if let name, CompanionRestTiming.isOncePose(name) {
+                activityCadence.notifyRestClipFinished(name)
+                if started { synchronize(force: true) }
+            }
+            return
+        }
         if previewingPoseId != nil {
             previewingPoseId = nil
             previewTravel = nil
@@ -792,9 +862,14 @@ final class PetDesktopController {
         gaitBudget = nil
     }
 
-    private func play(_ pose: PetPose) {
+    private func play(_ pose: PetPose, now: Date = Date()) {
+        let sustain = activityCadence.sustainSceneLoop(now: now)
+        let rest = activityCadence.phase == .rest
+        let exiting = activityCadence.phase == .exiting
+        let playback = PetClipPlaybackOptions.forState(pose.stateName, companionSustain: sustain, restPeriod: rest,
+                                                       companionExiting: exiting)
         overlay?.play(pose.action, facingRight: pose.facingRight, reaction: pose.reaction,
-                      stateName: pose.stateName, immediate: pose.immediate)
+                      stateName: pose.stateName, immediate: pose.immediate, playback: playback)
     }
 
     private func pullBackIfOffscreen(in bounds: CGRect) {
@@ -810,8 +885,11 @@ final class PetDesktopController {
         guard musicTask == nil, started else { return }
         musicTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
+                guard let self else { return }
                 let wait: TimeInterval
-                if let self {
+                if self.music.isListening, self.lastActivity == .music {
+                    wait = max(0.001, self.activityCadence.nextWakeDelay() ?? CompanionActivityCadence.musicSwitchMin)
+                } else if self.music.isListening {
                     let now = self.musicClock()
                     wait = max(0.001, (self.music.deadline ?? now + self.music.interval) - now)
                 } else {
@@ -819,8 +897,13 @@ final class PetDesktopController {
                 }
                 do { try await Task.sleep(for: .seconds(wait)) }
                 catch { return }
-                guard let self, self.music.isListening else { return }
-                if self.music.advance(now: self.musicClock()) {
+                guard self.music.isListening else { return }
+                if self.lastActivity == .music {
+                    if self.activityCadence.consumeMusicSwitch(at: Date()) {
+                        _ = self.poseDirector.advanceCompanionMusic()
+                        self.synchronize(force: true)
+                    }
+                } else if self.music.advance(now: self.musicClock()) {
                     _ = self.poseDirector.tickMusic()
                     self.synchronize(force: true)
                 }

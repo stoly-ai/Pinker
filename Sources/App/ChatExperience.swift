@@ -372,12 +372,14 @@ final class ChatExperience {
             return "没有新的对话需要整理。"
         case .busy:
             return "正在整理，请稍等。"
-        case .rejectedRemoteEndpoint:
-            return "已开启仅本地整理，当前地址不是本机，没有发送。"
         case .completed(let report):
-            var text = "整理完成：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            let status = report.partialFailure == nil ? "整理完成" : "整理部分完成"
+            var text = "\(status)：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            if report.reviewCardsAdded > 0 || report.reviewCardsMerged > 0 {
+                text += "补了 \(report.reviewCardsAdded) 张复习卡，合并了 \(report.reviewCardsMerged) 张重复卡。"
+            }
             if report.partialFailure != nil {
-                text = "整理部分完成：已更新 \(report.aboutEntriesWritten) 条「关于我」，但进度保存遇到异常，可稍后重试。"
+                text += "整理进度保存遇到异常，可稍后重试。"
             }
             if report.summarized { text += "核心印象的摘要已更新。" }
             if report.journalWritten { text += "写了一篇短日记。" }

@@ -39,7 +39,42 @@ struct ReviewCard: Codable, Equatable, Identifiable, Sendable {
     var stage = 0
     var nextReviewAt: Date
     var mastered = false
+    var aliases: [String]? = nil
     var versionHash: String { structuredHash(self) }
+}
+
+struct ReviewCardDraft: Codable, Sendable {
+    var topic: String
+    var question: String
+    var answer: String
+    var aliases: [String]? = nil
+}
+
+struct ReviewCardMerge: Decodable, Sendable {
+    let firstID: String
+    let secondID: String
+    let confidence: String
+}
+
+private extension ReviewCard {
+    var topicKeys: Set<String> {
+        let names = ([topic] + (aliases ?? [])).flatMap { name in
+            let parts = name.split(whereSeparator: { "（()）".contains($0) })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let hasAcronym = parts.contains {
+                $0.range(of: #"^[A-Za-z][A-Za-z0-9-]{1,11}$"#, options: .regularExpression) != nil
+            }
+            return hasAcronym && parts.count == 2 ? [name] + parts : [name]
+        }
+        return Set(names.map(normalized).filter { $0.count >= 2 })
+    }
+
+    func duplicates(_ other: ReviewCard) -> Bool {
+        let punctuation = CharacterSet(charactersIn: "?？。.!！")
+        let first = normalized(question).trimmingCharacters(in: punctuation)
+        let second = normalized(other.question).trimmingCharacters(in: punctuation)
+        return first == second && !topicKeys.isDisjoint(with: other.topicKeys)
+    }
 }
 
 private func structuredHash<T: Encodable>(_ entry: T) -> String {
@@ -71,6 +106,8 @@ private struct AboutMemory: Codable {
     struct Snapshot: Codable {
         var before: [AboutMeEntry]
         var after: [AboutMeEntry]
+        var reviewsBefore: [ReviewCard]? = nil
+        var reviewsAfter: [ReviewCard]? = nil
     }
 }
 
@@ -100,7 +137,7 @@ extension TodoItem: StructuredEntry {
 
 extension ReviewCard: StructuredEntry {
     fileprivate func document(in lane: StructuredMemoryLane) -> MemoryDocument {
-        makeStructuredDocument(in: lane, id: id, title: topic, content: question + "\n" + answer, date: nextReviewAt)
+        makeStructuredDocument(in: lane, id: id, title: topic, content: question + "\n" + answer, date: nextReviewAt, tags: aliases ?? [])
     }
 }
 
@@ -265,13 +302,11 @@ extension MarkdownMemoryStore {
 
     func insertReviewCard(
         topic: String, question: String, answer: String, at date: Date,
-        expectedClearGeneration: Int?, returnExisting: Bool = false
+        expectedClearGeneration: Int?, returnExisting: Bool = false, aliases: [String]? = nil
     ) async throws -> ReviewCard? {
         try mutate(.review, generation: expectedClearGeneration) { (cards: inout [ReviewCard]) in
-            let card = ReviewCard(topic: try checkedText(topic, limit: 512),
-                                  question: try checkedText(question), answer: try checkedText(answer),
-                                  nextReviewAt: try reviewDate(after: 1, from: date))
-            if let existing = cards.first(where: { normalized($0.topic) == normalized(card.topic) }) {
+            let card = try makeReviewCard(ReviewCardDraft(topic: topic, question: question, answer: answer, aliases: aliases), at: date)
+            if let existing = cards.first(where: { $0.duplicates(card) }) {
                 return returnExisting ? existing : nil
             }
             cards.append(card)
@@ -335,35 +370,109 @@ extension MarkdownMemoryStore {
         try withStructuredMemory {
             var value = try aboutMemory()
             guard let snapshot = value.snapshot else { return false }
-            let before = Dictionary(snapshot.before.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let after = Dictionary(snapshot.after.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            var current = Dictionary(value.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            for id in Set(before.keys).union(after.keys) where before[id] != after[id] {
-                guard current[id] == after[id] else { throw MemoryStoreError.versionConflict }
-                current[id] = before[id]
-            }
-            let order = snapshot.before.map(\.id) + value.entries.map(\.id)
-            value.entries = order.compactMap { current.removeValue(forKey: $0) }
+            let original = value
+            value.entries = try restoring(snapshot.before, after: snapshot.after, current: value.entries)
             value.snapshot = nil
-            try saveAbout(value)
+            var reviews: [ReviewCard]?
+            if let before = snapshot.reviewsBefore, let after = snapshot.reviewsAfter {
+                let current: [ReviewCard] = try loadStructured(.review, default: [])
+                reviews = try restoring(before, after: after, current: current)
+            }
+            try saveConsolidation(value, original: original, reviews: reviews)
             return true
         }
     }
 
-    func applyAboutConsolidation(
-        _ entries: [AboutMeEntry], baseline: [AboutMeEntry], expectedClearGeneration: Int
-    ) async throws -> Int {
+    func applyStructuredConsolidation(
+        _ entries: [AboutMeEntry], baseline: [AboutMeEntry], reviewBaseline: [ReviewCard],
+        additions: [ReviewCardDraft], merges: [ReviewCardMerge], at date: Date, expectedClearGeneration: Int
+    ) async throws -> (about: Int, added: Int, merged: Int) {
         try withStructuredMemory(generation: expectedClearGeneration) {
-            var value = try aboutMemory()
-            guard value.entries == baseline else { throw MemoryStoreError.versionConflict }
-            let changed = entries.filter { !baseline.contains($0) }.count +
+            let original = try aboutMemory()
+            guard original.entries == baseline else { throw MemoryStoreError.versionConflict }
+            var value = original
+            let about = entries.filter { !baseline.contains($0) }.count +
                 baseline.filter { old in !entries.contains { $0.id == old.id } }.count
-            guard changed > 0 else { return 0 }
-            value.snapshot = AboutMemory.Snapshot(before: baseline, after: entries)
+            var added = 0
+            var merged = 0
+            var before: [ReviewCard] = []
+            var after: [ReviewCard] = []
+            if !additions.isEmpty || !merges.isEmpty {
+                before = try loadStructured(.review, default: [])
+                after = before
+                let versions = Dictionary(reviewBaseline.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for merge in merges where merge.confidence == "high" && merge.firstID != merge.secondID {
+                    guard let first = after.first(where: { $0.id == merge.firstID }),
+                          let second = after.first(where: { $0.id == merge.secondID }),
+                          versions[first.id] == first, versions[second.id] == second else { continue }
+                    let firstProgress = (first.mastered ? 1 : 0, first.stage)
+                    let secondProgress = (second.mastered ? 1 : 0, second.stage)
+                    let keepFirst = firstProgress > secondProgress ||
+                        (firstProgress == secondProgress && first.nextReviewAt <= second.nextReviewAt)
+                    var keep = keepFirst ? first : second
+                    let discard = keepFirst ? second : first
+                    keep.aliases = cleanAliases((keep.aliases ?? []) + [discard.topic] + (discard.aliases ?? []))
+                    after.removeAll { $0.id == discard.id }
+                    if let index = after.firstIndex(where: { $0.id == keep.id }) { after[index] = keep }
+                    merged += 1
+                }
+                for draft in additions {
+                    guard let card = try? makeReviewCard(draft, at: date),
+                          !after.contains(where: { $0.duplicates(card) }) else { continue }
+                    after.append(card)
+                    added += 1
+                }
+            }
+            guard about > 0 || added > 0 || merged > 0 else { return (0, 0, 0) }
+            let reviewChanged = before != after
+            value.snapshot = AboutMemory.Snapshot(before: baseline, after: entries,
+                                                  reviewsBefore: reviewChanged ? before : nil,
+                                                  reviewsAfter: reviewChanged ? after : nil)
             value.entries = entries
-            try saveAbout(value)
-            return changed
+            try saveConsolidation(value, original: original, reviews: reviewChanged ? after : nil)
+            return (about, added, merged)
         }
+    }
+
+    private func saveConsolidation(_ value: AboutMemory, original: AboutMemory, reviews: [ReviewCard]?) throws {
+        try saveAbout(value)
+        guard let reviews else { return }
+        do {
+            try saveStructured(reviews, lane: .review, documents: reviews.map { $0.document(in: .review) })
+        } catch {
+            try saveAbout(original)
+            throw error
+        }
+    }
+
+    private func restoring<E: StructuredEntry & Equatable>(_ before: [E], after: [E], current: [E]) throws -> [E] {
+        let beforeByID = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let afterByID = Dictionary(after.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var currentByID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for id in Set(beforeByID.keys).union(afterByID.keys) where beforeByID[id] != afterByID[id] {
+            guard currentByID[id] == afterByID[id] else { throw MemoryStoreError.versionConflict }
+            currentByID[id] = beforeByID[id]
+        }
+        return (before.map(\.id) + current.map(\.id)).compactMap { currentByID.removeValue(forKey: $0) }
+    }
+
+    private func makeReviewCard(_ draft: ReviewCardDraft, at date: Date) throws -> ReviewCard {
+        let text = ([draft.topic, draft.question, draft.answer] + (draft.aliases ?? [])).joined(separator: "\n")
+        let secretPattern = #"(?i)(bearer\s+[A-Za-z0-9_.-]{8,}|sk-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_ -]?key|password|密码|密钥)\s*[:：=]\s*\S{4,})"#
+        guard text.range(of: secretPattern, options: .regularExpression) == nil else {
+            throw MemoryStoreError.invalidText
+        }
+        let aliases = cleanAliases(draft.aliases ?? [])
+        return ReviewCard(topic: try checkedText(draft.topic, limit: 512),
+                          question: try checkedText(draft.question), answer: try checkedText(draft.answer),
+                          nextReviewAt: try reviewDate(after: 1, from: date),
+                          aliases: aliases.isEmpty ? nil : aliases)
+    }
+
+    private func cleanAliases(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        let valid = names.compactMap { try? checkedText($0, limit: 120) }
+        return Array(valid.filter { seen.insert(normalized($0)).inserted }.prefix(12))
     }
 
     func structuredDocuments(_ lane: StructuredMemoryLane) throws -> [MemoryDocument] {

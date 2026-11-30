@@ -97,10 +97,11 @@ struct MemoryCaptureFilter {
 struct MemoryCapture {
     static let instruction = """
     正常回复后，可附且仅附一个隐藏标记 <!--PET_MEMORY:{"todos":[],"completedTodos":[],"reviewCards":[],"masteredTopics":[],"aboutNotes":[]}-->。
-    只从本轮用户自己的话提取。没有可记的内容时省略标记，不在可见回复中输出标记或 JSON。
+    待办和风格偏好只从本轮用户自己的话提取。没有可记的内容时省略标记，不在可见回复中输出标记或 JSON。
     todos 元素为 {"title":"具体待办","dueISO8601":"带时区的绝对时间"}，时间不明确就省略。仅捕捉用户确实要做的事，忽略假设、引用和他人安排。
     completedTodos 为已完成事项的原有标题字符串，masteredTopics 为用户明确表示早会了的知识主题字符串。无确定匹配就省略。
-    reviewCards 元素为 {"topic":"具体主题","question":"复习题","answer":"简短答案"}。只有同一主题追问达到两轮、明确说懂了/原来如此/学到了，或跨轮重复询问同类概念时才收录。忽略天气、临时翻译、一次性报错、改文案。
+    reviewCards 元素为 {"topic":"具体主题","question":"复习题","answer":"简短答案","aliases":["同一主题的简称或全称"]}。
+    结合多轮问答判断是否值得复习。同主题的持续追问（包括「它有什么区别」「举个例子」等承接表达）、明确学懂或明确要求以后考我时才生成。第一次普通问题、天气、临时翻译、一次性报错不生成。别名仅列确切同义的名称，不把相关概念当别名。
     aboutNotes 元素为 {"text":"用户明确提出的回答风格偏好","category":"style"}。不要推测隐性偏好，不要记录密钥或密码。
     """
 
@@ -112,7 +113,7 @@ struct MemoryCapture {
     }
 
     func apply(
-        to store: MarkdownMemoryStore, userText: String, context: [ConversationTurn],
+        to store: MarkdownMemoryStore, userText: String,
         date: Date, generation: Int, notice: (@Sendable (MemoryCaptureNotice) -> Void)?
     ) async {
         for todo in objects("todos") {
@@ -144,18 +145,9 @@ struct MemoryCapture {
                       let topic = card["topic"] as? String,
                       let question = card["question"] as? String,
                       let answer = card["answer"] as? String else { continue }
-                let localSignal = Self.hasLearningSignal(topic: topic, userText: userText, context: context)
-                if !localSignal {
-                    guard Self.isStudyTopic(topic, userText: userText),
-                          Self.isQuestion(userText), userText.localizedCaseInsensitiveContains(topic) else { continue }
-                    let prior = (try? await store.priorUserMessages(matching: topic, before: date,
-                                                                   expectedClearGeneration: generation)) ?? []
-                    guard prior.contains(where: { Self.isQuestion($0) && $0.localizedCaseInsensitiveContains(topic) }) else {
-                        continue
-                    }
-                }
+                let aliases = card["aliases"] as? [String]
                 if let entry = try? await store.insertReviewCard(
-                    topic: topic, question: question, answer: answer, at: date, expectedClearGeneration: generation
+                    topic: topic, question: question, answer: answer, at: date, expectedClearGeneration: generation, aliases: aliases
                 ) {
                     notice?(MemoryCaptureNotice(id: entry.id, kind: .reviewCard, summary: entry.topic))
                 }
@@ -192,33 +184,5 @@ struct MemoryCapture {
             signals.contains(where: clause.contains) &&
                 !["没", "还要", "如果", "以后", "等我", "做完后", "开完后", "交完后"].contains(where: clause.contains)
         }
-    }
-
-    static func isQuestion(_ text: String) -> Bool {
-        ["?", "？", "什么", "为何", "为什么", "怎么", "请解释", "举例", "举个例", "区别", "原理", "再讲"].contains(where: text.contains)
-    }
-
-    private static func isStudyTopic(_ topic: String, userText: String) -> Bool {
-        guard topic.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else { return false }
-        let opening = (topic + " " + userText).lowercased()
-        let noise = ["天气", "临时翻译", "翻译一下", "翻译成", "报错码", "改文案", "天气预报", "汇率"]
-        return !noise.contains(where: opening.contains) &&
-            opening.range(of: #"\b(error|http)\s*[45]\d{2}\b"#, options: .regularExpression) == nil
-    }
-
-    static func hasLearningSignal(topic: String, userText: String, context: [ConversationTurn]) -> Bool {
-        let topic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isStudyTopic(topic, userText: userText) else { return false }
-        func refers(_ text: String) -> Bool { text.localizedCaseInsensitiveContains(topic) }
-        if ["懂了", "原来如此", "学到了", "明白了", "理解了"].contains(where: userText.contains),
-           !["没懂", "不懂", "没明白", "不明白"].contains(where: userText.contains) {
-            return refers(userText) || context.last.map { refers($0.user.text) || refers($0.assistant.text) } == true
-        }
-        let earlierQuestion = context.contains { refers($0.user.text) && isQuestion($0.user.text) }
-        if earlierQuestion && refers(userText) && isQuestion(userText) { return true }
-        let followUp = ["为什么", "怎么", "举个例", "举例", "再讲", "再解释", "区别", "具体", "原理", "那如果", "？", "?"]
-        guard followUp.contains(where: userText.contains),
-              let last = context.last else { return false }
-        return (refers(last.user.text) && isQuestion(last.user.text)) || (refers(last.assistant.text) && earlierQuestion)
     }
 }

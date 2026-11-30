@@ -200,28 +200,6 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         try database.search(query, limit: limit, now: now())
     }
 
-    func priorUserMessages(matching topic: String, before date: Date, expectedClearGeneration: Int) async throws -> [String] {
-        try withLock {
-            try requireClearGeneration(expectedClearGeneration)
-            let hits = try database.search(topic, limit: 20, now: now())
-            var byPath: [String: [StoredLine]] = [:]
-            var result: [String] = []
-            for hit in hits where hit.kind == .sessionTurn {
-                guard let ref = try database.lookup(id: hit.documentID), Self.isValidSessionName(ref.path),
-                      let messageID = ref.id.split(separator: "#", maxSplits: 1).last else { continue }
-                if byPath[ref.path] == nil {
-                    byPath[ref.path] = (try? Self.parseLines(readNoFollow(ref.path))) ?? []
-                }
-                if let line = byPath[ref.path]?.first(where: {
-                    $0.messageID == messageID && $0.role == "user" && $0.timestamp < date
-                }) {
-                    result.append(line.text)
-                }
-            }
-            return result
-        }
-    }
-
     func coreMemoryMarkdown() async throws -> String {
         try withLock { try readText(relative: Self.coreDocumentID) }
     }

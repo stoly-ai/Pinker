@@ -168,7 +168,7 @@ struct ChatOrchestrator: Sendable {
                         }
                     }
                     if let structuredStore, let generation, let capture = MemoryCapture(filter.captured) {
-                        await capture.apply(to: structuredStore, userText: userText, context: context, date: now,
+                        await capture.apply(to: structuredStore, userText: userText, date: now,
                                             generation: generation, notice: onMemoryCapture)
                     }
                     continuation.finish()

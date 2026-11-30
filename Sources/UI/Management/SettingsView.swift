@@ -137,7 +137,7 @@ struct SettingsModelView: View {
         Form {
             Section {
                 Picker("厂商", selection: $model.models.preset) {
-                    ForEach(LLMProviderPreset.allCases.filter { $0 != .ollama }, id: \.self) { preset in
+                    ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
                         Text(preset.displayName).tag(preset)
                     }
                 }

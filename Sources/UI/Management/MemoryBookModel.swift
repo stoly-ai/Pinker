@@ -261,7 +261,7 @@ final class MemoryBookModel {
         do {
             let ok = try await provider.undoLastConsolidation()
             if ok {
-                aboutMeEntries = try await provider.loadAboutMe()
+                await loadAll()
                 status = "已撤销上次整理"
             } else {
                 status = "没有可撤销的整理记录"

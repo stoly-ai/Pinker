@@ -10,7 +10,7 @@ struct KeyOnboardingSheet: View {
             Text("后藤一里已经在桌面上。不填也可以先玩，填好后再开始对话。")
                 .foregroundStyle(.secondary)
             Picker("厂商", selection: $model.preset) {
-                ForEach(LLMProviderPreset.allCases.filter { $0 != .ollama }, id: \.self) { preset in
+                ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
                     Text(preset.displayName).tag(preset)
                 }
             }

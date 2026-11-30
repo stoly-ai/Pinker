@@ -195,18 +195,14 @@ final class AppContainer {
         let configuration = try settings.configuration()
         let policy = SleepConsolidationPolicy(
             isEnabled: enabled,
-            localOllamaOnly: false,
             writeDailyJournal: journal,
             highConfidenceThreshold: 0.8,
-            idleThreshold: 10 * 60,
-            localModelName: settings.modelName
+            idleThreshold: 10 * 60
         )
         return SleepConsolidator(
             store: memory,
             client: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
-            endpoint: configuration.baseURL,
-            policy: policy,
-            localTransport: customTransport
+            policy: policy
         )
     }
 }

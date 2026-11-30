@@ -128,13 +128,19 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        defaults.set(LLMProviderPreset.ollama.rawValue, forKey: ModelPreferenceKey.preset)
+        defaults.set("ollama", forKey: ModelPreferenceKey.preset)
         defaults.set("http://127.0.0.1:11434/v1", forKey: ModelPreferenceKey.baseURL)
+        defaults.set("old-local-model", forKey: ModelPreferenceKey.model)
+        defaults.set(true, forKey: "PixelPet.sleep.privacyAcknowledged")
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
 
         let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults)
         XCTAssertEqual(model.preset, .openAI)
         XCTAssertEqual(model.baseURL, LLMProviderPreset.openAI.baseURL.absoluteString)
+        XCTAssertEqual(model.modelName, LLMProviderPreset.openAI.defaultModel)
         XCTAssertFalse(model.hasUsableModel)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
     }
 
     @MainActor
@@ -332,11 +338,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(moved.baseURL.host, "api.deepseek.com")
         XCTAssertEqual(try keys.load(for: "https://api.openai.com"), "sk-openai-secret")
         XCTAssertNil(try keys.load(for: "https://api.deepseek.com"))
-        model.apply(preset: .ollama)
-        let local = try model.configuration()
-        XCTAssertNil(local.apiKey)
-        XCTAssertFalse(local.requiresAPIKey)
-
         model.apply(preset: .deepSeek)
         model.baseURL = "https://user:s3cret@api.openai.com/v1"
         XCTAssertThrowsError(try model.save())
@@ -491,7 +492,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         wired.settings.acknowledgePrivacyAndEnable()
-        wired.settings.models.apply(preset: .ollama)
+        wired.settings.models.keyField = "test-key"
+        try wired.settings.models.save()
         let first = Task { await wired.settings.runSleepNow() }
         var spins = 0
         while !traffic.waiting && spins < 100 {
@@ -634,7 +636,6 @@ private final class ScriptedChatModel: LLMClientProtocol, @unchecked Sendable {
     }
 
     func testConnection() async throws {}
-    func detectLocalOllama() async throws -> URL? { nil }
 }
 
 private final class PausingCoreStore: MemoryStoreProtocol, @unchecked Sendable {

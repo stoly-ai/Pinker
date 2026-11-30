@@ -130,10 +130,11 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         replyScroll.isHidden = hidden
     }
 
-    func showCaptureNotice(_ text: String, autoDismissAfter seconds: TimeInterval = 5, onUndo: @escaping () -> Void) {
+    func showCaptureNotice(_ text: String, autoDismissAfter seconds: TimeInterval = 5, onUndo: (() -> Void)?) {
         captureFadeTask?.cancel()
         captureNoticeLabel.stringValue = text
         captureUndoAction = onUndo
+        captureUndoButton.isHidden = (onUndo == nil)
         captureNoticeRow.alphaValue = 1
         captureNoticeRow.isHidden = false
         layoutContent(above: lastOverlay)

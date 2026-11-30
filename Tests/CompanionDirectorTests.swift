@@ -573,19 +573,34 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertEqual(book2.aboutMeEntries.map(\.text), ["喜欢喝热茶"])
         XCTAssertEqual(book2.todos.map(\.title), ["交周报"])
 
-        // 损坏 todos.json 后重启：状态提示错误，另两栏仍可用
-        let todosFile = memDir.appendingPathComponent("structured/todos.json")
-        if FileManager.default.fileExists(atPath: todosFile.path) {
-            try Data("{broken json".utf8).write(to: todosFile)
-            let container3 = try AppContainer(
-                memoryDirectory: memDir, runtimeDirectory: runDir,
-                keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
-            )
-            let book3 = container3.makeMemoryBook()
-            await book3.loadAll()
-            XCTAssertFalse(book3.status.isEmpty)
-            XCTAssertEqual(book3.aboutMeEntries.map(\.text), ["喜欢喝热茶"])
-        }
+        // 编辑「关于我」并验证真正落盘更新
+        let firstAbout = try XCTUnwrap(book2.aboutMeEntries.first)
+        book2.beginEditAboutMe(firstAbout)
+        book2.editingAboutMeText = "喜欢红茶"
+        await book2.saveEditAboutMe()
+        XCTAssertEqual(book2.status, "已更新")
+
+        let container2b = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: runDir,
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book2b = container2b.makeMemoryBook()
+        await book2b.loadAll()
+        XCTAssertEqual(book2b.aboutMeEntries.map(\.text), ["喜欢红茶"])
+        _ = try await container2b.memory.addReviewCard(topic: "Actor", question: "作用？", answer: "隔离状态", at: Date())
+
+        // 损坏根目录实际的 todos.json 后重启：状态提示错误，另两栏（「关于我」与「复习卡片」）均正常显示
+        let todosFile = memDir.appendingPathComponent("todos.json")
+        try Data("{broken json".utf8).write(to: todosFile)
+        let container3 = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: runDir,
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book3 = container3.makeMemoryBook()
+        await book3.loadAll()
+        XCTAssertFalse(book3.status.isEmpty)
+        XCTAssertEqual(book3.aboutMeEntries.map(\.text), ["喜欢红茶"])
+        XCTAssertEqual(book3.reviewCards.map(\.topic), ["Actor"])
     }
 
     @MainActor
@@ -609,9 +624,24 @@ final class CompanionDirectorTests: XCTestCase {
         book.newTodoTitle = "买猫粮"
         await book.addTodo()
         let savedID = try XCTUnwrap(book.todos.first?.id)
-        await container.deleteCapturedMemory(MemoryCaptureNotice(id: savedID, kind: .todo, summary: "买猫粮"))
+        let notice = MemoryCaptureNotice(id: savedID, kind: .todo, summary: "买猫粮")
+
+        let undone = expectation(description: "hud undo deletes from store")
+        let hud = BubbleHUDPanel { _ in }
+        hud.showCaptureNotice("已顺手记下：\(notice.summary)", autoDismissAfter: 0) {
+            Task { @MainActor in
+                await container.deleteCapturedMemory(notice)
+                undone.fulfill()
+            }
+        }
+        hud.performCaptureUndoForTests()
+        await fulfillment(of: [undone], timeout: 2)
         await book.loadAll()
         XCTAssertTrue(book.todos.isEmpty)
+
+        // 不可撤销的通知传 nil 时不触发撤销
+        hud.showCaptureNotice("已完成：买猫粮", autoDismissAfter: 0, onUndo: nil)
+        XCTAssertTrue(hud.chromeLabelsForTests.contains("已完成：买猫粮"))
     }
 
     @MainActor

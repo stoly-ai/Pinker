@@ -87,18 +87,18 @@ final class AppContainer {
         return MemoryBookDataProvider(
             loadAboutMe: {
                 try await store.listAboutMe().map {
-                    AboutMeEntryView(id: $0.id, text: $0.text, category: $0.category.rawValue, updatedAt: $0.updatedAt)
+                    AboutMeEntryView(id: $0.id, text: $0.text, category: $0.category.rawValue, updatedAt: $0.updatedAt, versionHash: $0.versionHash)
                 }
             },
             addAboutMe: { text in
                 let saved = try await store.upsertAboutMe(AboutMeEntry(text: text, category: .preference))
-                return AboutMeEntryView(id: saved.id, text: saved.text, category: saved.category.rawValue, updatedAt: saved.updatedAt)
+                return AboutMeEntryView(id: saved.id, text: saved.text, category: saved.category.rawValue, updatedAt: saved.updatedAt, versionHash: saved.versionHash)
             },
-            updateAboutMe: { id, text in
+            updateAboutMe: { id, text, expectedHash in
                 let list = try await store.listAboutMe()
                 guard var entry = list.first(where: { $0.id == id }) else { return }
                 entry.text = text
-                _ = try await store.updateAboutMe(entry, expectedHash: entry.versionHash)
+                _ = try await store.updateAboutMe(entry, expectedHash: expectedHash ?? entry.versionHash)
             },
             deleteAboutMe: { id in
                 let list = try await store.listAboutMe()

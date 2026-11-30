@@ -14,6 +14,7 @@ struct AboutMeEntryView: Identifiable, Equatable, Sendable {
     var text: String
     var category: String
     var updatedAt: Date
+    var versionHash: String? = nil
 }
 
 struct TodoItemView: Identifiable, Equatable, Sendable {
@@ -34,7 +35,7 @@ struct ReviewCardView: Identifiable, Equatable, Sendable {
 struct MemoryBookDataProvider: Sendable {
     var loadAboutMe: @Sendable () async throws -> [AboutMeEntryView] = { [] }
     var addAboutMe: @Sendable (String) async throws -> AboutMeEntryView
-    var updateAboutMe: @Sendable (String, String) async throws -> Void = { _, _ in }
+    var updateAboutMe: @Sendable (String, String, String?) async throws -> Void = { _, _, _ in }
     var deleteAboutMe: @Sendable (String) async throws -> Void = { _ in }
     var undoLastConsolidation: @Sendable () async throws -> Bool = { false }
 
@@ -58,7 +59,7 @@ struct MemoryBookDataProvider: Sendable {
         return MemoryBookDataProvider(
             loadAboutMe: { await box.listAboutMe() },
             addAboutMe: { text in await box.addAboutMe(text) },
-            updateAboutMe: { id, text in await box.updateAboutMe(id: id, text: text) },
+            updateAboutMe: { id, text, _ in await box.updateAboutMe(id: id, text: text) },
             deleteAboutMe: { id in await box.deleteAboutMe(id: id) },
             undoLastConsolidation: { await box.undoLastConsolidation() },
             loadTodos: { await box.listTodos() },
@@ -181,20 +182,16 @@ final class MemoryBookModel {
     }
 
     func loadAll() async {
-        do {
-            async let a = provider.loadAboutMe()
-            async let t = provider.loadTodos()
-            async let r = provider.loadReviewCards()
-            async let errs = provider.loadReadErrors()
-            aboutMeEntries = try await a
-            todos = try await t
-            reviewCards = try await r
-            let readErrors = await errs
-            if !readErrors.isEmpty {
-                status = readErrors.values.joined(separator: "；")
-            }
-        } catch {
-            status = error.localizedDescription
+        var errors: [String] = []
+        do { aboutMeEntries = try await provider.loadAboutMe() } catch { errors.append(error.localizedDescription) }
+        do { todos = try await provider.loadTodos() } catch { errors.append(error.localizedDescription) }
+        do { reviewCards = try await provider.loadReviewCards() } catch { errors.append(error.localizedDescription) }
+        let readErrors = await provider.loadReadErrors()
+        if !readErrors.isEmpty {
+            errors.append(contentsOf: readErrors.map { "\($0.key): \($0.value)" })
+        }
+        if !errors.isEmpty {
+            status = errors.joined(separator: "；")
         }
     }
 
@@ -220,12 +217,10 @@ final class MemoryBookModel {
         guard let id = editingAboutMeID else { return }
         let text = editingAboutMeText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let expectedHash = aboutMeEntries.first(where: { $0.id == id })?.versionHash
         do {
-            try await provider.updateAboutMe(id, text)
-            if let idx = aboutMeEntries.firstIndex(where: { $0.id == id }) {
-                aboutMeEntries[idx].text = text
-                aboutMeEntries[idx].updatedAt = Date()
-            }
+            try await provider.updateAboutMe(id, text, expectedHash)
+            aboutMeEntries = try await provider.loadAboutMe()
             editingAboutMeID = nil
             editingAboutMeText = ""
             status = "已更新"

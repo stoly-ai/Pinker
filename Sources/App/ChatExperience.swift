@@ -67,12 +67,14 @@ final class ChatExperience {
             }
             return container.reply(to: text, incognito: incognito) { notice in
                 Task { @MainActor [weak self] in
-                    self?.showCaptureNotice("已顺手记下：\(notice.summary)") {
+                    let canUndo = (notice.kind == .todo || notice.kind == .reviewCard || notice.kind == .aboutMe)
+                    let undo: (() -> Void)? = canUndo ? {
                         Task { @MainActor [weak self] in
                             await self?.container?.deleteCapturedMemory(notice)
                             await self?.memoryBook?.loadAll()
                         }
-                    }
+                    } : nil
+                    self?.showCaptureNotice("已顺手记下：\(notice.summary)", onUndo: undo)
                 }
             }
         }
@@ -152,7 +154,7 @@ final class ChatExperience {
         }
     }
 
-    func showCaptureNotice(_ summary: String, onUndo: @escaping () -> Void) {
+    func showCaptureNotice(_ summary: String, onUndo: (() -> Void)?) {
         hud?.showCaptureNotice(summary, onUndo: onUndo)
     }
 

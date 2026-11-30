@@ -90,7 +90,8 @@ struct PetPoseDirector {
     }
 
     mutating func pose(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
-              now: Date, calendar: Calendar = .current) -> PetPose {
+              now: Date, calendar: Calendar = .current, forcedStateName: String? = nil) -> PetPose {
+        if let forcedStateName { return PetPose.named(forcedStateName) }
         if scenePose(activity) != nil || state != .idle(.daydreaming) {
             fidgetPose = nil
         }

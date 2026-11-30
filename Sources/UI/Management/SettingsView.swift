@@ -12,7 +12,6 @@ final class SettingsModel {
     var consolidating = false
     var diagnostics: DiagnosticReport
     var companionPace: CompanionPace
-    var quietVideoCompanion: Bool
     var petName: () -> String
     var loginEnabled: () -> Bool
     var setLoginEnabled: (Bool) -> Void
@@ -43,11 +42,6 @@ final class SettingsModel {
         self.runSleepNow = runSleepNow
         self.loadDiagnostics = loadDiagnostics
         companionPace = CompanionPace(rawValue: defaults.string(forKey: ModelPreferenceKey.companionPace) ?? "") ?? .quiet
-        if defaults.object(forKey: ModelPreferenceKey.quietVideoCompanion) == nil {
-            quietVideoCompanion = true
-        } else {
-            quietVideoCompanion = defaults.bool(forKey: ModelPreferenceKey.quietVideoCompanion)
-        }
         diagnostics = DiagnosticReport.make(
             accessibilityTrusted: false, baseURL: nil)
     }
@@ -55,11 +49,6 @@ final class SettingsModel {
     func setCompanionPace(_ pace: CompanionPace) {
         companionPace = pace
         defaults.set(pace.rawValue, forKey: ModelPreferenceKey.companionPace)
-    }
-
-    func setQuietVideoCompanion(_ enabled: Bool) {
-        quietVideoCompanion = enabled
-        defaults.set(enabled, forKey: ModelPreferenceKey.quietVideoCompanion)
     }
 
     var onSleepEnabledChanged: (Bool) -> Void = { _ in }
@@ -132,11 +121,8 @@ struct SettingsToolsView: View {
                     }
                 }
                 Toggle("开机自启", isOn: Binding(get: { model.loginEnabled() }, set: model.setLoginEnabled))
-                Toggle("安静陪看视频", isOn: Binding(get: { model.quietVideoCompanion }, set: model.setQuietVideoCompanion))
             } header: {
                 Text("宠物与开机")
-            } footer: {
-                Text("开启后，陪你看片时只循环「看电视」动作，不会每隔约 8 秒站起来重播；连续看满 10 分钟会先空闲 4 分钟再回来。关闭视频页后立即退出陪看。")
             }
 
             Section {

@@ -55,11 +55,18 @@ enum PetClipLoopMode: Equatable {
 
 enum PetClipPolicy {
     static let timedLoopSeconds: TimeInterval = 8
-    /// 开启时 `watch_tv` 只循环播片内循环段，不 8 秒站起来重播。
-    nonisolated(unsafe) static var sustainVideoLoop = false
+    /// 五大情境伴随期：情境动作只循环中段，不受 8 秒截断。
+    nonisolated(unsafe) static var sustainCompanionLoop = false
+
+    static let sustainedScenePoses: Set<String> = [
+        "watch_tv", "play_game", "review", "play_phone",
+        "strumming_guitar", "strumming_guitar_2", "play_guitar",
+    ]
 
     static func mode(for stateName: String?) -> PetClipLoopMode {
-        if sustainVideoLoop, stateName == "watch_tv" { return .forever }
+        if sustainCompanionLoop, let stateName, sustainedScenePoses.contains(stateName) {
+            return .forever
+        }
         switch stateName {
         case "walk", "walk_left", "run_left", "run_right": return .untilTold
         case "waving", "jumping": return .once
@@ -71,7 +78,9 @@ enum PetClipPolicy {
     }
 
     static func timedLoopSeconds(for stateName: String?) -> TimeInterval? {
-        if sustainVideoLoop, stateName == "watch_tv" { return nil }
+        if sustainCompanionLoop, let stateName, sustainedScenePoses.contains(stateName) {
+            return nil
+        }
         switch stateName {
         case "watch_tv", "play_game", "play_guitar", "strumming_guitar",
              "strumming_guitar_2", "play_phone", "eat":

@@ -38,11 +38,7 @@ final class SleepConsolidatorTests: XCTestCase {
     }
 
     func testCloudAutomaticRunRechecksPowerAndContinueAfterModelReturns() async throws {
-        try await verifyInterruptedAutomaticModelRun(localOnly: false)
-    }
-
-    func testOllamaAutomaticRunRechecksPowerAndContinueAfterModelReturns() async throws {
-        try await verifyInterruptedAutomaticModelRun(localOnly: true)
+        try await verifyInterruptedAutomaticModelRun()
     }
 
     func testAutomaticLegacyResumeRechecksPowerAndContinueBeforeWriting() async throws {
@@ -62,8 +58,7 @@ final class SleepConsolidatorTests: XCTestCase {
             let state = AutomaticRunState()
             let hold = Hold()
             let resumed = SleepConsolidator(
-                store: store, client: llm, endpoint: URL(string: "https://example.invalid/v1")!,
-                policy: policy(enabled: true, journal: false, localOnly: false),
+                store: store, client: llm, policy: policy(enabled: true, journal: false),
                 conditions: state, legacyMode: true
             )
             resumed.onBeforeMutation = { await hold.wait() }
@@ -139,7 +134,7 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertEqual(llm.calls, 1)
     }
 
-    private func verifyInterruptedAutomaticModelRun(localOnly: Bool) async throws {
+    private func verifyInterruptedAutomaticModelRun() async throws {
         let store = try makeStore()
         try await store.recordTurn(turn(session: "auto", id: "automatic-turn", text: "我爱喝茶", at: stamp()))
         let plan = #"{"upserts":[{"text":"喜欢喝茶","category":"preference"}],"removeIDs":[]}"#
@@ -147,24 +142,12 @@ final class SleepConsolidatorTests: XCTestCase {
             let state = AutomaticRunState()
             let hold = Hold()
             let llm = ScriptedLLM { _ in
-                if localOnly {
-                    XCTFail("本机整理不得调用常规模型")
-                } else {
-                    await hold.wait()
-                }
+                await hold.wait()
                 return plan
             }
-            let transport = SSETransport(body: plan).transport
-            let local = LLMTransport { request in
-                XCTAssertEqual(request.url?.host, "127.0.0.1")
-                await hold.wait()
-                return try await transport.fetch(request)
-            }
-            let endpoint = localOnly ? "http://127.0.0.1:11434/v1" : "https://example.invalid/v1"
             let engine = SleepConsolidator(
-                store: store, client: llm, endpoint: URL(string: endpoint)!,
-                policy: policy(enabled: true, journal: false, localOnly: localOnly),
-                conditions: state, localTransport: local
+                store: store, client: llm, policy: policy(enabled: true, journal: false),
+                conditions: state
             )
             try await interruptAutomaticRun(engine, hold: hold, state: state, losePower: losePower)
             let entries = try await store.listAboutMe()
@@ -191,70 +174,6 @@ final class SleepConsolidatorTests: XCTestCase {
             let result = try await run.value
             XCTFail("在途条件失效后应停止整理，得到 \(result)")
         } catch is CancellationError {}
-    }
-
-    func testLocalOllamaOnlyRejectsRemoteAndAllowsLoopback() async throws {
-        let store = try makeStore()
-        let decoy = ScriptedLLM { _ in
-            XCTFail("不应该把整理发给另一个客户端")
-            return Self.quietPlan()
-        }
-        let blocked = ["https://127.0.0.1:11434/v1", "http://user:pass@127.0.0.1:11434/v1", "http://evil.example/v1", "http://127.0.0.1.evil.com/v1"]
-        for raw in blocked {
-            let engine = SleepConsolidator(
-                store: store,
-                client: decoy,
-                endpoint: URL(string: raw)!,
-                policy: policy(enabled: true, journal: false, localOnly: true),
-                conditions: FixedConsolidationCondition(ready: true),
-                localTransport: SSETransport(body: Self.quietPlan()).transport,
-                legacyMode: true
-            )
-            let rejected = try await engine.runNow()
-            XCTAssertEqual(rejected, .rejectedRemoteEndpoint)
-        }
-        XCTAssertEqual(decoy.calls, 0)
-
-        let session = try await store.rotateSessionIfIdle(at: stamp(), idleTimeout: 1800)
-        try await store.recordTurn(turn(session: session, id: "u-local", text: "只在本机整理", at: stamp()))
-        let seen = URLBox()
-        let local = SleepConsolidator(
-            store: store,
-            client: decoy,
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: false, localOnly: true),
-            conditions: FixedConsolidationCondition(ready: true),
-            localTransport: SSETransport(body: Self.quietPlan(), seen: seen).transport,
-            legacyMode: true
-        )
-        let done = try await local.runNow()
-        guard case .completed = done else {
-            XCTFail("本机地址应该允许整理")
-            return
-        }
-        XCTAssertEqual(decoy.calls, 0)
-        XCTAssertEqual(seen.value?.host, "127.0.0.1")
-        XCTAssertEqual(LoopbackOllama.accepts(URL(string: "http://example.com/steal")!), false)
-        let allowed = URL(string: "http://127.0.0.1:11434/v1/chat/completions")!
-        let request = URLRequest(url: allowed)
-        let redirected = URLRequest(url: URL(string: "http://example.com/steal")!)
-        let httpSession = URLSession(configuration: .ephemeral)
-        let task = httpSession.dataTask(with: allowed)
-        let guardDecision = await LoopbackOllama.RedirectGuard().urlSession(
-            httpSession,
-            task: task,
-            willPerformHTTPRedirection: HTTPURLResponse(url: allowed, statusCode: 302, httpVersion: nil, headerFields: nil)!,
-            newRequest: redirected
-        )
-        XCTAssertNil(guardDecision)
-        let stayed = await LoopbackOllama.RedirectGuard().urlSession(
-            httpSession,
-            task: task,
-            willPerformHTTPRedirection: HTTPURLResponse(url: allowed, statusCode: 302, httpVersion: nil, headerFields: nil)!,
-            newRequest: request
-        )
-        XCTAssertEqual(stayed?.url, allowed)
-        task.cancel()
     }
 
     func testWatermarkFollowsMessageIdentityNotLineOrderAndSecondRunIsIdle() async throws {
@@ -375,8 +294,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let engine = SleepConsolidator(
             store: store,
             client: broken,
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -395,8 +313,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let failedEngine = SleepConsolidator(
             store: store,
             client: failing,
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -418,8 +335,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let wrote = SleepConsolidator(
             store: store,
             client: ok,
-            endpoint: URL(string: "http://localhost:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -666,47 +582,6 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertEqual(stillThere.map(\.documentID), [kept])
         let rejectedText = try await store.search("拒绝后的新词", limit: 3)
         XCTAssertTrue(rejectedText.isEmpty)
-    }
-
-    func testBracketedIPv6LoopbackUsesTheSelectedLocalModel() async throws {
-        let endpoint = try XCTUnwrap(URL(string: "http://[::1]:11434/v1"))
-        XCTAssertTrue(LoopbackOllama.accepts(endpoint))
-        let store = try makeStore()
-        let session = try await store.rotateSessionIfIdle(at: stamp(), idleTimeout: 1800)
-        try await store.recordTurn(turn(session: session, id: "u-ipv6", text: "用指定的本机模型", at: stamp()))
-        let decoy = ScriptedLLM { _ in
-            XCTFail("不应该把整理发给另一个客户端")
-            return Self.quietPlan()
-        }
-        let seen = URLBox()
-        let captured = DataBox()
-        let engine = SleepConsolidator(
-            store: store,
-            client: decoy,
-            endpoint: endpoint,
-            policy: SleepConsolidationPolicy(
-                isEnabled: true,
-                localOllamaOnly: true,
-                writeDailyJournal: false,
-                highConfidenceThreshold: 0.8,
-                idleThreshold: 600,
-                localModelName: "pet-local"
-            ),
-            conditions: FixedConsolidationCondition(ready: true),
-            localTransport: SSETransport(body: Self.quietPlan(), seen: seen, captured: captured).transport,
-            legacyMode: true
-        )
-        let done = try await engine.runNow()
-        guard case .completed = done else {
-            XCTFail("带方括号的 IPv6 本机地址应该通过")
-            return
-        }
-        XCTAssertEqual(decoy.calls, 0)
-        let requested = try XCTUnwrap(seen.value)
-        XCTAssertTrue(LoopbackOllama.accepts(requested))
-        let data = try XCTUnwrap(captured.value)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(json["model"] as? String, "pet-local")
     }
 
     func testConfidenceEndpointsZeroAndOneParseAndBooleansDoNot() async throws {
@@ -979,8 +854,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let older = SleepConsolidator(
             store: store,
             client: ScriptedLLM { _ in oldPlan },
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -1232,8 +1106,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let engine = SleepConsolidator(
             store: store,
             client: llm,
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -1264,8 +1137,7 @@ final class SleepConsolidatorTests: XCTestCase {
         let live = SleepConsolidator(
             store: store,
             client: ScriptedLLM { _ in plan },
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: true, journal: true, localOnly: false),
+            policy: policy(enabled: true, journal: true),
             conditions: FixedConsolidationCondition(ready: true),
             legacyMode: true
         )
@@ -1398,17 +1270,15 @@ final class SleepConsolidatorTests: XCTestCase {
         SleepConsolidator(
             store: store,
             client: llm,
-            endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
-            policy: policy(enabled: enabled, journal: false, localOnly: false),
+            policy: policy(enabled: enabled, journal: false),
             conditions: FixedConsolidationCondition(ready: ready),
             legacyMode: true
         )
     }
 
-    private func policy(enabled: Bool, journal: Bool, localOnly: Bool) -> SleepConsolidationPolicy {
+    private func policy(enabled: Bool, journal: Bool) -> SleepConsolidationPolicy {
         SleepConsolidationPolicy(
             isEnabled: enabled,
-            localOllamaOnly: localOnly,
             writeDailyJournal: journal,
             highConfidenceThreshold: 0.8,
             idleThreshold: 600
@@ -1549,14 +1419,6 @@ private final class Hold: @unchecked Sendable {
     }
 }
 
-private final class URLBox: @unchecked Sendable {
-    var value: URL?
-}
-
-private final class DataBox: @unchecked Sendable {
-    var value: Data?
-}
-
 private final class CallCount: @unchecked Sendable {
     var value = 0
 }
@@ -1578,37 +1440,6 @@ private final class FailGate: @unchecked Sendable {
         let hit = seen == failAt
         lock.unlock()
         if hit { throw TransientWriteFailure() }
-    }
-}
-
-private final class SSETransport: @unchecked Sendable {
-    var body: String
-    var seen: URLBox?
-    var captured: DataBox?
-    init(body: String, seen: URLBox? = nil, captured: DataBox? = nil) {
-        self.body = body
-        self.seen = seen
-        self.captured = captured
-    }
-
-    var transport: LLMTransport {
-        let body = body
-        let seen = seen
-        let captured = captured
-        return LLMTransport { request in
-            seen?.value = request.url
-            captured?.value = request.httpBody
-            let escaped = body
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: "\\n")
-            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
-            let stream = AsyncThrowingStream<Data, Error> { continuation in
-                continuation.yield(Data(payload.utf8))
-                continuation.finish()
-            }
-            return LLMTransportResponse(statusCode: 200, body: stream)
-        }
     }
 }
 
@@ -1649,5 +1480,4 @@ private final class ScriptedLLM: LLMClientProtocol, @unchecked Sendable {
 
     func testConnection() async throws {}
 
-    func detectLocalOllama() async throws -> URL? { nil }
 }

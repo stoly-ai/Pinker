@@ -19,7 +19,6 @@ struct KeyOnboardingSheet: View {
             TextField("Model", text: $model.modelName)
             SecureField("API Key", text: $model.keyField)
             HStack {
-                Button("自动探测本地 Ollama") { Task { await model.detectOllama() } }
                 Button("测试连接") { Task { await model.testConnection() } }
             }
             Text(model.status).font(.callout)

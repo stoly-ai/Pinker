@@ -163,53 +163,66 @@ final class AppContainer {
         }
     }
 
-    func pendingSleepEstimate(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationEstimate {
-        try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).estimatePendingBatch()
+    func pendingSleepEstimate(enabled: Bool, journal: Bool) async throws -> SleepConsolidationEstimate {
+        try await makeConsolidator(enabled: enabled, journal: journal).estimatePendingBatch()
     }
 
-    func consolidateNow(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+    func consolidateNow(enabled: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+        guard enabled, hasCloudSleepConsent() else { return .disabled }
         if consolidating { return .busy }
         consolidating = true
         defer { consolidating = false }
-        return try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
+        return try await makeConsolidator(enabled: enabled, journal: journal).runNow()
     }
 
     func consolidateAutomatically(
         enabled: Bool,
-        localOnly: Bool,
         journal: Bool,
         shouldContinue: (@Sendable () async -> Bool)? = nil
     ) async throws -> SleepConsolidationResult {
+        guard enabled, hasCloudSleepConsent() else { return .disabled }
         if consolidating { return .busy }
         consolidating = true
         defer { consolidating = false }
         return try await makeConsolidator(
             enabled: enabled,
-            localOnly: localOnly,
             journal: journal
-        ).runAutomatically(shouldContinue: shouldContinue)
+        ).runAutomatically(shouldContinue: { [weak self] in
+            guard await self?.hasCloudSleepConsent() == true else { return false }
+            return await shouldContinue?() ?? true
+        })
+    }
+
+    func hasCloudSleepConsent() -> Bool {
+        guard defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy) else {
+            if defaults.bool(forKey: ModelPreferenceKey.sleepEnabled) {
+                defaults.set(false, forKey: ModelPreferenceKey.sleepEnabled)
+            }
+            return false
+        }
+        return true
     }
 
     private func makeConsolidator(
         enabled: Bool,
-        localOnly: Bool,
         journal: Bool
     ) throws -> SleepConsolidator {
         let configuration = try settings.configuration()
         let policy = SleepConsolidationPolicy(
             isEnabled: enabled,
-            localOllamaOnly: localOnly,
             writeDailyJournal: journal,
             highConfidenceThreshold: 0.8,
-            idleThreshold: 10 * 60,
-            localModelName: settings.modelName
+            idleThreshold: 10 * 60
         )
+        let transport = customTransport ?? .urlSession()
+        let authorizedTransport = LLMTransport { [weak self] request in
+            guard await self?.hasCloudSleepConsent() == true else { throw CancellationError() }
+            return try await transport.fetch(request)
+        }
         return SleepConsolidator(
             store: memory,
-            client: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
-            endpoint: configuration.baseURL,
-            policy: policy,
-            localTransport: customTransport
+            client: LLMClient(configuration: configuration, transport: authorizedTransport),
+            policy: policy
         )
     }
 }

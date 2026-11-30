@@ -38,8 +38,6 @@ protocol LLMClientProtocol: Sendable {
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error>
     /// Tests the current provider and model configuration.
     func testConnection() async throws
-    /// Returns the local Ollama URL when found. An absent server returns nil.
-    func detectLocalOllama() async throws -> URL?
 }
 
 enum IntentRoute: Equatable, Sendable {

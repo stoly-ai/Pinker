@@ -5,7 +5,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
     case deepSeek
     case tongyiQianwen
     case siliconFlow
-    case ollama
 
     var displayName: String {
         switch self {
@@ -13,7 +12,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return "DeepSeek"
         case .tongyiQianwen: return "通义千问"
         case .siliconFlow: return "硅基流动"
-        case .ollama: return "本地 Ollama"
         }
     }
 
@@ -23,7 +21,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return URL(string: "https://api.deepseek.com/v1")!
         case .tongyiQianwen: return URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
         case .siliconFlow: return URL(string: "https://api.siliconflow.cn/v1")!
-        case .ollama: return URL(string: "http://127.0.0.1:11434/v1")!
         }
     }
 
@@ -33,11 +30,9 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return "deepseek-chat"
         case .tongyiQianwen: return "qwen-plus"
         case .siliconFlow: return "deepseek-ai/DeepSeek-V3"
-        case .ollama: return "llama3.2"
         }
     }
 
-    var requiresAPIKey: Bool { self != .ollama }
 }
 
 struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
@@ -50,7 +45,7 @@ struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
         baseURL = preset.baseURL
         self.model = model ?? preset.defaultModel
         self.apiKey = apiKey
-        requiresAPIKey = preset.requiresAPIKey
+        requiresAPIKey = true
     }
 
     init(baseURL: URL, model: String, apiKey: String?, requiresAPIKey: Bool) {
@@ -255,30 +250,6 @@ struct LLMClient: LLMClientProtocol {
             throw Self.publicError(error, key: configuration.apiKey, url: request.url)
         }
         try Self.ensureModelListed(body, model: configuration.model, key: configuration.apiKey)
-    }
-
-    func detectLocalOllama() async throws -> URL? {
-        guard let url = URL(string: "http://127.0.0.1:11434/api/tags") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 1.5
-        do {
-            let response = try await transport.fetch(request)
-            guard response.statusCode == 200 else { return nil }
-            var data = Data()
-            for try await chunk in response.body {
-                guard chunk.count <= LLMTransport.maxResponseBytes - data.count else {
-                    throw LLMClientError.invalidResponse
-                }
-                data.append(chunk)
-            }
-            guard !data.isEmpty, (try? JSONSerialization.jsonObject(with: data)) != nil else { return nil }
-            return URL(string: "http://127.0.0.1:11434/v1")
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
     }
 
     private static func ensureKey(_ configuration: LLMClientConfiguration) throws {

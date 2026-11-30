@@ -124,22 +124,61 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testModelProbeFindsOllamaWithoutEchoingAKey() async throws {
+    func testLegacyLocalSleepWithoutConsentDisablesMigrationAndBlocksBothRequests() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        defaults.set(true, forKey: "PixelPet.sleep.localOllamaOnly")
+        let keys = InMemoryAPIKeyStore()
+        try keys.save("test-only", for: "https://api.openai.com")
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory"), runtimeDirectory: root.appendingPathComponent("Runtime"),
+            keys: keys, defaults: defaults, transport: LLMTransport { _ in
+                XCTFail("没有云端同意时不能发送请求")
+                throw URLError(.unsupportedURL)
+            }, startWatcher: false
+        )
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
+        XCTAssertNil(defaults.object(forKey: "PixelPet.sleep.localOllamaOnly"))
+        let now = Date(timeIntervalSince1970: 1_796_000_000)
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: "migration", user: ConversationMessage(id: "u-migration", text: "合成数据", timestamp: now),
+            assistant: ConversationMessage(id: "a-migration", text: "回复", timestamp: now)
+        ))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let automatic = try await container.consolidateAutomatically(enabled: true, journal: false)
+        XCTAssertEqual(automatic, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let manual = try await container.consolidateNow(enabled: true, journal: false)
+        XCTAssertEqual(manual, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        let watermark = try await container.memory.distillationWatermark()
+        XCTAssertNil(watermark)
+    }
+
+    @MainActor
+    func testStoredOllamaPresetMigratesToCloudPreset() async throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults, transport: LLMTransport { request in
-            let url = request.url?.absoluteString ?? ""
-            if url.contains("11434") {
-                return LLMTransportResponse(statusCode: 200, body: Self.bytes("{\"models\":[]}"))
-            }
-            return LLMTransportResponse(statusCode: 401, body: Self.bytes(""))
-        })
-        await model.detectOllama()
-        XCTAssertEqual(model.preset, .ollama)
-        XCTAssertTrue(model.baseURL.contains("127.0.0.1:11434"))
-        XCTAssertTrue(model.status.contains("已发现"))
-        XCTAssertTrue(model.hasUsableModel)
+        defaults.set("ollama", forKey: ModelPreferenceKey.preset)
+        defaults.set("http://127.0.0.1:11434/v1", forKey: ModelPreferenceKey.baseURL)
+        defaults.set("old-local-model", forKey: ModelPreferenceKey.model)
+        defaults.set(true, forKey: "PixelPet.sleep.privacyAcknowledged")
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+
+        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults)
+        XCTAssertEqual(model.preset, .openAI)
+        XCTAssertEqual(model.baseURL, LLMProviderPreset.openAI.baseURL.absoluteString)
+        XCTAssertEqual(model.modelName, LLMProviderPreset.openAI.defaultModel)
+        XCTAssertFalse(model.hasUsableModel)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
     }
 
     @MainActor
@@ -195,10 +234,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         settings.acknowledgePrivacyAndEnable()
         XCTAssertTrue(settings.sleepEnabled)
         XCTAssertTrue(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
-        settings.localOllamaOnly = true
         settings.writeDailyJournal = true
         settings.persistSleepOptions()
-        XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepLocalOnly), true)
         XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepJournal), true)
         await settings.runSleepNow()
         XCTAssertEqual(ran, 1)
@@ -221,6 +258,11 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         window.open()
         XCTAssertEqual(activation.policies, [.regular])
         XCTAssertEqual(activation.activations, 1)
+        let opened = try? XCTUnwrap(content.window)
+        XCTAssertEqual(opened?.contentLayoutRect.width ?? 0, 660, accuracy: 1)
+        opened?.setContentSize(NSSize(width: 1200, height: 900))
+        window.open()
+        XCTAssertLessThanOrEqual(opened?.contentLayoutRect.width ?? 9999, 760)
         window.windowWillClose(Notification(name: NSWindow.willCloseNotification))
         XCTAssertEqual(activation.policies, [.regular, .accessory])
         XCTAssertTrue(window.releasedContent)
@@ -339,11 +381,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(moved.baseURL.host, "api.deepseek.com")
         XCTAssertEqual(try keys.load(for: "https://api.openai.com"), "sk-openai-secret")
         XCTAssertNil(try keys.load(for: "https://api.deepseek.com"))
-        model.apply(preset: .ollama)
-        let local = try model.configuration()
-        XCTAssertNil(local.apiKey)
-        XCTAssertFalse(local.requiresAPIKey)
-
         model.apply(preset: .deepSeek)
         model.baseURL = "https://user:s3cret@api.openai.com/v1"
         XCTAssertThrowsError(try model.save())
@@ -397,7 +434,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testManualConsolidationUsesTheConfiguredLocalModelAndThenFindsNothingNew() async throws {
+    func testManualConsolidationUsesConfiguredCloudModelAndThenFindsNothingNew() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-wire-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -437,20 +474,23 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         wired.settings.models.apply(preset: .openAI)
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 0)
-        XCTAssertTrue(wired.settings.sleepHint.contains("没有发送"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理中途出错"))
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
         let blocked = try await container.memory.search("周末散步", limit: 5)
         XCTAssertFalse(blocked.contains { $0.kind == .memory })
 
-        wired.settings.models.apply(preset: .ollama)
-        wired.settings.models.modelName = "pixel-pet-local"
+        wired.settings.models.apply(preset: .deepSeek)
+        wired.settings.models.keyField = "sk-test"
+        try wired.settings.models.save()
+        wired.settings.models.modelName = "pixel-pet-cloud"
+        try wired.settings.models.save()
         wired.settings.writeDailyJournal = true
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 1)
-        XCTAssertEqual(traffic.hosts, ["127.0.0.1"])
+        XCTAssertEqual(traffic.hosts, ["api.deepseek.com"])
         let body = try XCTUnwrap(traffic.bodies.first)
         let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
-        XCTAssertTrue(posted.contains("pixel-pet-local"))
+        XCTAssertTrue(posted.contains("pixel-pet-cloud"))
         XCTAssertFalse(posted.contains("sk-"))
         XCTAssertTrue(wired.settings.sleepHint.contains("整理完成"))
         XCTAssertTrue(wired.settings.sleepHint.contains("关于我"))
@@ -495,7 +535,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         wired.settings.acknowledgePrivacyAndEnable()
-        wired.settings.models.apply(preset: .ollama)
+        wired.settings.models.keyField = "test-key"
+        try wired.settings.models.save()
         let first = Task { await wired.settings.runSleepNow() }
         var spins = 0
         while !traffic.waiting && spins < 100 {
@@ -505,7 +546,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertTrue(traffic.waiting)
         XCTAssertTrue(wired.settings.consolidating)
         XCTAssertEqual(traffic.calls, 1)
-        let second = try await container.consolidateNow(enabled: true, localOnly: true, journal: false)
+        let second = try await container.consolidateNow(enabled: true, journal: false)
         XCTAssertEqual(second, .busy)
         await wired.settings.runSleepNow()
         XCTAssertEqual(wired.settings.sleepHint, "正在整理，请稍等。")
@@ -638,7 +679,6 @@ private final class ScriptedChatModel: LLMClientProtocol, @unchecked Sendable {
     }
 
     func testConnection() async throws {}
-    func detectLocalOllama() async throws -> URL? { nil }
 }
 
 private final class PausingCoreStore: MemoryStoreProtocol, @unchecked Sendable {

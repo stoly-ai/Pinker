@@ -69,7 +69,7 @@ final class StructuredMemoryEngineTests: XCTestCase {
     func testReviewScheduleDeduplicationMasteredAndEditVersion() async throws {
         let store = try makeStore()
         let card = try await store.addReviewCard(topic: "索引", question: "有什么用？", answer: "加速检索", at: date)
-        let duplicate = try await store.addReviewCard(topic: " 索引 ", question: "为什么快？", answer: "少扫描", at: date)
+        let duplicate = try await store.addReviewCard(topic: " 索引 ", question: "有什么用?", answer: "少扫描", at: date)
         XCTAssertEqual(card.id, duplicate.id)
         let early = try await store.dueCards(at: date, limit: 10)
         XCTAssertTrue(early.isEmpty)
@@ -333,8 +333,11 @@ final class StructuredMemoryEngineTests: XCTestCase {
             if input.contains("早会了") {
                 return Self.stream([#"厉害<!--PET_MEMORY:{"masteredTopics":["归并排序"]}-->"#])
             }
+            if input.contains("是什么") {
+                return Self.stream(["归并排序用分治法"])
+            }
             if input.contains("天气") {
-                return Self.stream([#"晴天<!--PET_MEMORY:{"reviewCards":[{"topic":"天气","question":"天气？","answer":"晴天"}]}-->"#])
+                return Self.stream(["晴天"])
             }
             return Self.stream([#"归并排序用分治法<!--PET_MEMORY:{"reviewCards":[{"topic":"归并排序","question":"什么思想？","answer":"分治"}]}-->"#])
         }
@@ -347,9 +350,6 @@ final class StructuredMemoryEngineTests: XCTestCase {
         _ = try await Self.visible(engine.reply(to: "归并排序能举个例子吗？", now: date.addingTimeInterval(2)))
         let learned = try await store.listReviewCards()
         XCTAssertEqual(learned.map(\.topic), ["归并排序"])
-        XCTAssertTrue(MemoryCapture.hasLearningSignal(
-            topic: "归并排序", userText: "原来如此", context: [makeTurn(id: "a", text: "归并排序是什么")]
-        ))
         _ = try await Self.visible(engine.reply(to: "归并排序我早会了", now: date.addingTimeInterval(3)))
         _ = try await Self.visible(engine.reply(to: "报告做完了", now: date.addingTimeInterval(4)))
         let cards = try await store.listReviewCards()
@@ -362,9 +362,14 @@ final class StructuredMemoryEngineTests: XCTestCase {
     func testRepeatedStudyAcrossSessionsAndNegativeCompletion() async throws {
         let store = try makeStore()
         let todo = try await store.addTodo(title: "交报告")
-        let mock = MockLLM { _ in Self.stream([
-            #"好的<!--PET_MEMORY:{"completedTodos":["交报告"],"reviewCards":[{"topic":"二分查找","question":"需要什么条件？","answer":"单调"}]}-->"#,
-        ]) }
+        let mock = MockLLM { request in
+            guard case .user(let text) = request.messages.last, text.contains("怎么用") else {
+                return Self.stream(["可以用二分查找"])
+            }
+            return Self.stream([
+                #"好的<!--PET_MEMORY:{"completedTodos":["交报告"],"reviewCards":[{"topic":"二分查找","question":"需要什么条件？","answer":"单调"}]}-->"#,
+            ])
+        }
         let engine = ChatOrchestrator(llm: mock, router: IntentRouter(), memory: store)
         _ = try await Self.visible(engine.reply(to: "二分查找是什么？", now: date))
         let before = try await store.listReviewCards()
@@ -374,6 +379,212 @@ final class StructuredMemoryEngineTests: XCTestCase {
         let todos = try await store.listTodos()
         XCTAssertEqual(after.map(\.topic), ["二分查找"])
         XCTAssertEqual(todos.first { $0.id == todo.id }?.isCompleted, false)
+    }
+
+    func testReviewCardMatchesRAGAcronymAcrossSessionsAndFollowUps() async throws {
+        let store = try makeStore()
+        let mock = MockLLM { request in
+            guard case .user(let input) = request.messages.last, !input.contains("是什么") else {
+                return Self.stream(["RAG 会先检索资料，再把资料交给模型。"])
+            }
+            return Self.stream([
+                #"可以<!--PET_MEMORY:{"reviewCards":[{"topic":"检索增强生成（RAG）","question":"RAG 先做什么？","answer":"从外部知识库检索相关资料。"}]}-->"#,
+            ])
+        }
+        let engine = ChatOrchestrator(llm: mock, router: IntentRouter(), memory: store)
+        _ = try await Self.visible(engine.reply(to: "rag 是什么", now: date))
+        let nextDay = date.addingTimeInterval(86_400)
+        _ = try await Self.visible(engine.reply(to: "rag 的适用场景", now: nextDay))
+        let afterRepeatedTopic = try await store.listReviewCards()
+        XCTAssertEqual(afterRepeatedTopic.count, 1)
+        _ = try await Self.visible(engine.reply(to: "展开说", now: nextDay.addingTimeInterval(10)))
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards.map(\.topic), ["检索增强生成（RAG）"])
+        XCTAssertEqual(cards.map(\.answer), ["从外部知识库检索相关资料。"])
+        XCTAssertEqual(mock.requests.count, 3)
+    }
+
+    func testModelCanSaveAnUnqualifiedFollowUpAndKeepsDifferentQuestions() async throws {
+        let store = try makeStore()
+        let mock = MockLLM { request in
+            guard case .user("接着聊") = request.messages.last, request.messages.contains(.user("什么是智能体")) else {
+                return Self.stream(["智能体可以规划并调用工具。"])
+            }
+            return Self.stream([
+                #"可以<!--PET_MEMORY:{"reviewCards":[{"topic":"智能体（Agent）","question":"智能体如何行动？","answer":"规划后调用工具。"},{"topic":"AI Agent","aliases":["智能体"],"question":"智能体如何行动?","answer":"规划后调用工具。"},{"topic":"智能体","question":"如何限制智能体的权限？","answer":"按任务授予最小权限。"}]}-->"#,
+            ])
+        }
+        let engine = ChatOrchestrator(llm: mock, router: IntentRouter(), memory: store)
+        _ = try await Self.visible(engine.reply(to: "什么是智能体", now: date))
+        _ = try await Self.visible(engine.reply(to: "接着聊", now: date.addingTimeInterval(1)))
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards.map(\.question), ["智能体如何行动？", "如何限制智能体的权限？"])
+        XCTAssertEqual(mock.requests.count, 2)
+    }
+
+    func testSleepConsolidationBackfillsMergesPreservesProgressAndUndoesBothLanes() async throws {
+        let store = try makeStore()
+        let first = try await store.addReviewCard(topic: "RAG", question: "RAG 做什么？", answer: "先检索后生成", at: date)
+        let second = try await store.addReviewCard(topic: "检索增强生成", question: "什么是检索增强生成？", answer: "先检索后生成", at: date)
+        let progressed = try await store.recordReviewed(id: second.id, at: second.nextReviewAt)
+        let distinct = try await store.addReviewCard(topic: "RAG", question: "它和微调有何区别？", answer: "RAG 检索资料", at: date)
+        try await store.recordTurn(makeTurn(id: "study-agent", text: "懂了，智能体可以调用工具"))
+        let body = """
+        {
+          "upserts":[{"text":"喜欢学新概念","category":"preference"}],"removeIDs":[],
+          "reviewAdditions":[
+            {"topic":"智能体","question":"智能体能做什么？","answer":"调用工具","sourceTurnIDs":["study-agent"]},
+            {"topic":"不相关","question":"不应入库？","answer":"无来源","sourceTurnIDs":["unknown"]}
+          ],
+          "reviewMerges":[
+            {"firstID":"\(first.id)","secondID":"\(second.id)","confidence":"high"},
+            {"firstID":"\(second.id)","secondID":"\(distinct.id)","confidence":"low"}
+          ]
+        }
+        """
+        let model = MockLLM { _ in Self.stream([body]) }
+        let engine = makeEngine(store: store, mock: model)
+        guard case .completed(let report) = try await engine.runNow() else {
+            return XCTFail("应该同时整理记忆和复习卡")
+        }
+        XCTAssertEqual(report.aboutEntriesWritten, 1)
+        XCTAssertEqual(report.reviewCardsAdded, 1)
+        XCTAssertEqual(report.reviewCardsMerged, 1)
+        XCTAssertEqual(model.requests.count, 1)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards.map(\.topic), ["检索增强生成", "RAG", "智能体"])
+        XCTAssertEqual(cards.first?.id, progressed.id)
+        XCTAssertEqual(cards.first?.stage, progressed.stage)
+        XCTAssertEqual(cards.first?.nextReviewAt, progressed.nextReviewAt)
+        XCTAssertEqual(cards.first?.aliases, ["RAG"])
+
+        let restarted = try makeStore()
+        let undone = try await restarted.undoLastConsolidation()
+        XCTAssertTrue(undone)
+        let restored = try await restarted.listReviewCards()
+        XCTAssertEqual(restored, [first, progressed, distinct])
+        let about = try await restarted.listAboutMe()
+        XCTAssertTrue(about.isEmpty)
+    }
+
+    func testReviewMergeSkipsACardReviewedWhileModelWasRunning() async throws {
+        let store = try makeStore()
+        let a = try await store.addReviewCard(topic: "RAG", question: "定义是什么？", answer: "先检索后生成", at: date)
+        let b = try await store.addReviewCard(topic: "检索增强生成", question: "是什么？", answer: "先检索后生成", at: date)
+        try await store.recordTurn(makeTurn(id: "race", text: "我懂了 RAG"))
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewMerges":[{"firstID":"\(a.id)","secondID":"\(b.id)","confidence":"high"}]}
+        """
+        let engine = makeEngine(store: store, mock: MockLLM { _ in Self.stream([body]) })
+        engine.onBeforeMutation = {
+            _ = try await store.recordReviewed(id: a.id, at: a.nextReviewAt)
+        }
+        guard case .completed(let report) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertEqual(report.reviewCardsMerged, 0)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards.count, 2)
+        XCTAssertEqual(cards.first?.stage, 1)
+    }
+
+    func testHighConfidenceCannotMergeDefinitionAndComparison() async throws {
+        let store = try makeStore()
+        let definition = try await store.addReviewCard(topic: "RAG", question: "RAG 的定义是什么？", answer: "先检索后生成", at: date)
+        let comparison = try await store.addReviewCard(topic: "RAG", question: "RAG 与微调的区别？", answer: "先检索后生成", at: date)
+        try await store.recordTurn(makeTurn(id: "different-questions", text: "学习 RAG 和微调"))
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewMerges":[{"firstID":"\(definition.id)","secondID":"\(comparison.id)","confidence":"high"}]}
+        """
+        let engine = makeEngine(store: store, mock: MockLLM { _ in Self.stream([body]) })
+        guard case .completed(let report) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertEqual(report.reviewCardsMerged, 0)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards, [definition, comparison])
+    }
+
+    func testHighConfidenceCannotMergeDifferentTopicsSharingBroadAlias() async throws {
+        let store = try makeStore()
+        let vector = try await store.insertReviewCard(
+            topic: "向量数据库", question: "什么是向量数据库？", answer: "按向量相似度检索",
+            at: date, expectedClearGeneration: nil, aliases: ["数据库"]
+        )
+        let relational = try await store.insertReviewCard(
+            topic: "关系数据库", question: "什么是关系数据库？", answer: "按关系表存储和查询",
+            at: date, expectedClearGeneration: nil, aliases: ["数据库"]
+        )
+        let first = try XCTUnwrap(vector)
+        let second = try XCTUnwrap(relational)
+        try await store.recordTurn(makeTurn(id: "database-topics", text: "学习向量数据库和关系数据库"))
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewMerges":[{"firstID":"\(first.id)","secondID":"\(second.id)","confidence":"high"}]}
+        """
+        let engine = makeEngine(store: store, mock: MockLLM { _ in Self.stream([body]) })
+        guard case .completed(let report) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertEqual(report.reviewCardsMerged, 0)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards, [first, second])
+    }
+
+    func testUndoRestoresFirstSnapshotAfterRetryOfSameBatch() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: false)
+    }
+
+    func testUndoRestoresFirstSnapshotAfterRetryWithNewTurn() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: true)
+    }
+
+    func testRetryAndUndoPreserveReviewedCardAfterWatermarkFailure() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: true, reviewFirstCard: true)
+    }
+
+    private func assertUndoRestoresFirstSnapshot(appendTurn: Bool, reviewFirstCard: Bool = false) async throws {
+        let store = try makeStore()
+        try await store.recordTurn(makeTurn(id: "retry-study", text: "学习 RAG 和智能体"))
+        let first = MockLLM { _ in Self.stream([
+            #"{"upserts":[{"text":"喜欢学新概念","category":"preference"}],"removeIDs":[],"reviewAdditions":[{"topic":"RAG","question":"先做什么？","answer":"检索资料","sourceTurnIDs":["retry-study"]}]}"#,
+        ]) }
+        let engine = makeEngine(store: store, mock: first)
+        let injected = FailOnSecondCall()
+        engine.onBeforeMutation = { try await injected.fire() }
+        guard case .completed(let interrupted) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertNotNil(interrupted.partialFailure)
+        XCTAssertEqual(interrupted.aboutEntriesWritten, 1)
+        XCTAssertEqual(interrupted.reviewCardsAdded, 1)
+        let beforeRetry = try await store.distillationWatermark()
+        XCTAssertNil(beforeRetry)
+
+        let reopened = try makeStore()
+        var reviewed: ReviewCard?
+        if reviewFirstCard {
+            let cards = try await reopened.listReviewCards()
+            let firstCard = try XCTUnwrap(cards.first)
+            reviewed = try await reopened.recordReviewed(id: firstCard.id, at: firstCard.nextReviewAt)
+            XCTAssertEqual(reviewed?.stage, 1)
+            XCTAssertNotEqual(reviewed?.nextReviewAt, firstCard.nextReviewAt)
+        }
+        let retryID = appendTurn ? "new-study" : "retry-study"
+        if appendTurn {
+            try await reopened.recordTurn(makeTurn(id: retryID, text: "继续学习智能体", at: date.addingTimeInterval(1)))
+        }
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewAdditions":[{"topic":"智能体","question":"能做什么？","answer":"调用工具","sourceTurnIDs":["\(retryID)"]}]}
+        """
+        let second = MockLLM { _ in Self.stream([body]) }
+        guard case .completed(let retried) = try await makeEngine(store: reopened, mock: second).runNow() else {
+            return XCTFail()
+        }
+        XCTAssertEqual(retried.reviewCardsAdded, 1)
+        XCTAssertNil(retried.partialFailure)
+        let cards = try await reopened.listReviewCards()
+        XCTAssertEqual(cards.map(\.topic), ["RAG", "智能体"])
+        if let reviewed { XCTAssertEqual(cards.first, reviewed) }
+        let watermark = try await reopened.distillationWatermark()
+        XCTAssertEqual(watermark?.messageID, retryID)
+        let undone = try await reopened.undoLastConsolidation()
+        XCTAssertTrue(undone)
+        let restored = try await reopened.listReviewCards()
+        let about = try await reopened.listAboutMe()
+        XCTAssertEqual(restored, reviewed.map { [$0] } ?? [])
+        XCTAssertTrue(about.isEmpty)
     }
 
     func testLightweightConsolidationDeduplicatesAdvancesWatermarkAndUndoPreservesLaterAdditions() async throws {
@@ -532,8 +743,8 @@ final class StructuredMemoryEngineTests: XCTestCase {
     }
 
     private func makeEngine(store: MarkdownMemoryStore, mock: MockLLM) -> SleepConsolidator {
-        SleepConsolidator(store: store, client: mock, endpoint: URL(string: "https://example.invalid/v1")!,
-                          policy: SleepConsolidationPolicy(isEnabled: true, localOllamaOnly: false, writeDailyJournal: false,
+        SleepConsolidator(store: store, client: mock,
+                          policy: SleepConsolidationPolicy(isEnabled: true, writeDailyJournal: false,
                                                            highConfidenceThreshold: 0.8, idleThreshold: 600))
     }
 
@@ -587,7 +798,6 @@ private final class MockLLM: LLMClientProtocol, @unchecked Sendable {
     }
 
     func testConnection() async throws {}
-    func detectLocalOllama() async throws -> URL? { nil }
 }
 
 private final class CaptureLog: @unchecked Sendable {

@@ -19,7 +19,7 @@ struct DiagnosticReport: Equatable {
             if host == "127.0.0.1" || host == "localhost" {
                 return "本机 HTTP，不经过 ATS"
             }
-            return "非本机 HTTP 可能被 ATS 拦截。局域网 Ollama 还需本地网络权限。"
+            return "非本机 HTTP 可能被 ATS 拦截。"
         }
         return "HTTPS 地址"
     }

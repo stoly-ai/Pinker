@@ -6,9 +6,8 @@ enum ModelPreferenceKey {
     static let baseURL = "PixelPet.llm.baseURL"
     static let model = "PixelPet.llm.model"
     static let sleepEnabled = "PixelPet.sleep.enabled"
-    static let sleepLocalOnly = "PixelPet.sleep.localOllamaOnly"
     static let sleepJournal = "PixelPet.sleep.dailyJournal"
-    static let sleepPrivacy = "PixelPet.sleep.privacyAcknowledged"
+    static let sleepPrivacy = "PixelPet.sleep.cloudPrivacyAcknowledged"
     static let companionPace = "PixelPet.companion.pace"
 }
 
@@ -78,23 +77,37 @@ final class ModelSettingsModel {
         self.keys = keys
         self.defaults = defaults
         self.transport = transport
-        let storedPreset = defaults.string(forKey: ModelPreferenceKey.preset)
-            .flatMap(LLMProviderPreset.init(rawValue:)) ?? .openAI
+        let oldLocalOnlyKey = "PixelPet.sleep.localOllamaOnly"
+        let oldPrivacyKey = "PixelPet.sleep.privacyAcknowledged"
+        let wasLocalOnly = defaults.bool(forKey: oldLocalOnlyKey)
+        if wasLocalOnly || !defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy) {
+            if defaults.bool(forKey: ModelPreferenceKey.sleepEnabled) {
+                defaults.set(false, forKey: ModelPreferenceKey.sleepEnabled)
+            }
+            defaults.removeObject(forKey: ModelPreferenceKey.sleepPrivacy)
+        }
+        defaults.removeObject(forKey: oldPrivacyKey)
+        defaults.removeObject(forKey: oldLocalOnlyKey)
+        let rawPreset = defaults.string(forKey: ModelPreferenceKey.preset)
+        let retiredPreset = rawPreset == "ollama"
+        let storedPreset = rawPreset.flatMap(LLMProviderPreset.init(rawValue:)) ?? .openAI
         preset = storedPreset
-        let rawURL = defaults.string(forKey: ModelPreferenceKey.baseURL) ?? storedPreset.baseURL.absoluteString
+        let rawURL = retiredPreset
+            ? storedPreset.baseURL.absoluteString
+            : (defaults.string(forKey: ModelPreferenceKey.baseURL) ?? storedPreset.baseURL.absoluteString)
         let safeURL = (try? ModelEndpoint.canonicalURL(rawURL))?.absoluteString ?? storedPreset.baseURL.absoluteString
         let resolved = (try? ModelEndpoint.origin(from: safeURL)) ?? ""
         let loaded = resolved.isEmpty ? "" : ((try? keys.load(for: resolved)) ?? "")
         baseURL = safeURL
-        modelName = defaults.string(forKey: ModelPreferenceKey.model) ?? storedPreset.defaultModel
+        modelName = retiredPreset ? storedPreset.defaultModel
+            : (defaults.string(forKey: ModelPreferenceKey.model) ?? storedPreset.defaultModel)
         keyField = APIKeyMask.mask(loaded)
         storedKey = loaded
         origin = resolved
     }
 
     var hasUsableModel: Bool {
-        if preset == .ollama { return true }
-        return !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func apply(preset: LLMProviderPreset) {
@@ -120,21 +133,13 @@ final class ModelSettingsModel {
         }
         let typed = keyField.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = resolvedKey(typed)
-        if preset.requiresAPIKey {
-            if next.isEmpty {
-                try keys.clear(for: origin)
-            } else {
-                try keys.save(next, for: origin)
-            }
-            storedKey = next
-            keyField = APIKeyMask.mask(next)
-        } else if !typed.isEmpty, typed != APIKeyMask.mask(storedKey), !typed.contains("•") {
-            try keys.save(next, for: origin)
-            storedKey = next
-            keyField = ""
+        if next.isEmpty {
+            try keys.clear(for: origin)
         } else {
-            keyField = ""
+            try keys.save(next, for: origin)
         }
+        storedKey = next
+        keyField = APIKeyMask.mask(next)
         defaults.set(preset.rawValue, forKey: ModelPreferenceKey.preset)
         defaults.set(baseURL, forKey: ModelPreferenceKey.baseURL)
         defaults.set(modelName, forKey: ModelPreferenceKey.model)
@@ -147,9 +152,9 @@ final class ModelSettingsModel {
         baseURL = url.absoluteString
         adoptOrigin(resetField: false)
         let trimmed = storedKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = preset.requiresAPIKey && !trimmed.isEmpty ? trimmed : nil
+        let key = !trimmed.isEmpty ? trimmed : nil
         return LLMClientConfiguration(
-            baseURL: url, model: modelName, apiKey: key, requiresAPIKey: preset.requiresAPIKey
+            baseURL: url, model: modelName, apiKey: key, requiresAPIKey: true
         )
     }
 
@@ -160,24 +165,6 @@ final class ModelSettingsModel {
             status = scrub("连接成功")
         } catch {
             status = scrub((error as? LocalizedError)?.errorDescription ?? "连接失败")
-        }
-    }
-
-    func detectOllama() async {
-        var probe = (try? configuration()) ?? LLMClientConfiguration(preset: .ollama, apiKey: nil)
-        probe.apiKey = nil
-        let client = LLMClient(configuration: probe, transport: transport)
-        do {
-            if let url = try await client.detectLocalOllama() {
-                apply(preset: .ollama)
-                baseURL = url.absoluteString
-                adoptOrigin(resetField: true)
-                status = "已发现本地 Ollama"
-            } else {
-                status = "没有发现本地 Ollama"
-            }
-        } catch {
-            status = "探测本地 Ollama 失败"
         }
     }
 
@@ -235,10 +222,6 @@ final class ModelSettingsModel {
 
     private func probeConfiguration() throws -> LLMClientConfiguration {
         var config = try configuration()
-        guard preset.requiresAPIKey else {
-            config.apiKey = nil
-            return config
-        }
         let bound = (try? ModelEndpoint.origin(from: baseURL)) ?? ""
         guard draftOrigin == bound, draftOrigin == origin, !draftKey.isEmpty else { return config }
         config.apiKey = draftKey

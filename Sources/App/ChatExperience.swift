@@ -182,15 +182,14 @@ final class ChatExperience {
         settingsModel?.consolidating = false
     }
 
-    private func resolvedSleepConfig() -> (enabled: Bool, localOnly: Bool, journal: Bool)? {
+    private func resolvedSleepConfig() -> (enabled: Bool, journal: Bool)? {
         if let settings = settingsModel {
-            return (settings.sleepEnabled, settings.localOllamaOnly, settings.writeDailyJournal)
+            return (settings.sleepEnabled, settings.writeDailyJournal)
         }
         guard let defaults = container?.defaults else { return nil }
         let enabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
-        let localOnly = defaults.object(forKey: ModelPreferenceKey.sleepLocalOnly) as? Bool ?? true
         let journal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
-        return (enabled, localOnly, journal)
+        return (enabled, journal)
     }
 
     func runIdleSleepTick() async {
@@ -214,7 +213,6 @@ final class ChatExperience {
             guard let container = self?.container else { return .disabled }
             return try await container.consolidateAutomatically(
                 enabled: config.enabled,
-                localOnly: config.localOnly,
                 journal: config.journal,
                 shouldContinue: { [weak self] in
                     await MainActor.run {
@@ -325,7 +323,6 @@ final class ChatExperience {
         do {
             let estimate = try await container.pendingSleepEstimate(
                 enabled: settingsModel.sleepEnabled,
-                localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
             if estimate.turnCount == 0 {
@@ -340,6 +337,11 @@ final class ChatExperience {
 
     private func consolidateNow() async {
         guard let container, let settingsModel else { return }
+        guard container.hasCloudSleepConsent() else {
+            settingsModel.setSleepEnabled(false)
+            settingsModel.showPrivacyNotice = true
+            return
+        }
         if settingsModel.consolidating {
             let text = Self.sleepMessage(.busy)
             settingsModel.sleepHint = text
@@ -352,7 +354,6 @@ final class ChatExperience {
         do {
             let result = try await container.consolidateNow(
                 enabled: settingsModel.sleepEnabled,
-                localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
             await memoryBook?.loadAll()
@@ -376,12 +377,14 @@ final class ChatExperience {
             return "没有新的对话需要整理。"
         case .busy:
             return "正在整理，请稍等。"
-        case .rejectedRemoteEndpoint:
-            return "已开启仅本地整理，当前地址不是本机，没有发送。"
         case .completed(let report):
-            var text = "整理完成：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            let status = report.partialFailure == nil ? "整理完成" : "整理部分完成"
+            var text = "\(status)：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            if report.reviewCardsAdded > 0 || report.reviewCardsMerged > 0 {
+                text += "补了 \(report.reviewCardsAdded) 张复习卡，合并了 \(report.reviewCardsMerged) 张重复卡。"
+            }
             if report.partialFailure != nil {
-                text = "整理部分完成：已更新 \(report.aboutEntriesWritten) 条「关于我」，但进度保存遇到异常，可稍后重试。"
+                text += "整理进度保存遇到异常，可稍后重试。"
             }
             if report.summarized { text += "核心印象的摘要已更新。" }
             if report.journalWritten { text += "写了一篇短日记。" }

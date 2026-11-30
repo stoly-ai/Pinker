@@ -16,32 +16,24 @@ struct ConsolidationCardRef: Equatable, Sendable {
 
 struct SleepConsolidationPolicy: Sendable, Equatable {
     var isEnabled: Bool
-    var localOllamaOnly: Bool
     var writeDailyJournal: Bool
     var highConfidenceThreshold: Double
     var idleThreshold: TimeInterval
-    var localModelName: String
 
     init(
         isEnabled: Bool,
-        localOllamaOnly: Bool,
         writeDailyJournal: Bool,
         highConfidenceThreshold: Double,
-        idleThreshold: TimeInterval,
-        localModelName: String = LLMProviderPreset.ollama.defaultModel
+        idleThreshold: TimeInterval
     ) {
         self.isEnabled = isEnabled
-        self.localOllamaOnly = localOllamaOnly
         self.writeDailyJournal = writeDailyJournal
         self.highConfidenceThreshold = highConfidenceThreshold
         self.idleThreshold = idleThreshold
-        let trimmed = localModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.localModelName = trimmed.isEmpty ? LLMProviderPreset.ollama.defaultModel : trimmed
     }
 
     static let standard = SleepConsolidationPolicy(
         isEnabled: false,
-        localOllamaOnly: true,
         writeDailyJournal: false,
         highConfidenceThreshold: 0.8,
         idleThreshold: 10 * 60
@@ -62,6 +54,8 @@ struct SleepConsolidationReport: Equatable, Sendable {
     var journalWritten: Bool
     var watermarkMessageID: String
     var aboutEntriesWritten = 0
+    var reviewCardsAdded = 0
+    var reviewCardsMerged = 0
     var partialFailure: String? = nil
 }
 
@@ -70,7 +64,6 @@ enum SleepConsolidationResult: Equatable, Sendable {
     case skippedNotIdleOrUnplugged
     case nothingToConsolidate
     case busy
-    case rejectedRemoteEndpoint
     case completed(SleepConsolidationReport)
 }
 
@@ -110,66 +103,12 @@ struct FixedConsolidationCondition: SystemConsolidationConditionProvider {
     func allowsAutomaticRun(idleThreshold: TimeInterval) async -> Bool { ready }
 }
 
-enum LoopbackOllama {
-    static func accepts(_ url: URL) -> Bool {
-        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        guard parts.scheme?.lowercased() == "http" else { return false }
-        if parts.user != nil || parts.password != nil { return false }
-        let rawHost = parts.host ?? parts.percentEncodedHost ?? url.host
-        guard let rawHost else { return false }
-        let host = normalizeHost(rawHost)
-        guard host == "localhost" || host == "127.0.0.1" || host == "::1" else { return false }
-        if let port = parts.port, !(1...65535).contains(port) { return false }
-        return true
-    }
-
-    /// Foundation 对 `http://[::1]:11434` 会给出带方括号的主机名，先剥掉再比较。
-    static func normalizeHost(_ host: String) -> String {
-        var value = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        while value.hasPrefix("["), value.hasSuffix("]"), value.count >= 2 {
-            value.removeFirst()
-            value.removeLast()
-        }
-        return value
-    }
-
-    final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest
-        ) async -> URLRequest? {
-            guard let url = request.url, LoopbackOllama.accepts(url),
-                  LLMRedirectGuard.allows(from: task.originalRequest?.url, to: url) else { return nil }
-            return request
-        }
-    }
-
-    static let redirectGuard = RedirectGuard()
-    static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        return URLSession(configuration: configuration, delegate: redirectGuard, delegateQueue: nil)
-    }()
-
-    static func transport(overriding inner: LLMTransport? = nil) -> LLMTransport {
-        let base = inner ?? LLMTransport.urlSession(session)
-        return LLMTransport { request in
-            guard let url = request.url, accepts(url) else { throw SleepConsolidationError.modelFailed }
-            return try await base.fetch(request)
-        }
-    }
-}
-
 /// 空闲时把新对话整理进记忆。关掉、没插电或不空闲时什么都不发给模型。
 final class SleepConsolidator: @unchecked Sendable {
     private let store: MarkdownMemoryStore
     private let client: any LLMClientProtocol
-    private let endpoint: URL
     private let policy: SleepConsolidationPolicy
     private let conditions: any SystemConsolidationConditionProvider
-    private let localTransport: LLMTransport?
     private let legacyMode: Bool
     private let gate = NSLock()
     private var running = false
@@ -178,18 +117,14 @@ final class SleepConsolidator: @unchecked Sendable {
     init(
         store: MarkdownMemoryStore,
         client: any LLMClientProtocol,
-        endpoint: URL,
         policy: SleepConsolidationPolicy = .standard,
         conditions: any SystemConsolidationConditionProvider = SystemPowerAndIdleCondition(),
-        localTransport: LLMTransport? = nil,
         legacyMode: Bool = false
     ) {
         self.store = store
         self.client = client
-        self.endpoint = endpoint
         self.policy = policy
         self.conditions = conditions
-        self.localTransport = localTransport
         self.legacyMode = legacyMode
     }
 
@@ -281,27 +216,14 @@ final class SleepConsolidator: @unchecked Sendable {
             }
             return .completed(try await resume(job, generation: generation, automaticCheck: automaticCheck))
         }
-        let active: any LLMClientProtocol
-        if policy.localOllamaOnly {
-            guard LoopbackOllama.accepts(endpoint) else { return .rejectedRemoteEndpoint }
-            let configuration = LLMClientConfiguration(
-                baseURL: endpoint,
-                model: policy.localModelName,
-                apiKey: nil,
-                requiresAPIKey: false
-            )
-            active = LLMClient(configuration: configuration, transport: LoopbackOllama.transport(overriding: localTransport))
-        } else {
-            active = client
-        }
         let turns = try await store.turnsPendingConsolidation()
         guard !turns.isEmpty else { return .nothingToConsolidate }
         if !legacyMode {
-            return try await runLightweight(turns: turns, active: active, generation: generation, automaticCheck: automaticCheck)
+            return try await runLightweight(turns: turns, active: client, generation: generation, automaticCheck: automaticCheck)
         }
         let job: ConsolidationJob
         do {
-            let raw = try await Self.collectText(active.stream(Self.request(turns: turns, cards: try await store.consolidationCardCatalog())))
+            let raw = try await Self.collectText(client.stream(Self.request(turns: turns, cards: try await store.consolidationCardCatalog())))
             guard let parsed = ConsolidationPlan.parse(raw) else { throw SleepConsolidationError.malformedPlan }
             job = try await makeJob(plan: parsed, turns: turns)
         } catch is CancellationError {
@@ -328,15 +250,32 @@ final class SleepConsolidator: @unchecked Sendable {
         let baseline = try await store.listAboutMe()
         let batch = Array(turns.prefix(80))
         guard let last = batch.last else { return .nothingToConsolidate }
+        let existingReviews = (try? await store.listReviewCards()) ?? []
+        let studyText = batch.map { $0.turn.user.text }.joined(separator: "\n")
+        let related = existingReviews.filter { card in
+            ([card.topic] + (card.aliases ?? [])).contains { studyText.localizedCaseInsensitiveContains($0) }
+        }
+        let relatedIDs = Set(related.map(\.id))
+        let reviewBaseline = Array((related + existingReviews.reversed().filter { !relatedIDs.contains($0.id) }).prefix(24))
         let instructions = """
         你负责更新桌宠的「关于我」。只依据用户自己的明确表达，整理性格、喜好、近况和回答风格。
         过滤一次性知识问答、待办、账号密钥，也不要把桌宠说的话当作用户事实。
         只返回 JSON：{"upserts":[{"id":"已有条目 ID；新条目省略","text":"简短事实","category":"personality|preference|status|style"}],"removeIDs":["已过时的近况 ID 或确认重复条目的 ID"]}。
-        合并重复时优先更新已有 ID；没有可靠依据就保留原条目。无变化时两个数组传空。
+        关于我只使用用户的话。合并重复时优先更新已有 ID；没有可靠依据就保留原条目。无变化时两个数组传空。
+        另可在同一 JSON 对象中返回 "reviewAdditions":[{"topic":"主题","question":"复习题","answer":"答案","aliases":["确切同义的简称或全称"],"sourceTurnIDs":["本次对话编号"]}]、
+        "reviewMerges":[{"firstID":"已有卡片 ID","secondID":"已有卡片 ID","confidence":"high"}]。
+        补卡必须有多轮学习、用户明确学懂或明确要求复习的依据，过滤一次性杂问、临时翻译和秘密。已有同一考点就不补。只有两张卡考查同一知识点且问法等价，才给 high 合并建议；同主题不同考点分别保留。不确定时省略建议。
         """
         let about = baseline.prefix(300).map { "[\($0.id)] \($0.category.rawValue)：\($0.text.prefix(800))" }
-        let transcript = batch.map { "[\($0.day)] 用户：\($0.turn.user.text.prefix(1500))" }
-        let input = "已有条目：\n" + about.joined(separator: "\n") + "\n增量对话：\n" + transcript.joined(separator: "\n")
+        let transcript = batch.map {
+            "[\($0.day) #\($0.turn.user.id)] 用户：\($0.turn.user.text.prefix(1500))\n回答：\($0.turn.assistant.text.prefix(600))"
+        }
+        let reviews = reviewBaseline.map {
+            "[\($0.id)] \($0.topic.prefix(100)) \(($0.aliases ?? []).prefix(4))｜\($0.question.prefix(160))｜\($0.answer.prefix(200))"
+        }
+        let input = "已有条目：\n" + about.joined(separator: "\n")
+            + "\n现有复习卡：\n" + reviews.joined(separator: "\n")
+            + "\n增量对话：\n" + transcript.joined(separator: "\n")
         let raw: String
         do {
             raw = try await Self.collectText(active.stream(LLMRequest(messages: [.system(instructions), .user(input)], tools: [])))
@@ -345,25 +284,37 @@ final class SleepConsolidator: @unchecked Sendable {
         } catch {
             throw SleepConsolidationError.modelFailed
         }
-        let entries = try Self.mergeAbout(raw, baseline: baseline, at: last.turn.user.timestamp)
+        let plan = try Self.decodeAboutPlan(raw)
+        let entries = try Self.mergeAbout(plan, baseline: baseline, at: last.turn.user.timestamp)
+        let sourceIDs = Set(batch.map { $0.turn.user.id })
+        let additions = (plan.reviewAdditions ?? []).prefix(12).filter {
+            !$0.sourceTurnIDs.isEmpty && $0.sourceTurnIDs.allSatisfy(sourceIDs.contains)
+        }.map { ReviewCardDraft(topic: $0.topic, question: $0.question, answer: $0.answer, aliases: $0.aliases) }
         try await checkpoint(automaticCheck)
-        let written = try await store.applyAboutConsolidation(entries, baseline: baseline, expectedClearGeneration: generation)
+        let result = try await store.applyStructuredConsolidation(
+            entries, baseline: baseline, reviewBaseline: reviewBaseline, additions: additions,
+            merges: Array((plan.reviewMerges ?? []).prefix(12)), at: last.turn.user.timestamp,
+            expectedClearGeneration: generation
+        )
+        let written = result.about
         let watermark = MemoryDistillationWatermark(messageID: last.turn.user.id, contentHash: last.contentHash)
         var report = SleepConsolidationReport(
             summarized: written > 0, cardsWritten: written, proposalsFiled: 0, journalWritten: false,
-            watermarkMessageID: last.turn.user.id, aboutEntriesWritten: written
+            watermarkMessageID: last.turn.user.id, aboutEntriesWritten: written,
+            reviewCardsAdded: result.added, reviewCardsMerged: result.merged
         )
         do {
             try await checkpoint(automaticCheck)
             try await store.finishConsolidation(processedIDs: batch.map { $0.turn.user.id },
-                                                watermark: watermark, expectedClearGeneration: generation)
+                                                watermark: watermark, expectedClearGeneration: generation,
+                                                structuredSnapshotID: result.pendingID)
         } catch MemoryStoreError.consolidationCleared {
             throw MemoryStoreError.consolidationCleared
         } catch is CancellationError where automaticCheck != nil {
             throw CancellationError()
         } catch {
-            guard written > 0 else { throw error }
-            report.partialFailure = "已更新「关于我」，整理进度尚未保存。"
+            guard written > 0 || result.added > 0 || result.merged > 0 else { throw error }
+            report.partialFailure = "已写入整理结果，整理进度尚未保存。"
         }
         return .completed(report)
     }
@@ -375,11 +326,21 @@ final class SleepConsolidator: @unchecked Sendable {
             let category: AboutMeEntry.Category
         }
 
+        struct ReviewAddition: Decodable {
+            let topic: String
+            let question: String
+            let answer: String
+            let aliases: [String]?
+            let sourceTurnIDs: [String]
+        }
+
         let upserts: [Upsert]
         let removeIDs: [String]
+        let reviewAdditions: [ReviewAddition]?
+        let reviewMerges: [ReviewCardMerge]?
     }
 
-    private static func mergeAbout(_ raw: String, baseline: [AboutMeEntry], at date: Date) throws -> [AboutMeEntry] {
+    private static func decodeAboutPlan(_ raw: String) throws -> AboutPlan {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```"), text.hasSuffix("```"), let firstLine = text.firstIndex(of: "\n") {
             text = String(text[text.index(after: firstLine)...].dropLast(3))
@@ -388,6 +349,10 @@ final class SleepConsolidator: @unchecked Sendable {
               plan.upserts.count <= 100, plan.removeIDs.count <= 300 else {
             throw SleepConsolidationError.malformedPlan
         }
+        return plan
+    }
+
+    private static func mergeAbout(_ plan: AboutPlan, baseline: [AboutMeEntry], at date: Date) throws -> [AboutMeEntry] {
         var entries = baseline
         let removals = Set(plan.removeIDs)
         var updatedIDs = Set<String>()
@@ -688,10 +653,6 @@ final class SleepConsolidator: @unchecked Sendable {
 
     private static func allowsProposal(_ target: String) -> Bool {
         target != MarkdownMemoryStore.coreDocumentID && !target.hasPrefix("\(MarkdownMemoryStore.coreDocumentID)#")
-    }
-
-    static func isLoopback(_ url: URL) -> Bool {
-        LoopbackOllama.accepts(url)
     }
 
     private static func proposalKey(turns: [ConsolidationTurn], index: Int, op: String, target: String, body: String) -> String {

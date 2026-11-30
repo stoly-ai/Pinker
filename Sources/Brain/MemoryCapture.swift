@@ -17,7 +17,6 @@ struct MemoryCaptureFilter {
     private static let maximumPayload = 32 * 1024
     private var waiting = Data()
     private var payload: Data? = nil
-    private var recoveryOffset: Int?
     private var oversized = false
     private var inString = false
     private var escaped = false
@@ -34,14 +33,12 @@ struct MemoryCaptureFilter {
                     payload = Data()
                 } else {
                     appendHidden(waiting[..<range.lowerBound])
-                    if inString {
-                        appendHidden(waiting[range])
-                        // Keep the last ambiguous delimiter as a fallback. A later unquoted
-                        // delimiter takes precedence, so valid JSON strings stay hidden.
-                        if !oversized { recoveryOffset = payload?.count }
-                    } else {
-                        if !oversized, captured == nil { captured = payload }
+                    // Only a delimiter outside a complete JSON object can end the hidden region.
+                    if !inString, !oversized, let payload, MemoryCapture(payload) != nil {
+                        if captured == nil { captured = payload }
                         resetMarker()
+                    } else {
+                        appendHidden(waiting[range])
                     }
                 }
                 waiting = Data(waiting[range.upperBound...])
@@ -62,25 +59,16 @@ struct MemoryCaptureFilter {
     }
 
     mutating func finish() -> String {
-        var visible = ""
-        while let offset = recoveryOffset, let payload, !oversized {
-            var suffix = Data(payload.dropFirst(offset))
-            suffix.append(waiting)
+        defer {
             waiting.removeAll()
             resetMarker()
-            // Run the recovered suffix through the filter as it may contain another marker.
-            visible += consume(String(decoding: suffix, as: UTF8.self))
         }
-        defer { waiting.removeAll() }
-        if payload == nil, !waiting.starts(with: Data("<!".utf8)) {
-            visible += String(decoding: waiting, as: UTF8.self)
-        }
-        return visible
+        guard payload == nil, !waiting.starts(with: Data("<!".utf8)) else { return "" }
+        return String(decoding: waiting, as: UTF8.self)
     }
 
     private mutating func resetMarker() {
         payload = nil
-        recoveryOffset = nil
         oversized = false
         inString = false
         escaped = false

@@ -236,12 +236,17 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertEqual(filter.consume("看这里<!--PET_MEMORY:{ malformed"), "看这里")
         XCTAssertEqual(filter.consume("!-->"), "")
         XCTAssertNil(MemoryCapture(filter.captured))
-        XCTAssertEqual(filter.consume("还有<!--PET_MEMORY:未结束"), "还有")
+        XCTAssertEqual(filter.consume("还有"), "")
         XCTAssertEqual(filter.finish(), "")
+
+        var truncated = MemoryCaptureFilter()
+        XCTAssertEqual(truncated.consume("还有<!--PET_MEMORY:未结束"), "还有")
+        XCTAssertEqual(truncated.finish(), "")
 
         var oversized = MemoryCaptureFilter()
         XCTAssertEqual(oversized.consume("开头<!--PET_MEMORY:" + String(repeating: "x", count: 33 * 1024)), "开头")
-        XCTAssertEqual(oversized.consume("-->结尾"), "结尾")
+        XCTAssertEqual(oversized.consume("-->结尾"), "")
+        XCTAssertEqual(oversized.finish(), "")
         XCTAssertNil(oversized.captured)
 
         var quoted = MemoryCaptureFilter()
@@ -249,14 +254,37 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertNotNil(MemoryCapture(quoted.captured))
     }
 
-    func testUnclosedJSONQuoteAcrossChunksRecoversTheVisibleSuffixAtEndOfStream() {
+    func testUnclosedJSONQuoteAcrossChunksDiscardsTheAmbiguousSuffix() {
         var filter = MemoryCaptureFilter()
         XCTAssertEqual(filter.consume("前文<!--PET_ME"), "前文")
         XCTAssertEqual(filter.consume(#"MORY:{"todos":[{"title":"不会写入-"#), "")
         XCTAssertEqual(filter.consume("->后"), "")
         XCTAssertEqual(filter.consume("文"), "")
-        XCTAssertEqual(filter.finish(), "后文")
+        XCTAssertEqual(filter.finish(), "")
         XCTAssertNil(filter.captured)
+    }
+
+    func testTruncatedMarkerWithDelimiterInsideJSONStringNeverReachesChatOrMemory() async throws {
+        let store = try makeStore()
+        let log = CaptureLog()
+        let mock = MockLLM { _ in
+            Self.stream([
+                "好呀<!--PET_ME",
+                #"MORY:{"todos":[{"title":"先看 -"#,
+                #"-> 再看截断的待办","dueISO8601":"2027-02-01T15:00:00+08:00"}],"#,
+                #""aboutNotes":[{"text":"未完成"#,
+            ])
+        }
+        let engine = ChatOrchestrator(llm: mock, router: IntentRouter(), memory: store)
+        let reply = try await Self.visible(engine.reply(to: "明天要做一件事", now: date, onMemoryCapture: log.append))
+        XCTAssertEqual(reply, "好呀")
+        let todos = try await store.listTodos()
+        let about = try await store.listAboutMe()
+        let turns = try await store.turnsPendingConsolidation()
+        XCTAssertTrue(todos.isEmpty && about.isEmpty && log.notices.isEmpty)
+        XCTAssertEqual(turns.map(\.turn.assistant.text), ["好呀"])
+        let leaked = try await store.search("dueISO8601", limit: 10)
+        XCTAssertTrue(leaked.isEmpty)
     }
 
     func testOneReplyCapturesTodoAndStyleAndIncognitoSuppressesAllWrites() async throws {

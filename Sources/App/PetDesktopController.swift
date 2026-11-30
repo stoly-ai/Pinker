@@ -6,16 +6,15 @@ enum PetDesktopPreferences {
     static let incognitoKey = "PixelPet.incognito"
     static let skinPathKey = "PixelPet.skinPath"
     static let positionKey = "PixelPet.desktopPosition"
-    static let summonKey = "PixelPet.desktopSummon"
 
     static func isIncognito(in defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: incognitoKey)
     }
+}
 
-    static func isDesktopSummonEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        if defaults.object(forKey: summonKey) == nil { return true }
-        return defaults.bool(forKey: summonKey)
-    }
+struct PosePreviewItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
 }
 
 @MainActor
@@ -37,7 +36,6 @@ final class PetDesktopController {
     @ObservationIgnored private var wakeTask: Task<Void, Never>?
     @ObservationIgnored private var walkTask: Task<Void, Never>?
     @ObservationIgnored private var travelGeneration = 0
-    @ObservationIgnored private var summonWaveCount = 0
     @ObservationIgnored private var renderedState: PetState?
     @ObservationIgnored private var desktopOrigin: CGPoint?
     @ObservationIgnored private var dragOffset: CGPoint?
@@ -52,13 +50,17 @@ final class PetDesktopController {
     @ObservationIgnored private var poseDirector = PetPoseDirector()
     @ObservationIgnored private var lastIdleSeconds: TimeInterval = 0
     @ObservationIgnored private var lastActivity: CompanionActivity = .none
+    @ObservationIgnored private var holdingFidget = false
+    @ObservationIgnored private var desktopIdleStarted: Date?
+    @ObservationIgnored private var fidgetReleaseTask: Task<Void, Never>?
     @ObservationIgnored private var panicUntil: Date?
-    @ObservationIgnored private var summonTarget: CGPoint?
-    @ObservationIgnored private var summonBounds: CGRect?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
     @ObservationIgnored private var music = MusicRotation()
     @ObservationIgnored private var musicClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    @ObservationIgnored private var summonMonitor: DesktopSummonMonitor?
+    @ObservationIgnored private var chatting = false
+    @ObservationIgnored private var previewTravel: (right: Bool, running: Bool)?
+    @ObservationIgnored private var gaitOriginX: CGFloat?
+    @ObservationIgnored private var gaitBudget: CGFloat?
     @ObservationIgnored private var tapTimes: [TimeInterval] = []
     @ObservationIgnored private var companionBubble: CompanionBubblePanel?
     @ObservationIgnored var lineForReaction: ((PetReaction) -> String?)?
@@ -72,7 +74,7 @@ final class PetDesktopController {
 
     private(set) var focusHidden = false
     private(set) var incognito: Bool
-    private(set) var desktopSummonEnabled: Bool
+    private(set) var previewingPoseId: String?
     private(set) var petName = "后藤一里"
     private(set) var isUsingBuiltIn = true
     private(set) var packMessage: String?
@@ -85,7 +87,6 @@ final class PetDesktopController {
         self.defaults = defaults
         self.login = login
         incognito = PetDesktopPreferences.isIncognito(in: defaults)
-        desktopSummonEnabled = PetDesktopPreferences.isDesktopSummonEnabled(in: defaults)
     }
 
     func prepareLifecycle() { lifecycle.start() }
@@ -102,6 +103,7 @@ final class PetDesktopController {
         overlay = PetOverlayPanel(pack: builtIn)
         overlay?.onDragGrab = { [weak self] point in self?.grab(point) }
         overlay?.onEvent = { [weak self] in self?.send($0) }
+        overlay?.onClipFinished = { [weak self] name in self?.clipFinished(name) }
         if let path = defaults.string(forKey: PetDesktopPreferences.skinPathKey) {
             loadPack(from: URL(fileURLWithPath: path, isDirectory: true))
         } else if let builtIn {
@@ -115,7 +117,6 @@ final class PetDesktopController {
         }
         rehome()
         overlay?.onDoubleClick = { [weak self] in self?.onDoubleClick?() }
-        reconcileSummonMonitor()
         synchronize(force: true)
     }
 
@@ -128,7 +129,6 @@ final class PetDesktopController {
         focusHidden = hidden
         send(.systemPauseChanged(reason: .focusHidden, isPaused: hidden))
         onFocusHidden?(hidden)
-        reconcileSummonMonitor()
     }
 
     func setIncognito(_ value: Bool) {
@@ -136,13 +136,58 @@ final class PetDesktopController {
         defaults.set(value, forKey: PetDesktopPreferences.incognitoKey)
     }
 
-    func setDesktopSummonEnabled(_ value: Bool) {
-        desktopSummonEnabled = value
-        defaults.set(value, forKey: PetDesktopPreferences.summonKey)
-        reconcileSummonMonitor()
+    func setChatting(_ value: Bool) {
+        chatting = value
+        if value {
+            previewingPoseId = nil
+            previewTravel = nil
+            cancelTravel()
+            heldPose = (resolvedPose("waiting"), Date.distantFuture)
+        } else if heldPose?.until == .distantFuture {
+            heldPose = nil
+        }
+        if started { synchronize(force: true) }
     }
 
-    var isSummonListening: Bool { summonMonitor?.isListening == true }
+    var isChattingForTests: Bool { chatting }
+    var isTravelingForTests: Bool { walkTask != nil }
+    var gaitBudgetForTests: CGFloat? { gaitBudget }
+
+    var previewablePoses: [PosePreviewItem] {
+        guard let clips = currentPack?.stateClips else { return [] }
+        return Self.posePreviewOrder.compactMap { id in
+            guard clips[id] != nil else { return nil }
+            return PosePreviewItem(id: id, title: Self.posePreviewTitles[id] ?? id)
+        }
+    }
+
+    func previewPose(_ name: String) {
+        guard started, !focusHidden else { return }
+        chatting = false
+        let travel: (right: Bool, running: Bool)?
+        switch name {
+        case "walk_left": travel = (false, false)
+        case "run_left": travel = (false, true)
+        case "run_right": travel = (true, true)
+        default: travel = nil
+        }
+        let resolved = resolvedPose(name)
+        cancelTravel()
+        previewingPoseId = name
+        previewTravel = travel
+        heldPose = (resolved, Date().addingTimeInterval(Self.posePreviewSeconds))
+        synchronize(force: true)
+        overlay?.restartPlayback(immediate: name == "drag")
+    }
+
+    func stopPosePreview() {
+        guard previewingPoseId != nil else { return }
+        previewingPoseId = nil
+        previewTravel = nil
+        heldPose = nil
+        cancelTravel()
+        if started { synchronize(force: true) }
+    }
 
     func refreshLogin() {
         loginStatus = login.status()
@@ -212,8 +257,14 @@ final class PetDesktopController {
     func send(_ event: PetStateEvent) {
         if case .tapped = event, registerRapidPoke() {
             panicUntil = Date().addingTimeInterval(3)
+            clearFidgetHold()
             synchronize(force: true)
             return
+        }
+        switch event {
+        case .dragBegan, .tapped, .petted:
+            clearFidgetHold()
+        default: break
         }
         let wasDragging = arbiter.state == .dragging
         let displayRevision = arbiter.displayRevision
@@ -232,7 +283,7 @@ final class PetDesktopController {
                 arbiter.handle(.dragEnded(screenLocation: arbiter.dragLocation ?? .zero))
                 dragOffset = nil
             }
-            cancelTravel(includingSummon: true)
+            cancelTravel()
             rehome()
             persistPosition()
         default: break
@@ -249,7 +300,9 @@ final class PetDesktopController {
             arbiter.handle(.dragEnded(screenLocation: arbiter.dragLocation ?? .zero))
         }
         let walkAvailabilityChanged = videoWasActive != (contextSignal == .watchingVideo)
-        synchronize(force: displayRevision != arbiter.displayRevision || walkAvailabilityChanged)
+        let activityChanged = adoptActivity(currentActivity())
+        synchronize(force: displayRevision != arbiter.displayRevision || walkAvailabilityChanged
+                    || activityChanged)
     }
 
     private func install(_ pack: PetPack, isBuiltIn: Bool) {
@@ -271,14 +324,12 @@ final class PetDesktopController {
     var activePackDirectory: URL? { packDirectory }
 
     func companionSampleFlags() -> (hidden: Bool, paused: Bool, activity: CompanionActivity) {
-        let app = NSWorkspace.shared.frontmostApplication
-        let activity = Self.activity(signal: contextSignal, bundleID: app?.bundleIdentifier, bundleURL: app?.bundleURL)
-        return (focusHidden, arbiter.state == .hidden, activity)
+        return (focusHidden, arbiter.state == .hidden, currentActivity())
     }
 
     func noteAmbient(idleSeconds: TimeInterval, activity: CompanionActivity) {
         lastIdleSeconds = idleSeconds
-        lastActivity = activity
+        _ = adoptActivity(activity)
         let listening = activity == .music || contextSignal == .listeningToMusic
         switch music.setListening(listening, now: musicClock()) {
         case .entered:
@@ -294,42 +345,48 @@ final class PetDesktopController {
         if started, arbiter.state.priority >= .context { synchronize(force: true) }
     }
 
-    var isSummoning: Bool { summonTarget != nil }
     var heldPoseNameForTests: String? { heldPose?.name }
-    var summonWaveCountForTests: Int { summonWaveCount }
+    var lastActivityForTests: CompanionActivity { lastActivity }
+    var holdingFidgetForTests: Bool { holdingFidget }
+    var heldPoseIsDistantForTests: Bool { heldPose?.until == .distantFuture }
+    var arbiterStateForTests: PetState { arbiter.state }
+
+    func poseNameAfterForegroundForTests(bundleID: String?, signal: PetContextSignal?,
+                                         idleSeconds: TimeInterval, now: Date,
+                                         idleBehavior: PetIdleBehavior = .breathing) -> String? {
+        contextSignal = signal
+        lastIdleSeconds = idleSeconds
+        arbiter.setIdleForTests(idleBehavior)
+        _ = adoptActivity(Self.activity(signal: signal, bundleID: bundleID))
+        return poseDirector.pose(state: arbiter.state, idleSeconds: effectiveIdleSeconds(),
+                                 activity: lastActivity, now: now).stateName
+    }
+
+    func lockFidgetForTests(name: String) {
+        lastActivity = .none
+        lockFiniteFidget(ifNeeded: PetPose.named(name), state: .idle(.daydreaming))
+    }
+
+    func expireFidgetHoldForTests() {
+        if let held = heldPose { heldPose = (held.name, .distantPast) }
+        releaseExpiredFidgetHold()
+    }
 
     func noteFailure() {
         panicUntil = Date().addingTimeInterval(3)
         if started { synchronize(force: true) }
     }
 
-    func summon(to point: CGPoint) {
-        guard started, !focusHidden, arbiter.state.priority >= .context,
-              let screen = screen(containing: point) else { return }
-        let bounds = screen.visibleFrame
-        let target = PetWindowGeometry.origin(
-            CGPoint(x: point.x - windowSize.width / 2, y: point.y - 12),
-            for: windowSize, in: bounds
-        )
-        cancelTravel(includingSummon: false)
-        summonTarget = target
-        summonBounds = bounds
-        panicUntil = nil
-        heldPose = nil
-        summonWaveCount = 0
-        let originX = desktopOrigin?.x ?? overlay?.frame.minX ?? target.x
-        startTravel(right: target.x >= originX, running: true, target: target)
-        synchronize(force: true)
-    }
-
     func showCompanion(line: String, pose: String, seconds: TimeInterval = 6) {
+        guard previewingPoseId == nil else { return }
         let resolved = resolvedPose(pose)
         heldPose = (resolved, Date().addingTimeInterval(seconds))
         guard let overlay, let bounds = screenForDesktop()?.visibleFrame else { return }
         let panel = companionBubble ?? CompanionBubblePanel()
         companionBubble = panel
         panel.onActivate = { [weak self] text in self?.onCompanionLine?(text) }
-        panel.present(line, above: overlay.frame, in: bounds, seconds: seconds)
+        panel.present(line, above: overlay.frame, in: bounds, seconds: seconds,
+                      headHeight: overlay.spriteHeadHeight)
         if let state = renderedState, Self.acceptsPose(state) {
             render(state, after: state)
         }
@@ -344,6 +401,32 @@ final class PetDesktopController {
         return name
     }
 
+    private static let posePreviewSeconds: TimeInterval = 20
+    private static let posePreviewOrder = [
+        "idle", "walk_left", "run_left", "run_right", "drag",
+        "waving", "jumping", "waiting", "watch_tv", "play_game", "play_guitar",
+        "strumming_guitar", "strumming_guitar_2", "play_phone", "eat", "review", "failed",
+    ]
+    private static let posePreviewTitles: [String: String] = [
+        "idle": "待机",
+        "walk_left": "向左走",
+        "run_left": "向左跑",
+        "run_right": "向右跑",
+        "drag": "被提起",
+        "waving": "挥手",
+        "jumping": "跳跃",
+        "waiting": "等待",
+        "watch_tv": "看电视",
+        "play_game": "玩游戏",
+        "play_guitar": "弹吉他",
+        "strumming_guitar": "轻弹吉他",
+        "strumming_guitar_2": "轻弹吉他 2",
+        "play_phone": "玩手机",
+        "eat": "吃东西",
+        "review": "思考",
+        "failed": "失败",
+    ]
+
     private static func acceptsPose(_ state: PetState) -> Bool {
         switch state {
         case .idle, .context: true
@@ -351,26 +434,129 @@ final class PetDesktopController {
         }
     }
 
-    private static func activity(signal: PetContextSignal?, bundleID: String?, bundleURL: URL? = nil) -> CompanionActivity {
+    private var blocksTravel: Bool {
+        switch lastActivity {
+        case .working, .video, .music, .browsing, .gaming: true
+        case .none: false
+        }
+    }
+
+    private func currentActivity() -> CompanionActivity {
+        let snap = monitor.lastSnapshot
+        return Self.activity(signal: contextSignal, bundleID: snap.bundleID, bundleURL: snap.bundleURL)
+    }
+
+    @discardableResult
+    private func adoptActivity(_ activity: CompanionActivity) -> Bool {
+        let changed = activity != lastActivity
+        guard changed else { return false }
+        if activity == .none {
+            lastIdleSeconds = 0
+            desktopIdleStarted = Date()
+            arbiter.resetIdleToBreathing()
+            cancelTravel()
+            clearFidgetHold()
+        } else {
+            desktopIdleStarted = nil
+            if lastActivity == .none {
+                clearFidgetHold()
+            }
+        }
+        lastActivity = activity
+        return true
+    }
+
+    private func clearFidgetHold() {
+        fidgetReleaseTask?.cancel()
+        fidgetReleaseTask = nil
+        poseDirector.clearFidget()
+        guard holdingFidget else { return }
+        holdingFidget = false
+        heldPose = nil
+    }
+
+    private static func isFiniteFidgetClip(_ name: String) -> Bool {
+        name == "jumping" || PetClipPolicy.timedLoopSeconds(for: name) != nil
+    }
+
+    private func fidgetHoldUntil(for name: String) -> Date {
+        if reduceMotion {
+            return Date().addingTimeInterval(PetClipPolicy.timedLoopSeconds(for: name) ?? 4)
+        }
+        return .distantFuture
+    }
+
+    private func lockFiniteFidget(ifNeeded pose: PetPose, state: PetState) {
+        guard case .idle(.daydreaming) = state, lastActivity == .none, !holdingFidget,
+              let name = pose.stateName, Self.isFiniteFidgetClip(name) else { return }
+        holdingFidget = true
+        heldPose = (resolvedPose(name), fidgetHoldUntil(for: name))
+        scheduleFidgetRelease()
+    }
+
+    private func tightenFidgetHoldForReduceMotion() {
+        guard holdingFidget, let held = heldPose else { return }
+        heldPose = (held.name, fidgetHoldUntil(for: held.name))
+        scheduleFidgetRelease()
+    }
+
+    private func scheduleFidgetRelease() {
+        fidgetReleaseTask?.cancel()
+        fidgetReleaseTask = nil
+        guard holdingFidget, let until = heldPose?.until, until != .distantFuture else { return }
+        let delay = max(0.001, until.timeIntervalSinceNow)
+        fidgetReleaseTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            self?.releaseExpiredFidgetHold()
+        }
+    }
+
+    private func releaseExpiredFidgetHold() {
+        guard holdingFidget, let until = heldPose?.until, until <= Date() else { return }
+        clearFidgetHold()
+        if started { synchronize(force: true) }
+    }
+
+    private func effectiveIdleSeconds() -> TimeInterval {
+        guard let started = desktopIdleStarted else { return lastIdleSeconds }
+        return min(lastIdleSeconds, Date().timeIntervalSince(started))
+    }
+
+    static func activity(signal: PetContextSignal?, bundleID: String?, bundleURL: URL? = nil) -> CompanionActivity {
         let rules = AppContextRules()
-        if rules.isGame(bundleID: bundleID, category: AppContextRules.category(from: bundleURL)) {
+        let category = AppContextRules.category(from: bundleURL)
+        if bundleID == nil || rules.isDesktopShell(bundleID) { return .none }
+        if rules.isGame(bundleID: bundleID, category: category) {
             return .gaming
+        }
+        if rules.isSupportedBrowser(bundleID) {
+            switch signal {
+            case .watchingVideo: return .video
+            case .listeningToMusic: return .music
+            default: return .browsing
+            }
         }
         switch signal {
         case .working: return .working
         case .watchingVideo: return .video
         case .listeningToMusic: return .music
         case nil:
-            if let bundleID, rules.browsers.contains(bundleID.lowercased()) { return .browsing }
-            return .none
+            switch rules.appSignal(bundleID: bundleID, category: category) {
+            case .working: return .working
+            case .watchingVideo: return .video
+            case .listeningToMusic: return .music
+            case nil: return .none
+            }
         }
     }
 
     private func synchronize(force: Bool = false) {
         guard started else { return }
+        let activityChanged = adoptActivity(currentActivity())
         let next = arbiter.state
         let previous = renderedState
-        if next != previous || force {
+        if next != previous || force || activityChanged {
             renderedState = next
             render(next, after: previous)
             monitor.suppressAudio(next == .ai(.speaking))
@@ -378,7 +564,6 @@ final class PetDesktopController {
                 onPause?(next == .hidden)
                 if next == .hidden { monitor.stop() }
                 else { monitor.start() }
-                reconcileSummonMonitor()
             }
         }
         scheduleUpdate()
@@ -398,9 +583,9 @@ final class PetDesktopController {
     }
 
     private func render(_ state: PetState, after previous: PetState?) {
-        let summoning = summonTarget != nil && state != .hidden && state != .dragging
-        if !summoning {
-            cancelTravel(includingSummon: summonTarget != nil)
+        let previewTraveling = previewingPoseId != nil && previewTravel != nil
+        if !previewTraveling {
+            cancelTravel()
         }
         guard let overlay else { return }
         if reaction?.isVisible == true { reaction?.orderOut(nil) }
@@ -412,17 +597,10 @@ final class PetDesktopController {
         guard let screen = screenForDesktop() else { return }
         let bounds = screen.visibleFrame
         let origin = desktopOrigin ?? PetWindowGeometry.defaultOrigin(in: bounds, window: windowSize)
-        if state == .reaction(.returned), let edge = previous?.edge {
-            desktopOrigin = PetWindowGeometry.returnOrigin(from: overlay.frame, edge: edge, in: bounds,
-                                                           window: windowSize)
-            persistPosition()
-        }
-        if !summoning {
-            let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, for: windowSize, in: bounds)
-            desktopOrigin = desktop
-            overlay.setPlacement(.desktop, frame: CGRect(origin: desktop, size: windowSize))
-            pullBackIfOffscreen(in: bounds)
-        }
+        let desktop = PetWindowGeometry.origin(desktopOrigin ?? origin, for: windowSize, in: bounds)
+        desktopOrigin = desktop
+        overlay.setDesktopFrame(CGRect(origin: desktop, size: windowSize))
+        pullBackIfOffscreen(in: bounds)
 
         if let panicUntil, panicUntil > Date() {
             switch state {
@@ -433,19 +611,26 @@ final class PetDesktopController {
                 return
             }
         }
-        if let held = heldPose, held.until > Date(), Self.acceptsPose(state) {
-            play(PetPose.semantic(held.name))
+        if chatting, Self.acceptsPose(state) {
+            cancelTravel()
+            play(PetPose.semantic(heldPose?.name ?? resolvedPose("waiting")))
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
-        if let target = summonTarget, summoning {
-            let originX = desktopOrigin?.x ?? overlay.frame.minX
-            play(PetPose.semantic(target.x >= originX ? "run_right" : "run_left"))
-            if walkTask == nil {
-                startTravel(right: target.x >= originX, running: true, target: target)
+        if let held = heldPose, held.until > Date(), Self.acceptsPose(state) {
+            play(PetPose.semantic(held.name, immediate: held.name == "drag"))
+            if let travel = previewTravel, walkTask == nil {
+                startTravel(right: travel.right, running: travel.running)
             }
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
+        }
+        if holdingFidget {
+            clearFidgetHold()
+        }
+        if previewingPoseId != nil {
+            previewingPoseId = nil
+            previewTravel = nil
         }
         if case .reaction(let response) = state, let line = lineForReaction?(response) {
             let pose = response == .happy ? DialogueScene.petting.pose : DialogueScene.click.pose
@@ -454,16 +639,18 @@ final class PetDesktopController {
             let panel = companionBubble ?? CompanionBubblePanel()
             companionBubble = panel
             panel.onActivate = { [weak self] text in self?.onCompanionLine?(text) }
-            panel.present(line, above: overlay.frame, in: bounds, seconds: 6)
+            panel.present(line, above: overlay.frame, in: bounds, seconds: 6,
+                          headHeight: overlay.spriteHeadHeight)
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }
-        let pose = poseDirector.pose(state: state, idleSeconds: lastIdleSeconds, activity: lastActivity, now: Date())
+        let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: lastActivity, now: Date())
+        lockFiniteFidget(ifNeeded: pose, state: state)
         play(pose)
         switch state {
-        case .idle(.walking(let right)) where contextSignal != .watchingVideo:
+        case .idle(.walking(let right)) where !blocksTravel:
             startTravel(right: right, running: false)
-        case .idle(.running(let right)) where contextSignal != .watchingVideo:
+        case .idle(.running(let right)) where !blocksTravel:
             startTravel(right: right, running: true)
         default: break
         }
@@ -501,19 +688,21 @@ final class PetDesktopController {
         startTravel(right: right, running: running)
     }
 
-    private func startTravel(right: Bool, running: Bool, target: CGPoint? = nil) {
+    private func startTravel(right: Bool, running: Bool) {
+        guard !chatting else { return }
         travelGeneration += 1
         let token = travelGeneration
         walkTask?.cancel()
         walkTask = nil
-        guard !reduceMotion else {
-            if let target {
-                desktopOrigin = target
-                overlay?.setFrameOrigin(target)
-                finishSummon(arrivedAt: target, generation: token)
-            }
-            return
+        if let originX = desktopOrigin?.x,
+           let width = screenForDesktop()?.visibleFrame.width {
+            gaitOriginX = originX
+            gaitBudget = BocchiLoopTable.travelBudget(running: running, screenWidth: width)
+        } else {
+            gaitOriginX = nil
+            gaitBudget = nil
         }
+        guard !reduceMotion else { return }
         walkTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.travelGeneration == token {
@@ -524,62 +713,70 @@ final class PetDesktopController {
                 do { try await Task.sleep(for: .milliseconds(33)) }
                 catch { return }
                 guard let self, self.travelGeneration == token, !Task.isCancelled else { return }
-                guard self.advanceTravel(right: right, running: running, target: target, generation: token)
+                guard self.advanceTravel(right: right, running: running, generation: token)
                 else { return }
             }
         }
     }
 
-    private func advanceTravel(right: Bool, running: Bool, target: CGPoint?, generation: Int) -> Bool {
+    private func advanceTravel(right: Bool, running: Bool, generation: Int) -> Bool {
         guard travelGeneration == generation,
               let origin = desktopOrigin, let bounds = screenForDesktop()?.visibleFrame,
               let overlay else { return false }
-        if let target {
-            guard summonTarget == target else { return false }
-            let dx = target.x - origin.x
-            let dy = target.y - origin.y
-            if hypot(dx, dy) <= 8 {
-                let dest = PetWindowGeometry.origin(target, for: windowSize, in: summonBounds ?? bounds)
-                desktopOrigin = dest
-                overlay.setFrameOrigin(dest)
-                persistPosition()
-                finishSummon(arrivedAt: target, generation: generation)
-                return false
-            }
-            let step: CGFloat = 8
-            let distance = max(hypot(dx, dy), 1)
-            let proposed = CGPoint(x: origin.x + dx / distance * step, y: origin.y + dy / distance * step)
-            desktopOrigin = proposed
-            overlay.setFrameOrigin(proposed)
-            return proposed != origin
+        guard overlay.isAdvancingGait else { return true }
+        if let startX = gaitOriginX, let budget = gaitBudget, abs(origin.x - startX) >= budget {
+            overlay.finishLooping()
+            return false
         }
         let proposed = CGPoint(x: origin.x + (right ? (running ? 8 : 2) : (running ? -8 : -2)), y: origin.y)
         let next = PetWindowGeometry.origin(proposed, for: windowSize, in: bounds)
-        guard origin != next else { return false }
+        guard origin != next else {
+            overlay.finishLooping()
+            return false
+        }
         desktopOrigin = next
         overlay.setFrameOrigin(next)
         return true
     }
 
-    private func finishSummon(arrivedAt target: CGPoint, generation: Int) {
-        guard travelGeneration == generation, summonTarget == target else { return }
-        summonTarget = nil
-        summonBounds = nil
-        walkTask = nil
-        summonWaveCount += 1
-        heldPose = (resolvedPose("waving"), Date().addingTimeInterval(3))
-        persistPosition()
-        synchronize(force: true)
+    private func clipFinished(_ name: String?) {
+        if previewingPoseId != nil {
+            previewingPoseId = nil
+            previewTravel = nil
+            fidgetReleaseTask?.cancel()
+            fidgetReleaseTask = nil
+            heldPose = nil
+            holdingFidget = false
+            cancelTravel()
+            if started { synchronize(force: true) }
+            return
+        }
+        fidgetReleaseTask?.cancel()
+        fidgetReleaseTask = nil
+        poseDirector.clearFidget()
+        holdingFidget = false
+        if name == "jumping" {
+            heldPose = nil
+            if started { synchronize(force: true) }
+            return
+        }
+        guard PetClipPolicy.timedLoopSeconds(for: name) != nil else { return }
+        if PetPoseDirector.shouldCheerJump(after: name, roll: Double.random(in: 0..<1)) {
+            heldPose = (resolvedPose("jumping"), Date().addingTimeInterval(4))
+            if started { synchronize(force: true) }
+            return
+        }
+        heldPose = nil
+        if started { synchronize(force: true) }
+        overlay?.restartPlayback()
     }
 
-    private func cancelTravel(includingSummon: Bool) {
+    private func cancelTravel() {
         travelGeneration += 1
         walkTask?.cancel()
         walkTask = nil
-        if includingSummon {
-            summonTarget = nil
-            summonBounds = nil
-        }
+        gaitOriginX = nil
+        gaitBudget = nil
     }
 
     private func play(_ pose: PetPose) {
@@ -587,40 +784,13 @@ final class PetDesktopController {
                       stateName: pose.stateName, immediate: pose.immediate)
     }
 
-    private func reconcileSummonMonitor() {
-        let shouldListen = started && desktopSummonEnabled && !focusHidden && arbiter.state != .hidden
-        if shouldListen {
-            if summonMonitor?.isListening != true { startSummonMonitor() }
-        } else {
-            summonMonitor?.stop()
-        }
-    }
-
-    private func screen(containing point: CGPoint) -> NSScreen? {
-        NSScreen.screens.first(where: { $0.frame.contains(point) })
-            ?? NSScreen.screens.first(where: { $0.visibleFrame.contains(point) })
-    }
-
     private func pullBackIfOffscreen(in bounds: CGRect) {
-        guard summonTarget == nil, let origin = desktopOrigin else { return }
+        guard !chatting, let origin = desktopOrigin else { return }
         let safe = PetWindowGeometry.origin(origin, for: windowSize, in: bounds)
-        let frame = CGRect(origin: origin, size: windowSize)
-        guard !bounds.insetBy(dx: -1, dy: -1).intersects(frame.insetBy(dx: 8, dy: 8)), origin != safe else { return }
-        summonTarget = safe
-    }
-
-    private func startSummonMonitor() {
-        summonMonitor?.stop()
-        let monitor = DesktopSummonMonitor(
-            enabled: { [weak self] in self?.desktopSummonEnabled == true },
-            petVisible: { [weak self] in
-                guard let self else { return false }
-                return !self.focusHidden && self.arbiter.state != .hidden
-            },
-            onSummon: { [weak self] point in self?.summon(to: point) }
-        )
-        summonMonitor = monitor
-        monitor.start()
+        guard origin != safe else { return }
+        desktopOrigin = safe
+        overlay?.setFrameOrigin(safe)
+        persistPosition()
     }
 
     private func startMusicLoop() {
@@ -658,6 +828,7 @@ final class PetDesktopController {
     private func setReduceMotion(_ reduce: Bool) {
         reduceMotion = reduce
         overlay?.setReduceMotion(reduce)
+        if reduce { tightenFidgetHoldForReduceMotion() }
         synchronize(force: true)
     }
 
@@ -688,6 +859,5 @@ final class PetDesktopController {
         wakeTask?.cancel()
         walkTask?.cancel()
         musicTask?.cancel()
-        summonMonitor?.stop()
     }
 }

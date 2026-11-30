@@ -19,6 +19,8 @@ final class MemoryBookModel {
     private var coreOriginalHash: String?
     private var openedPinned = ""
     private var openedSummary = ""
+    private var searchGeneration = 0
+    private var openGeneration = 0
     let uninstallNote = MemoryMaintenanceCopy.uninstall
     private let store: any MemoryStoreProtocol
     private let commitCoreMemory: (@Sendable (String, String) async throws -> Void)?
@@ -34,10 +36,15 @@ final class MemoryBookModel {
     }
 
     func search() async {
+        searchGeneration += 1
+        let token = searchGeneration
         do {
-            hits = try await store.search(query, limit: 20)
+            let next = try await store.search(query, limit: 20)
+            guard token == searchGeneration else { return }
+            hits = next
             status = hits.isEmpty ? "没有找到相关记忆" : "找到 \(hits.count) 条"
         } catch {
+            guard token == searchGeneration else { return }
             status = error.localizedDescription
         }
     }
@@ -69,12 +76,17 @@ final class MemoryBookModel {
             await openCore()
             return
         }
+        openGeneration += 1
+        let token = openGeneration
         do {
-            noteText = try await store.documentMarkdown(id: hit.documentID)
+            let markdown = try await store.documentMarkdown(id: hit.documentID)
+            guard token == openGeneration else { return }
+            noteText = markdown
             editingCore = false
             editingDocumentID = hit.documentID
             status = "\(hit.kind.rawValue) · \(hit.relativePath)"
         } catch {
+            guard token == openGeneration else { return }
             status = error.localizedDescription
         }
     }

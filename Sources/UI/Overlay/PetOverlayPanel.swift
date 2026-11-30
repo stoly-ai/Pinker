@@ -7,7 +7,6 @@ final class PetOverlayPanel: NSPanel {
     private let petView: PetPointerView
     private var pack: PetPack?
     private var animationAllowed = true
-    private var presentation = PixelSpriteLayerView.Placement.desktop
 
     var onEvent: ((PetStateEvent) -> Void)? {
         get { petView.onEvent }
@@ -38,6 +37,7 @@ final class PetOverlayPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         sharingType = .readOnly
         contentView = petView
+        petView.localHeadHitbox = { [weak self] in self?.localHeadHitbox() }
 
         if let available = pack ?? (try? PetPackLoader.bundled()) { install(available) }
         if let bounds = NSScreen.main?.visibleFrame {
@@ -53,21 +53,48 @@ final class PetOverlayPanel: NSPanel {
     func play(_ action: PetAction, facingRight: Bool = false, reaction: PetStandardAction? = nil,
               stateName: String? = nil, immediate: Bool = false) {
         petView.sprite.play(action, facingRight: facingRight, reaction: reaction, stateName: stateName,
-                            immediate: immediate, placement: presentation)
+                            immediate: immediate)
     }
 
-    func setPlacement(_ placement: PixelSpriteLayerView.Placement, frame: CGRect) {
-        presentation = placement
-        petView.isDocked = placement != .desktop
-        if case .edge(_, peeking: false) = placement { animationAllowed = false }
-        else { animationAllowed = true }
+    var onClipFinished: ((String?) -> Void)? {
+        get { petView.sprite.onClipFinished }
+        set { petView.sprite.onClipFinished = newValue }
+    }
+
+    func restartPlayback(immediate: Bool = false) {
+        petView.sprite.restartPlayback(immediate: immediate)
+    }
+
+    func finishLooping() {
+        petView.sprite.finishLooping()
+    }
+
+    var isAdvancingGait: Bool { petView.sprite.isAdvancingGait }
+
+    func setDesktopFrame(_ frame: CGRect) {
+        animationAllowed = true
         if self.frame != frame { setFrame(frame, display: true) }
         petView.sprite.setPlaying(isVisible && animationAllowed)
     }
 
     func setReduceMotion(_ reduce: Bool) { petView.sprite.setReduceMotion(reduce) }
 
+    var spriteHeadHeight: CGFloat {
+        guard let pack else { return frame.height }
+        return PetWindowGeometry.spriteHeadHeight(
+            frameWidth: pack.frameWidth, frameHeight: pack.frameHeight, anchorY: pack.anchor.y
+        )
+    }
+
     func cancelGesture() { petView.cancelGesture() }
+
+    private func localHeadHitbox() -> CGRect? {
+        guard let pack else { return nil }
+        return PetWindowGeometry.spriteHeadHitbox(
+            in: petView.bounds, frameWidth: pack.frameWidth, frameHeight: pack.frameHeight,
+            anchorY: pack.anchor.y
+        )
+    }
 
     override func orderFrontRegardless() {
         super.orderFrontRegardless()
@@ -102,10 +129,11 @@ private final class PetPointerView: NSView {
     var onEvent: ((PetStateEvent) -> Void)?
     var onDragGrab: ((CGPoint) -> Void)?
     var onDoubleClick: (() -> Void)?
-    var isDocked = false
+    var localHeadHitbox: (() -> CGRect?)?
 
     private var gesture: PetPointerGesture?
     private var downPoint: CGPoint?
+    private var holdTimer: Timer?
 
     override init(frame frameRect: NSRect) {
         sprite = PixelSpriteLayerView(frame: NSRect(origin: .zero, size: frameRect.size))
@@ -117,7 +145,9 @@ private final class PetPointerView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
+        guard super.hitTest(point) != nil else { return nil }
+        let local = convert(point, from: superview)
+        return sprite.isOpaquePixel(at: local) ? self : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -127,26 +157,21 @@ private final class PetPointerView: NSView {
         guard let window else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
         downPoint = point
-        let localHead = CGRect(x: bounds.width * 0.125, y: bounds.height * 0.45,
-                               width: bounds.width * 0.75, height: bounds.height * 0.42)
-        let screenHead = localHead.offsetBy(dx: window.frame.minX, dy: window.frame.minY)
+        let screenHead = screenHead(in: window)
         gesture = PetPointerGesture(start: point, at: event.timestamp,
-                                    head: !isDocked && screenHead.contains(point) ? screenHead : nil)
+                                    head: screenHead?.contains(point) == true ? screenHead : nil)
+        holdTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.pollHold()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        holdTimer = timer
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !isDocked, let window, let downPoint else { return }
+        guard let window, let downPoint else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
-        guard let outcome = gesture?.move(to: point, at: event.timestamp) else { return }
-        switch outcome {
-        case .pet: onEvent?(.petted)
-        case .beginDrag:
-            onDragGrab?(downPoint)
-            onEvent?(.dragBegan)
-            onEvent?(.dragged(screenLocation: point))
-        case .moveDrag: onEvent?(.dragged(screenLocation: point))
-        case .tap, .endDrag: break
-        }
+        apply(gesture?.move(to: point, at: event.timestamp), point: point, grab: downPoint)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -154,6 +179,7 @@ private final class PetPointerView: NSView {
         guard let window else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
         switch gesture?.end(at: point, time: event.timestamp) {
+        case .pet?: onEvent?(.petted)
         case .tap?:
             onEvent?(.tapped)
             if event.clickCount >= 2 { onDoubleClick?() }
@@ -163,7 +189,32 @@ private final class PetPointerView: NSView {
     }
 
     func cancelGesture() {
+        holdTimer?.invalidate()
+        holdTimer = nil
         gesture = nil
         downPoint = nil
+    }
+
+    private func pollHold() {
+        guard let downPoint else { return }
+        apply(gesture?.poll(at: NSEvent.mouseLocation, time: ProcessInfo.processInfo.systemUptime),
+              point: NSEvent.mouseLocation, grab: downPoint)
+    }
+
+    private func apply(_ outcome: PetPointerGesture.Outcome?, point: CGPoint, grab: CGPoint) {
+        switch outcome {
+        case .pet?: onEvent?(.petted)
+        case .beginDrag?:
+            onDragGrab?(grab)
+            onEvent?(.dragBegan)
+            onEvent?(.dragged(screenLocation: point))
+        case .moveDrag?: onEvent?(.dragged(screenLocation: point))
+        default: break
+        }
+    }
+
+    private func screenHead(in window: NSWindow) -> CGRect? {
+        guard let local = localHeadHitbox?() else { return nil }
+        return local.offsetBy(dx: window.frame.minX, dy: window.frame.minY)
     }
 }

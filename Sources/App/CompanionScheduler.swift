@@ -10,6 +10,7 @@ final class CompanionScheduler {
     private var rotator = DialogueRotator()
     private var book = DialogueBook.fallback
     private var bookDirectory: URL?
+    private var bookStamp: Date?
     private var silenced = false
     private var task: Task<Void, Never>?
     private let idleSeconds: () -> TimeInterval
@@ -42,8 +43,10 @@ final class CompanionScheduler {
         task?.cancel()
         task = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                self?.tick()
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.tick()
             }
         }
     }
@@ -57,12 +60,24 @@ final class CompanionScheduler {
             bookDirectory = directory
         }
         book = next
+        bookStamp = DialogueCatalog.dialoguesStamp(directory: directory)
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        task?.cancel()
+        task = nil
+    }
+
+    private func refreshBookIfNeeded() {
+        let directory = desktop.activePackDirectory
+        let stamp = DialogueCatalog.dialoguesStamp(directory: directory)
+        if directory?.path != bookDirectory?.path || stamp != bookStamp {
+            reloadBook()
+        }
+    }
 
     private func reactionLine(_ reaction: PetReaction) -> String? {
-        reloadBook()
+        refreshBookIfNeeded()
         switch reaction {
         case .wave, .surprised: return rotator.next(.click, from: book)
         case .happy: return rotator.next(.petting, from: book)
@@ -71,7 +86,7 @@ final class CompanionScheduler {
     }
 
     private func tick() {
-        reloadBook()
+        refreshBookIfNeeded()
         let flags = desktop.companionSampleFlags()
         let sample = CompanionSample(
             now: Date(), idleSeconds: idleSeconds(), activity: flags.activity,

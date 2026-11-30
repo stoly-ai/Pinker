@@ -5,7 +5,6 @@ enum ModelPreferenceKey {
     static let preset = "PixelPet.llm.preset"
     static let baseURL = "PixelPet.llm.baseURL"
     static let model = "PixelPet.llm.model"
-    static let allowAppleCloud = "PixelPet.speech.allowAppleCloud"
     static let sleepEnabled = "PixelPet.sleep.enabled"
     static let sleepLocalOnly = "PixelPet.sleep.localOllamaOnly"
     static let sleepJournal = "PixelPet.sleep.dailyJournal"
@@ -65,7 +64,6 @@ final class ModelSettingsModel {
     var baseURL: String { didSet { isolateUnsavedKey() } }
     var modelName: String
     var keyField: String { didSet { bindUnsavedKey() } }
-    var allowAppleCloud: Bool
     var status = ""
     private var storedKey = ""
     private var origin = ""
@@ -90,7 +88,6 @@ final class ModelSettingsModel {
         baseURL = safeURL
         modelName = defaults.string(forKey: ModelPreferenceKey.model) ?? storedPreset.defaultModel
         keyField = APIKeyMask.mask(loaded)
-        allowAppleCloud = defaults.bool(forKey: ModelPreferenceKey.allowAppleCloud)
         storedKey = loaded
         origin = resolved
     }
@@ -141,7 +138,6 @@ final class ModelSettingsModel {
         defaults.set(preset.rawValue, forKey: ModelPreferenceKey.preset)
         defaults.set(baseURL, forKey: ModelPreferenceKey.baseURL)
         defaults.set(modelName, forKey: ModelPreferenceKey.model)
-        defaults.set(allowAppleCloud, forKey: ModelPreferenceKey.allowAppleCloud)
         status = "已保存"
         onSaved()
     }

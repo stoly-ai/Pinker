@@ -69,12 +69,12 @@ struct ManagementRootView: View {
     var body: some View {
         TabView {
             MemoryBookView(model: memory)
-                .tabItem { Text("记忆本") }
+                .tabItem { Label("记忆本", systemImage: "book") }
             SettingsToolsView(model: settings)
-                .tabItem { Text("情境与工具") }
+                .tabItem { Label("情境与工具", systemImage: "slider.horizontal.3") }
             SettingsModelView(model: settings)
-                .tabItem { Text("模型与外观") }
+                .tabItem { Label("模型与外观", systemImage: "cpu") }
         }
-        .frame(minWidth: 680, minHeight: 520)
+        .frame(minWidth: 720, minHeight: 540)
     }
 }

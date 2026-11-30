@@ -30,7 +30,7 @@ struct DialogueBook: Equatable {
     }
 
     static let fallback = DialogueBook(lines: [
-        .click: ["在呢。", "你点我啦。", "嗯，我听到了。"],
+        .click: ["怎么了呢？", "你无聊了吗？要找我玩吗？", "我在呀，找我玩吗？"],
         .petting: ["这样很安心。", "谢谢你摸我。", "我在。"],
         .idle: ["你还在吗？", "发呆呢，还是离开一会儿？", "我在这儿等你。"],
         .overwork: ["忙了好一会儿，喝口水吧。", "看看远处，活动一下。", "先歇两分钟也好。"],
@@ -64,6 +64,12 @@ enum DialogueCatalog {
     static func book(forImported directory: URL?) -> DialogueBook {
         if let directory, let loaded = load(from: directory) { return loaded }
         return .fallback
+    }
+
+    static func dialoguesStamp(directory: URL?) -> Date? {
+        guard let directory else { return nil }
+        let url = directory.appendingPathComponent("dialogues.json")
+        return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
     static func shouldResetRotation(previousDirectory: URL?, previousBook: DialogueBook,

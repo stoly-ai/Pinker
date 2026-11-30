@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 import Foundation
 import Security
 import XCTest
@@ -18,7 +17,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         }
         chat.speakingHold = .zero
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
-        arbiter.handle(.sideHide(edge: .left))
         chat.send = { arbiter.handle($0) }
         var asked = false
         chat.needsOnboarding = { true }
@@ -27,7 +25,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         chat.submit("记住我只喝热茶")
         XCTAssertTrue(asked)
         XCTAssertTrue(llm.requests.isEmpty)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
 
         chat.needsOnboarding = { false }
         incognito.value = true
@@ -35,7 +33,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await chat.waitUntilIdle()
         let hidden = try await fixture.store.search("热茶", limit: 5)
         XCTAssertTrue(hidden.isEmpty)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
 
         incognito.value = false
         var sawThinking = false
@@ -51,7 +49,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(visible.isEmpty)
         XCTAssertTrue(sawThinking)
         XCTAssertTrue(sawSpeaking)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
         XCTAssertFalse(llm.requests.isEmpty)
     }
 
@@ -227,7 +225,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await settings.runSleepNow()
         XCTAssertEqual(ran, 1)
         let report = DiagnosticReport.make(
-            accessibilityTrusted: false, hotkeys: "⌃⌥K 已被占用",
+            accessibilityTrusted: false,
             baseURL: URL(string: "http://192.168.1.8:11434/v1")
         )
         settings.loadDiagnostics = { report }
@@ -251,7 +249,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testDoubleClickOpensChatAndCancelButtonTakesFirstMouse() throws {
+    func testDoubleClickOpensChatAndOutsideClickDismissesWithoutChromeHints() throws {
         let panel = PetOverlayPanel()
         var clicks = 0
         panel.onDoubleClick = { clicks += 1 }
@@ -271,31 +269,35 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(clicks, 1)
 
         var cancelled = false
+        var dismissed = false
+        let overlay = PetOverlayPanel()
+        overlay.orderFrontRegardless()
+        defer { overlay.orderOut(nil) }
         let hud = BubbleHUDPanel { _ in }
         hud.onCancel = { cancelled = true }
+        hud.onDismiss = { dismissed = true }
+        hud.present(above: overlay, preface: "怎么了呢？")
         hud.setReply("正在说")
-        let button = try XCTUnwrap(hud.contentView?.subviews.compactMap { $0 as? NSButton }.first)
-        XCTAssertTrue(button.acceptsFirstMouse(for: nil))
-        button.performClick(nil)
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.usesSystemGlassForTests)
+        XCTAssertFalse(hud.hasCloseButtonForTests)
+        XCTAssertFalse(hud.chromeLabelsForTests.contains(where: {
+            $0.contains("回车发送") || $0.contains("点别处关闭")
+        }))
+        hud.handleOutsideClickForTests()
         XCTAssertTrue(cancelled)
-    }
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
 
-    @MainActor
-    func testLaunchHotkeyConflictIsReportedWithoutThrowing() throws {
-        let target = GetApplicationEventTarget()
-        var blocker: EventHotKeyRef?
-        XCTAssertEqual(RegisterEventHotKey(
-            UInt32(kVK_ANSI_K), UInt32(controlKey | optionKey),
-            EventHotKeyID(signature: 0x53544732, id: 9), target, UInt32(kEventHotKeyExclusive), &blocker
-        ), noErr)
-        let registered = try XCTUnwrap(blocker)
-        defer { UnregisterEventHotKey(registered) }
-        let hub = HotkeyHub()
-        hub.registerForLaunch()
-        XCTAssertFalse(hub.registered)
-        XCTAssertTrue(hub.statusText.contains("⌃⌥K"))
-        hub.registerForLaunch()
-        XCTAssertFalse(hub.manager.isRegistered)
+        cancelled = false
+        dismissed = false
+        hud.present(above: overlay)
+        hud.setReply("还在说")
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.textView(hud.inputForTests, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
     }
 
     @MainActor
@@ -331,13 +333,12 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         chat.speakingHold = .zero
         chat.needsOnboarding = { false }
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
-        arbiter.handle(.sideHide(edge: .left))
         chat.send = { arbiter.handle($0) }
         chat.submit("你好")
         await chat.waitUntilIdle()
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
         arbiter.handle(.tapped)
-        XCTAssertEqual(arbiter.state, .reaction(.returned))
+        XCTAssertEqual(arbiter.state, .reaction(.wave))
         arbiter.handle(.dragBegan)
         XCTAssertEqual(arbiter.state, .dragging)
     }
@@ -512,7 +513,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             user: ConversationMessage(id: "u-wire", text: spoken, timestamp: when),
             assistant: ConversationMessage(id: "a-wire", text: "好", timestamp: when.addingTimeInterval(1))
         ))
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         await experience.refreshSleepHint()
         XCTAssertTrue(wired.settings.sleepHint.contains("1 轮"))
@@ -582,7 +583,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             user: ConversationMessage(id: "u-busy", text: "先等一下", timestamp: when),
             assistant: ConversationMessage(id: "a-busy", text: "好", timestamp: when.addingTimeInterval(1))
         ))
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         wired.settings.acknowledgePrivacyAndEnable()
         wired.settings.models.apply(preset: .ollama)
@@ -625,7 +626,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let pinned = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
         let original = "前言\n\(pinned)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
         try await container.memory.updateCoreMemoryByUser(original)
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let book = experience.connect(container).memory
         await book.openCore()
         book.summaryText = "不该覆盖"

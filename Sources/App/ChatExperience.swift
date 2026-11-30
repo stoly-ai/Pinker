@@ -8,7 +8,6 @@ final class ChatSurface {
     private(set) var focusHidden = false
     private(set) var bubbleText: String?
     var onEnterStealth: () -> Void = {}
-    var onTextInput: () -> Void = {}
 
     func setFocusHidden(_ hidden: Bool) {
         let entered = hidden && !focusHidden
@@ -25,17 +24,11 @@ final class ChatSurface {
         bubbleText = text
         return true
     }
-
-    func handle(_ shortcut: HotkeyManager.Shortcut, _ edge: HotkeyManager.Edge) {
-        guard !focusHidden else { return }
-        if shortcut == .textInput, edge == .pressed { onTextInput() }
-    }
 }
 
 @MainActor
 final class ChatExperience {
     let desktop: PetDesktopController
-    let hotkeys: HotkeyHub
     private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
@@ -48,9 +41,8 @@ final class ChatExperience {
     private var hud: BubbleHUDPanel?
     private var startupNote = ""
 
-    init(desktop: PetDesktopController, hotkeys: HotkeyHub) {
+    init(desktop: PetDesktopController) {
         self.desktop = desktop
-        self.hotkeys = hotkeys
     }
 
     func start() {
@@ -75,12 +67,12 @@ final class ChatExperience {
         chat = turn
         hud = BubbleHUDPanel { [weak self] text in self?.submitFromHUD(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
+        hud?.onDismiss = { [weak self] in self?.desktop.setChatting(false) }
         desktop.onDoubleClick = { [weak self] in self?.openTextInput() }
         desktop.onFocusHidden = { [weak self] hidden in
             self?.surface.setFocusHidden(hidden)
         }
         surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
-        surface.onTextInput = { [weak self] in self?.openTextInput() }
         let companion = CompanionScheduler(
             desktop: desktop,
             defaults: container?.defaults ?? .standard
@@ -92,10 +84,6 @@ final class ChatExperience {
         companion.onOpenChat = { [weak self] line in self?.openTextInput(preface: line) }
         companion.start()
         self.companion = companion
-        hotkeys.registerForLaunch()
-        hotkeys.addListener { [weak self] shortcut, edge in
-            self?.surface.handle(shortcut, edge)
-        }
     }
 
     static func prompt(opening: String, typed: String) -> String {
@@ -112,11 +100,14 @@ final class ChatExperience {
         chat?.cancel()
         hud?.dismiss()
         desktop.dismissCompanion()
+        desktop.setChatting(false)
     }
 
     func openTextInput(preface: String = "") {
         guard !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
         openingLine = preface
+        desktop.setChatting(true)
+        desktop.dismissCompanion()
         hud.present(above: overlay, preface: preface)
     }
 
@@ -153,12 +144,13 @@ final class ChatExperience {
             setLoginEnabled: { [weak self] in self?.desktop.setLoginEnabled($0) },
             importPack: { [weak self] in self?.desktop.choosePack() },
             useBuiltInPack: { [weak self] in self?.desktop.useBuiltIn() },
-            summonEnabled: { [weak self] in self?.desktop.desktopSummonEnabled ?? true },
-            setSummonEnabled: { [weak self] in self?.desktop.setDesktopSummonEnabled($0) },
             runSleepNow: { [weak self] in await self?.consolidateNow() },
             loadDiagnostics: { [weak self] in
                 guard let self else {
-                    return DiagnosticReport.make(accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil)
+                    return DiagnosticReport.make(
+                        accessibilityTrusted: false,
+                        baseURL: nil
+                    )
                 }
                 return await self.liveDiagnostics()
             }
@@ -264,7 +256,8 @@ final class ChatExperience {
     private func liveDiagnostics() async -> DiagnosticReport {
         let base = container.flatMap { URL(string: $0.settings.baseURL) }
         return DiagnosticReport.make(
-            accessibilityTrusted: AXIsProcessTrusted(), hotkeys: hotkeys.statusText, baseURL: base
+            accessibilityTrusted: AXIsProcessTrusted(),
+            baseURL: base
         )
     }
 }

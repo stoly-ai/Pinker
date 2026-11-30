@@ -148,8 +148,9 @@ final class CompanionDirectorTests: XCTestCase {
         let fallback = rotator.next(.idle, from: DialogueBook(lines: [:])) { _ in 0 }
         XCTAssertFalse(fallback.isEmpty)
         XCTAssertNotEqual(fallback, "……")
-        XCTAssertEqual(DialogueBook.fallback.lines[.click]?.first, "在呢。")
-        XCTAssertNotEqual(DialogueCatalog.bundled().lines[.click]?.first, DialogueBook.fallback.lines[.click]?.first)
+        XCTAssertEqual(DialogueBook.fallback.lines[.click]?.first, "怎么了呢？")
+        XCTAssertTrue(DialogueCatalog.bundled().lines[.click]?.contains("你无聊了吗？要找我玩吗？") == true)
+        XCTAssertNotEqual(DialogueCatalog.bundled().lines[.click], DialogueBook.fallback.lines[.click])
         try inTemporaryDirectory { directory in
             XCTAssertEqual(DialogueCatalog.book(forImported: directory), .fallback)
             XCTAssertNotEqual(DialogueCatalog.book(forImported: PetPackLoader.bundledDirectory()), .fallback)
@@ -205,6 +206,7 @@ final class CompanionDirectorTests: XCTestCase {
         panel.onActivate = { opened = $0 }
         panel.present("太晚啦。", above: CGRect(x: 20, y: 20, width: 100, height: 100),
                       in: CGRect(x: 0, y: 0, width: 800, height: 600), seconds: 6)
+        XCTAssertTrue(panel.usesSystemGlassForTests)
         XCTAssertFalse(panel.canBecomeKey)
         panel.performClick()
         XCTAssertEqual(opened, "太晚啦。")
@@ -260,6 +262,17 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(panel.displayedLine, "新句。")
         XCTAssertGreaterThan(panel.remainingFade ?? 0, 4)
+        panel.orderOut(nil)
+    }
+
+    @MainActor
+    func testBubbleSitsAboveThePaintedHair() {
+        let panel = CompanionBubblePanel()
+        let pet = CGRect(x: 100, y: 80, width: 256, height: 353)
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let head = PetWindowGeometry.spriteHeadHeight(frameWidth: 256, frameHeight: 256, anchorY: 0.88)
+        panel.present("怎么了呢？", above: pet, in: bounds, seconds: 6, headHeight: head)
+        XCTAssertEqual(panel.frame.minY, pet.minY + head + PetWindowGeometry.bubbleGap, accuracy: 0.5)
         panel.orderOut(nil)
     }
 

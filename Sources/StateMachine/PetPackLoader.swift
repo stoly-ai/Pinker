@@ -20,6 +20,196 @@ struct PetClip: Equatable {
     var loop: [Int]
     var end: [Int] = []
     var frameDuration: Duration = .milliseconds(140)
+
+    static func == (lhs: PetClip, rhs: PetClip) -> Bool {
+        lhs.start == rhs.start && lhs.loop == rhs.loop && lhs.end == rhs.end
+    }
+
+    var withoutEnd: PetClip { PetClip(start: start, loop: loop, end: [], frameDuration: frameDuration) }
+
+    func localFrameNumber(of global: Int) -> Int? {
+        let all = start + loop + end
+        guard let index = all.firstIndex(of: global) else { return nil }
+        return index + 1
+    }
+
+    /// Immediate switches skip the current outro and the next intro so a grab can
+    /// land on the held pose instead of replaying the wind-up.
+    /// Staying on the same clip must not replay outro+intro, or a 24-frame action
+    /// looks like it plays through once instead of looping the middle.
+    static func playbackPrefix(from previous: PetClip?, to next: PetClip, immediate: Bool) -> [Int] {
+        if immediate { return [] }
+        if let previous, previous == next { return [] }
+        return (previous?.end ?? []) + next.start
+    }
+}
+
+enum PetClipLoopMode: Equatable {
+    /// Waiting, thinking, idle, drag: stay on the middle until the pose changes.
+    case forever
+    /// Wave / jump: intro, one middle pass, then outro.
+    case once
+    /// Walk/run until the path ends, or sit/play until the time cap, then outro.
+    case untilTold
+}
+
+enum PetClipPolicy {
+    static let timedLoopSeconds: TimeInterval = 8
+
+    static func mode(for stateName: String?) -> PetClipLoopMode {
+        switch stateName {
+        case "walk", "walk_left", "run_left", "run_right": return .untilTold
+        case "waving", "jumping": return .once
+        case "watch_tv", "play_game", "play_guitar", "strumming_guitar",
+             "strumming_guitar_2", "play_phone", "eat":
+            return .untilTold
+        default: return .forever
+        }
+    }
+
+    static func timedLoopSeconds(for stateName: String?) -> TimeInterval? {
+        switch stateName {
+        case "watch_tv", "play_game", "play_guitar", "strumming_guitar",
+             "strumming_guitar_2", "play_phone", "eat":
+            return timedLoopSeconds
+        default: return nil
+        }
+    }
+}
+
+/// Authoritative 1-based inclusive loop ranges from `bocchi-loop-frames.pdf`.
+enum BocchiLoopTable {
+    static let packID = "bocchi-guitar-v2"
+    static let ranges: [String: (start: Int, end: Int)] = [
+        "walk_left": (10, 18),
+        "run_left": (9, 17),
+        "run_right": (9, 17),
+        "drag": (6, 18),
+        "watch_tv": (11, 19),
+        "play_game": (8, 12),
+        "play_guitar": (5, 21),
+        "strumming_guitar": (3, 22),
+        "strumming_guitar_2": (4, 22),
+        "play_phone": (10, 18),
+        "eat": (10, 18),
+        "waiting": (6, 16),
+        "review": (5, 17),
+        "failed": (12, 15),
+        "waving": (6, 14),
+        "jumping": (3, 15)
+    ]
+    static let hopFrames: Set<Int> = [7, 8, 11, 12]
+    static let hopLiftRatio: CGFloat = 2.0 / 5.0
+
+    static func range(packID: String, state: String) -> (start: Int, end: Int)? {
+        guard packID == Self.packID else { return nil }
+        return ranges[state]
+    }
+
+    static func hopLift(spriteHeight: CGFloat) -> CGFloat {
+        spriteHeight * hopLiftRatio
+    }
+
+    static let walkScreenFraction: CGFloat = 1.0 / 3.0
+    static let runScreenFraction: CGFloat = 2.0 / 3.0
+
+    static func travelBudget(running: Bool, screenWidth: CGFloat) -> CGFloat {
+        screenWidth * (running ? runScreenFraction : walkScreenFraction)
+    }
+}
+
+struct PetClipSequencer: Equatable {
+    private(set) var prefix: [Int]
+    let loop: [Int]
+    private let suffix: [Int]
+    private let mode: PetClipLoopMode
+    private(set) var index = 0
+    private(set) var looping = false
+    private var finishing = false
+    private var finishRequested = false
+    private(set) var isFinished = false
+
+    init(from previous: PetClip?, to next: PetClip, immediate: Bool, mode: PetClipLoopMode = .forever) {
+        prefix = PetClip.playbackPrefix(from: previous, to: next, immediate: immediate)
+        loop = next.loop
+        self.mode = mode
+        suffix = mode == .forever ? [] : next.end
+        looping = prefix.isEmpty
+        if looping, loop.isEmpty {
+            enterSuffix()
+        }
+    }
+
+    var current: Int? {
+        if finishing {
+            guard !suffix.isEmpty else { return loop.last ?? prefix.last }
+            return suffix[min(index, suffix.count - 1)]
+        }
+        if looping {
+            guard !loop.isEmpty else { return nil }
+            return loop[index % loop.count]
+        }
+        return prefix.isEmpty ? loop.first : prefix[min(index, max(prefix.count - 1, 0))]
+    }
+
+    mutating func requestFinish() {
+        finishRequested = true
+        if looping, loop.isEmpty { enterSuffix() }
+    }
+
+    mutating func advance() -> Int? {
+        if isFinished { return current }
+        if finishing { return advanceSuffix() }
+        if !looping {
+            index += 1
+            if index < prefix.count { return prefix[index] }
+            looping = true
+            index = 0
+            if loop.isEmpty { return enterSuffix() }
+            return loop[0]
+        }
+        let nextIndex = index + 1
+        if nextIndex >= loop.count {
+            if shouldFinishAfterCycle { return enterSuffix() }
+            index = 0
+            return loop[0]
+        }
+        index = nextIndex
+        return loop[index]
+    }
+
+    private var shouldFinishAfterCycle: Bool {
+        guard !suffix.isEmpty else { return false }
+        switch mode {
+        case .forever: return false
+        case .once: return true
+        case .untilTold: return finishRequested
+        }
+    }
+
+    @discardableResult
+    private mutating func enterSuffix() -> Int? {
+        looping = false
+        if suffix.isEmpty {
+            finishing = false
+            isFinished = true
+            return current
+        }
+        finishing = true
+        index = 0
+        isFinished = suffix.count == 1
+        return suffix[0]
+    }
+
+    private mutating func advanceSuffix() -> Int? {
+        if index + 1 >= suffix.count {
+            isFinished = true
+            return suffix.last
+        }
+        index += 1
+        if index == suffix.count - 1 { isFinished = true }
+        return suffix[index]
+    }
 }
 
 struct PetPack {
@@ -156,6 +346,9 @@ enum PetPackLoader {
             let frames: Int
             let fps: Int
             let loop: Bool?
+            /// 1-based inclusive gait range. Frames before this are intro, after are outro.
+            let loopStart: Int?
+            let loopEnd: Int?
         }
         let id: String?
         let slug: String?
@@ -379,13 +572,11 @@ enum PetPackLoader {
                 loose.append(decoded)
             }
             let interval = Duration.milliseconds(1000 / state.fps)
-            let clip: PetClip
-            if state.loop ?? true {
-                clip = PetClip(loop: indices, frameDuration: interval)
-            } else {
-                clip = PetClip(start: Array(indices.dropLast()), loop: Array(indices.suffix(1)),
-                               frameDuration: interval)
-            }
+            let table = BocchiLoopTable.range(packID: id, state: stateName)
+            let clip = try splitLooseClip(indices, loop: state.loop,
+                                          loopStart: table?.start ?? state.loopStart,
+                                          loopEnd: table?.end ?? state.loopEnd,
+                                          interval: interval, name: stateName)
             stateClips[stateName] = clip
         }
         guard let idle = stateClips["idle"] else { throw Error.missingIdle }
@@ -424,6 +615,26 @@ enum PetPackLoader {
             throw Error.invalidManifest("frameSize")
         }
         return (values[0], values[1])
+    }
+
+    private static func splitLooseClip(_ indices: [Int], loop: Bool?, loopStart: Int?, loopEnd: Int?,
+                                       interval: Duration, name: String) throws -> PetClip {
+        if let loopStart, let loopEnd {
+            guard loopStart >= 1, loopEnd >= loopStart, loopEnd <= indices.count else {
+                throw Error.invalidFrames(name)
+            }
+            let loopRange = (loopStart - 1)..<loopEnd
+            return PetClip(start: Array(indices[..<loopRange.lowerBound]),
+                           loop: Array(indices[loopRange]),
+                           end: Array(indices[loopRange.upperBound...]),
+                           frameDuration: interval)
+        }
+        if loopStart != nil || loopEnd != nil { throw Error.invalidFrames(name) }
+        if loop ?? true {
+            return PetClip(loop: indices, frameDuration: interval)
+        }
+        return PetClip(start: Array(indices.dropLast()), loop: Array(indices.suffix(1)),
+                       frameDuration: interval)
     }
 
     private static func label(_ value: String?) -> String? {

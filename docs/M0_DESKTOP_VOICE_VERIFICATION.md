@@ -78,6 +78,8 @@ PR #4 复审补测了 7 个用例。测试音合成限 10 秒，超时或取消�
 
 在指定工作区构建 Debug 后，可从同一 App 运行以下探针。窗口探针会短暂显示两扇窗口，音频探针会低音量播放短测试音。
 
+> 历史记录：下列 `--m0-*` 调试入口已从正式 App 移除，不再用于日常构建。
+
 ```sh
 probe=DerivedData/Build/Products/Debug/PixelPet.app/Contents/MacOS/PixelPet
 "$probe" --m0-window

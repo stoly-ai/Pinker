@@ -26,6 +26,12 @@ struct AppContextRules {
     ]
     var videoKeywords = ["bilibili", "哔哩哔哩", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
     var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
+    var workKeywords = [
+        "github", "gitlab", "figma", "notion", "飞书", "feishu", "lark",
+        "语雀", "yuque", "linear", "jira", "google docs", "docs.google",
+        "chatgpt", "claude", "gemini", "stack overflow", "mdn",
+        "localhost", "127.0.0.1", "vercel", "supabase", "cloudflare", "xcode"
+    ]
 
     func appSignal(bundleID: String?) -> PetContextSignal? {
         guard let id = bundleID?.lowercased() else { return nil }
@@ -58,9 +64,11 @@ struct AppContextRules {
             !keyword.isEmpty && normalized.contains(keyword.lowercased())
         }
         if musicKeywords.contains(where: matches) { return .listeningToMusic }
-        if videoKeywords.contains(where: matches), idleSeconds > 30 || audioActive() {
-            return .watchingVideo
+        if videoKeywords.contains(where: matches) {
+            return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
         }
+        if workKeywords.contains(where: matches) { return .working }
+        if audioActive() { return .watchingVideo }
         return nil
     }
 }

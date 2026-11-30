@@ -165,7 +165,18 @@ struct SettingsModelView: View {
                 Text(model.diagnostics.accessibility)
                 Text(model.diagnostics.hotkeys)
                 Text(model.diagnostics.network)
-                Button("刷新诊断") { Task { await model.refreshDiagnostics() } }
+                HStack {
+                    if !AXIsProcessTrusted() {
+                        Button("开启辅助功能权限…") {
+                            AccessibilityPermission.requestAndOpenSettings()
+                            Task { await model.refreshDiagnostics() }
+                        }
+                    } else {
+                        Button("辅助功能权限已开启") {}
+                            .disabled(true)
+                    }
+                    Button("刷新诊断") { Task { await model.refreshDiagnostics() } }
+                }
             }
         }
             .padding(8)

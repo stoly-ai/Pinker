@@ -18,6 +18,12 @@ struct PixelPetApp: App {
             Button("和桌宠聊天 (⌃⌥K)") { appDelegate.experience.openTextInput() }
             Button("记忆本与设置…") { appDelegate.experience.openManagement() }
             Button("在 Finder 中打开记忆目录") { appDelegate.experience.revealMemory() }
+            if !AXIsProcessTrusted() {
+                Button("开启辅助功能权限…") { AccessibilityPermission.requestAndOpenSettings() }
+            } else {
+                Button("辅助功能权限已开启") {}
+                    .disabled(true)
+            }
             Divider()
             Menu("切换 / 导入宠物包") {
                 Text("当前角色  \(desktop.petName)")

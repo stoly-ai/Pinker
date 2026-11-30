@@ -9,6 +9,7 @@ enum AudioProcessProbe {
         let isRunning: Bool
         let isRunningOutput: Bool
         let hasBundleID: Bool
+        let bundleID: String?
     }
 
     struct Snapshot {
@@ -18,6 +19,8 @@ enum AudioProcessProbe {
         let bundleIDCount: Int
         let unreadableCount: Int
         let ownOutputActive: Bool
+        let activeOutputPIDs: Set<pid_t>
+        let activeOutputBundleIDs: Set<String>
     }
 
     struct PlaybackCheck {
@@ -90,23 +93,27 @@ enum AudioProcessProbe {
         let readBundle = read(
             kAudioProcessPropertyBundleID, into: &bundle, size: MemoryLayout<Unmanaged<CFString>?>.size
         )
-        let bundleID = bundle?.takeRetainedValue()
+        let bundleID = bundle?.takeRetainedValue() as String?
         return ProcessState(
             pid: pid, isRunning: running != 0, isRunningOutput: output != 0,
-            hasBundleID: readBundle && (bundleID.map { CFStringGetLength($0) > 0 } ?? false)
+            hasBundleID: readBundle && (bundleID.map { !$0.isEmpty } ?? false),
+            bundleID: readBundle ? bundleID?.lowercased() : nil
         )
     }
 
     static func snapshot() throws -> Snapshot {
         let ids = try processIDs()
         let states = ids.compactMap(readState)
+        let activeOutputs = states.filter(\.isRunningOutput)
         return Snapshot(
             processCount: ids.count,
-            activeOutputCount: states.count(where: \.isRunningOutput),
+            activeOutputCount: activeOutputs.count,
             activeIOCount: states.count(where: \.isRunning),
             bundleIDCount: states.count(where: \.hasBundleID),
             unreadableCount: ids.count - states.count,
-            ownOutputActive: states.contains { $0.pid == getpid() && $0.isRunningOutput }
+            ownOutputActive: activeOutputs.contains { $0.pid == getpid() },
+            activeOutputPIDs: Set(activeOutputs.map(\.pid)),
+            activeOutputBundleIDs: Set(activeOutputs.compactMap(\.bundleID))
         )
     }
 

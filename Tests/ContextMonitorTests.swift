@@ -13,11 +13,14 @@ final class ContextMonitorTests: XCTestCase {
             XCTAssertTrue(rules.isSupportedBrowser(browser))
             XCTAssertNil(rules.appSignal(bundleID: browser))
         }
-        XCTAssertNil(rules.browserSignal(title: "YouTube", idleSeconds: 30, audioActive: false))
-        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 31, audioActive: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "YouTube", idleSeconds: 9, audioActive: false))
+        XCTAssertEqual(rules.browserSignal(title: "YouTube", idleSeconds: 10, audioActive: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", idleSeconds: 0, audioActive: false))
         XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: true), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "Spotify", idleSeconds: 0, audioActive: false), .listeningToMusic)
-        XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: true))
+        XCTAssertEqual(rules.browserSignal(title: "stoly-ai/PixelPet - GitHub", idleSeconds: 0, audioActive: false), .working)
+        XCTAssertEqual(rules.browserSignal(title: "某小众网课站点", idleSeconds: 0, audioActive: true), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: false))
         XCTAssertTrue(rules.isGame(bundleID: "com.valvesoftware.steam"))
         XCTAssertTrue(rules.isGame(bundleID: "studio.example.game", category: "public.app-category.games"))
         XCTAssertFalse(rules.isGame(bundleID: "com.apple.Safari", category: "public.app-category.productivity"))
@@ -39,7 +42,7 @@ final class ContextMonitorTests: XCTestCase {
             reads += 1
             XCTAssertEqual(pid, 99)
             return "YouTube \(marker)"
-        }, idleSeconds: { 41 }, externalAudio: {
+        }, idleSeconds: { 41 }, outputActiveForApp: { _, _ in
             XCTFail("A strong idle signal does not need an audio read")
             return false
         })
@@ -79,7 +82,7 @@ final class ContextMonitorTests: XCTestCase {
             isTrusted: { true },
             windowTitle: { _ in title },
             idleSeconds: { 0 },
-            externalAudio: {
+            outputActiveForApp: { _, _ in
                 audioReads += 1
                 return true
             }
@@ -97,5 +100,32 @@ final class ContextMonitorTests: XCTestCase {
         monitor.refreshForeground()
         XCTAssertEqual(signals, [.watchingVideo, nil, .listeningToMusic])
         XCTAssertEqual(audioReads, 1)
+    }
+
+    @MainActor
+    func testBackgroundMusicTriggersWhenIdleAndDoesNotOverrideWorking() {
+        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
+        var activeBundles: Set<String> = ["com.spotify.client"]
+        var signals: [PetContextSignal?] = []
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { frontmost },
+            isTrusted: { true },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in false },
+            activeOutputBundleIDs: { activeBundles }
+        )) { signals.append($0) }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(signals, [.listeningToMusic])
+
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 20)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.listeningToMusic, .working])
+
+        activeBundles = []
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil])
     }
 }

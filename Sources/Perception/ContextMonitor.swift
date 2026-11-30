@@ -1,6 +1,16 @@
 import AppKit
 import ApplicationServices
 
+enum AccessibilityPermission {
+    static func requestAndOpenSettings() {
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
 @MainActor
 final class ContextMonitor: NSObject {
     struct Foreground {
@@ -21,9 +31,15 @@ final class ContextMonitor: NSObject {
                 .combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!
             )
         }
-        var externalAudio: () -> Bool = {
+        var outputActiveForApp: (_ pid: pid_t, _ bundleID: String?) -> Bool = { pid, bundleID in
             guard #available(macOS 14.2, *), let sample = try? AudioProcessProbe.snapshot() else { return false }
-            return sample.activeOutputCount > (sample.ownOutputActive ? 1 : 0)
+            if sample.activeOutputPIDs.contains(pid) { return true }
+            if let id = bundleID?.lowercased(), sample.activeOutputBundleIDs.contains(id) { return true }
+            return false
+        }
+        var activeOutputBundleIDs: () -> Set<String> = {
+            guard #available(macOS 14.2, *), let sample = try? AudioProcessProbe.snapshot() else { return [] }
+            return sample.activeOutputBundleIDs
         }
     }
 
@@ -70,11 +86,12 @@ final class ContextMonitor: NSObject {
         browserSampling = nil
         let frontmost = sources.foreground()
         guard let foreground = frontmost, rules.isSupportedBrowser(foreground.bundleID) else {
-            deliver(rules.appSignal(bundleID: frontmost?.bundleID))
+            let signal = rules.appSignal(bundleID: frontmost?.bundleID) ?? backgroundMusicSignal()
+            deliver(signal)
             return
         }
         guard sources.isTrusted() else {
-            deliver(nil)
+            deliver(backgroundMusicSignal())
             return
         }
         sampleBrowser(foreground)
@@ -100,12 +117,22 @@ final class ContextMonitor: NSObject {
 
     private func sampleBrowser(_ foreground: Foreground) {
         guard let title = sources.windowTitle(foreground.pid) else {
-            deliver(nil)
+            deliver(backgroundMusicSignal())
             return
         }
         // Only the classified enum leaves this scope. The title is never retained by the monitor.
-        deliver(rules.browserSignal(title: title, idleSeconds: sources.idleSeconds(),
-                                    audioActive: !audioSuppressed && sources.externalAudio()))
+        let browserSignal = rules.browserSignal(
+            title: title,
+            idleSeconds: sources.idleSeconds(),
+            audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID)
+        )
+        deliver(browserSignal ?? backgroundMusicSignal())
+    }
+
+    private func backgroundMusicSignal() -> PetContextSignal? {
+        guard !audioSuppressed else { return nil }
+        let activeBundles = sources.activeOutputBundleIDs()
+        return activeBundles.contains(where: { rules.music.contains($0.lowercased()) }) ? .listeningToMusic : nil
     }
 
     private func deliver(_ signal: PetContextSignal?) {

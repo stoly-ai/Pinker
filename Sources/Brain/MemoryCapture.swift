@@ -17,6 +17,7 @@ struct MemoryCaptureFilter {
     private static let maximumPayload = 32 * 1024
     private var waiting = Data()
     private var payload: Data? = nil
+    private var recoveryOffset: Int?
     private var oversized = false
     private var inString = false
     private var escaped = false
@@ -35,10 +36,12 @@ struct MemoryCaptureFilter {
                     appendHidden(waiting[..<range.lowerBound])
                     if inString {
                         appendHidden(waiting[range])
+                        // Keep the last ambiguous delimiter as a fallback. A later unquoted
+                        // delimiter takes precedence, so valid JSON strings stay hidden.
+                        if !oversized { recoveryOffset = payload?.count }
                     } else {
                         if !oversized, captured == nil { captured = payload }
-                        payload = nil
-                        oversized = false
+                        resetMarker()
                     }
                 }
                 waiting = Data(waiting[range.upperBound...])
@@ -59,10 +62,28 @@ struct MemoryCaptureFilter {
     }
 
     mutating func finish() -> String {
+        var visible = ""
+        while let offset = recoveryOffset, let payload, !oversized {
+            var suffix = Data(payload.dropFirst(offset))
+            suffix.append(waiting)
+            waiting.removeAll()
+            resetMarker()
+            // Run the recovered suffix through the filter as it may contain another marker.
+            visible += consume(String(decoding: suffix, as: UTF8.self))
+        }
         defer { waiting.removeAll() }
-        // Preserve ordinary punctuation, but suppress a truncated hidden marker and its payload.
-        guard payload == nil, !waiting.starts(with: Data("<!".utf8)) else { return "" }
-        return String(decoding: waiting, as: UTF8.self)
+        if payload == nil, !waiting.starts(with: Data("<!".utf8)) {
+            visible += String(decoding: waiting, as: UTF8.self)
+        }
+        return visible
+    }
+
+    private mutating func resetMarker() {
+        payload = nil
+        recoveryOffset = nil
+        oversized = false
+        inString = false
+        escaped = false
     }
 
     private mutating func appendHidden(_ bytes: Data) {

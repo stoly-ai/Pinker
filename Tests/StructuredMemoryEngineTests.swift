@@ -118,6 +118,66 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "外部内容")
     }
 
+    func testDamagedLaneReopensWithoutStaleIndexAndClearRestoresAllLanes() async throws {
+        let store = try makeStore()
+        let prior = try await store.upsertAboutMe(AboutMeEntry(text: "爱喝茉莉花茶", category: .preference, updatedAt: date))
+        let path = memoryURL.appendingPathComponent("about-me.json")
+        let damaged = Data(#"{"entries":["#.utf8)
+        try damaged.write(to: path)
+        let reopened = try makeStore()
+        let errors = await reopened.structuredMemoryReadErrors()
+        XCTAssertEqual(Set(errors.keys), [.about])
+        XCTAssertTrue(errors[.about]?.contains("about-me.json") == true)
+        let hits = try await reopened.search("茉莉花茶", limit: 10)
+        XCTAssertTrue(hits.isEmpty)
+        do {
+            _ = try await reopened.upsertAboutMe(prior)
+            XCTFail("写入不能覆盖损坏的原文件")
+        } catch is DecodingError {
+            XCTAssertEqual(try Data(contentsOf: path), damaged)
+        }
+
+        let todo = try await reopened.addTodo(title: "买花", dueAt: date, createdAt: date)
+        let card = try await reopened.addReviewCard(topic: "归并排序", question: "用了什么？", answer: "分治", at: date)
+        let todos = try await reopened.listTodos()
+        let cards = try await reopened.listReviewCards()
+        XCTAssertEqual(todos, [todo])
+        XCTAssertEqual(cards, [card])
+        try await reopened.rebuildIndex()
+        let rebuiltErrors = await reopened.structuredMemoryReadErrors()
+        XCTAssertEqual(rebuiltErrors, errors)
+        XCTAssertEqual(try Data(contentsOf: path), damaged)
+
+        try await reopened.clearAllMemories()
+        let recoveredErrors = await reopened.structuredMemoryReadErrors()
+        let clearedAbout = try await reopened.listAboutMe()
+        let clearedTodos = try await reopened.listTodos()
+        let clearedCards = try await reopened.listReviewCards()
+        XCTAssertTrue(recoveredErrors.isEmpty && clearedAbout.isEmpty && clearedTodos.isEmpty && clearedCards.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        let recovered = try await reopened.upsertAboutMe(prior)
+        XCTAssertEqual(recovered, prior)
+    }
+
+    func testExternalLaneRepairRefreshesItsReadStatusAndIndex() async throws {
+        let store = try makeStore()
+        _ = try await store.addTodo(title: "领取新证件", createdAt: date)
+        let path = memoryURL.appendingPathComponent("todos.json")
+        let valid = try Data(contentsOf: path)
+        try Data("[".utf8).write(to: path)
+        try await store.syncExternalChange(at: path)
+        let errors = await store.structuredMemoryReadErrors()
+        let stale = try await store.search("领取新证件", limit: 10)
+        XCTAssertNotNil(errors[.todo])
+        XCTAssertTrue(stale.isEmpty)
+        try valid.write(to: path)
+        try await store.syncExternalChange(at: path)
+        let repaired = await store.structuredMemoryReadErrors()
+        let hits = try await store.search("领取新证件", limit: 10)
+        XCTAssertTrue(repaired.isEmpty)
+        XCTAssertEqual(hits.count, 1)
+    }
+
     func testOrdinaryHashConflictAndGenerationGuards() async throws {
         let store = try makeStore()
         let card = try await store.createQuickMemoryCard(from: "原来的记忆")
@@ -187,6 +247,16 @@ final class StructuredMemoryEngineTests: XCTestCase {
         var quoted = MemoryCaptureFilter()
         XCTAssertEqual(quoted.consume(#"答复<!--PET_MEMORY:{"aboutNotes":[{"text":"喜欢符号 --> 和 \" 引号","category":"style"}]}-->结束"#), "答复结束")
         XCTAssertNotNil(MemoryCapture(quoted.captured))
+    }
+
+    func testUnclosedJSONQuoteAcrossChunksRecoversTheVisibleSuffixAtEndOfStream() {
+        var filter = MemoryCaptureFilter()
+        XCTAssertEqual(filter.consume("前文<!--PET_ME"), "前文")
+        XCTAssertEqual(filter.consume(#"MORY:{"todos":[{"title":"不会写入-"#), "")
+        XCTAssertEqual(filter.consume("->后"), "")
+        XCTAssertEqual(filter.consume("文"), "")
+        XCTAssertEqual(filter.finish(), "后文")
+        XCTAssertNil(filter.captured)
     }
 
     func testOneReplyCapturesTodoAndStyleAndIncognitoSuppressesAllWrites() async throws {

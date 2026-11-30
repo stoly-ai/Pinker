@@ -74,6 +74,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     private var sessionID: String?
     private var lastActivity: Date?
     private var newSessionStart: (id: String, day: String)?
+    private var structuredReadErrors: [StructuredMemoryLane: String] = [:]
     private var selfWrites: [String: WriteFingerprint] = [:]
     private let watcher = MemoryDirectoryWatcher()
     private let syncBox = MemorySyncBox()
@@ -331,6 +332,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             let preserved = try database.invalidationStamps()
             try database.removeAllDocuments()
             try scanFiles(preservedInvalidAt: preserved)
+            for lane in StructuredMemoryLane.allCases { try refreshStructuredIndex(lane) }
             try database.rebuild()
         }
     }
@@ -340,6 +342,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             try database.removeProposalsChangesAndWatermark()
             let fileManager = FileManager.default
             try AnchoredFiles.clearDirectory(rootFD: memoryRootHandle.fd)
+            structuredReadErrors.removeAll()
             try prepareTree()
             try database.removeAllDocuments()
             try database.rebuild()
@@ -767,8 +770,22 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
     }
 
+    /// A damaged file stays on disk. The UI can read this status separately from the lane's contents.
+    func structuredMemoryReadErrors() async -> [StructuredMemoryLane: String] {
+        withLock { structuredReadErrors }
+    }
+
     private func refreshStructuredIndex(_ lane: StructuredMemoryLane) throws {
-        try database.replaceDocuments(path: lane.rawValue, documents: structuredDocuments(lane))
+        let documents: [MemoryDocument]
+        do {
+            documents = try structuredDocuments(lane)
+        } catch {
+            try database.removeDocuments(path: lane.rawValue)
+            structuredReadErrors[lane] = "无法读取 \(lane.rawValue)。原文件已保留，可修复文件或清空记忆。"
+            return
+        }
+        try database.replaceDocuments(path: lane.rawValue, documents: documents)
+        structuredReadErrors.removeValue(forKey: lane)
     }
 
     private func prepareTree() throws {
@@ -861,6 +878,10 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         let lookup = Self.existingParentForm(of: url)
         if Self.shouldIgnore(lookup) { return }
         guard isInside(lookup), let relative = relativePath(of: lookup) else { return }
+        if let lane = StructuredMemoryLane(rawValue: relative) {
+            try refreshStructuredIndex(lane)
+            return
+        }
         pruneSelfWrites()
         if !AnchoredFiles.nodeExists(rootFD: memoryRootHandle.fd, relative: relative) {
             selfWrites.removeValue(forKey: relative)
@@ -880,9 +901,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             return
         }
         if consumeSelfWrite(relative: relative, data: data) { return }
-        if let lane = StructuredMemoryLane(rawValue: relative) {
-            try refreshStructuredIndex(lane)
-        } else if relative.hasSuffix(".jsonl") {
+        if relative.hasSuffix(".jsonl") {
             try indexSession(relative: relative, data: data)
         } else if relative.hasSuffix(".md") {
             try indexMarkdown(relative: relative, data: data)
@@ -1202,6 +1221,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         let names = try AnchoredFiles.childNames(rootFD: memoryRootHandle.fd, relative: relative)
         for name in names where !Self.shouldIgnoreName(name) {
             let child = relative.isEmpty ? name : "\(relative)/\(name)"
+            if StructuredMemoryLane.contains(child) { continue }
             if AnchoredFiles.isSymlink(rootFD: memoryRootHandle.fd, relative: child) { continue }
             if AnchoredFiles.isDirectory(rootFD: memoryRootHandle.fd, relative: child) {
                 try scanDirectory(relative: child, preservedInvalidAt: preservedInvalidAt)
@@ -1213,9 +1233,7 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
             } catch {
                 continue
             }
-            if let lane = StructuredMemoryLane(rawValue: child) {
-                try refreshStructuredIndex(lane)
-            } else if child.hasSuffix(".jsonl") {
+            if child.hasSuffix(".jsonl") {
                 try indexSession(relative: child, data: data)
             } else if child.hasSuffix(".md") {
                 try indexMarkdown(relative: child, data: data, preservedInvalidAt: preservedInvalidAt[child])

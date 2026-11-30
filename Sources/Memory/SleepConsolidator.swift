@@ -61,6 +61,8 @@ struct SleepConsolidationReport: Equatable, Sendable {
     var proposalsFiled: Int
     var journalWritten: Bool
     var watermarkMessageID: String
+    var aboutEntriesWritten = 0
+    var partialFailure: String? = nil
 }
 
 enum SleepConsolidationResult: Equatable, Sendable {
@@ -138,7 +140,8 @@ enum LoopbackOllama {
             willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest
         ) async -> URLRequest? {
-            guard let url = request.url, LoopbackOllama.accepts(url) else { return nil }
+            guard let url = request.url, LoopbackOllama.accepts(url),
+                  LLMRedirectGuard.allows(from: task.originalRequest?.url, to: url) else { return nil }
             return request
         }
     }
@@ -167,6 +170,7 @@ final class SleepConsolidator: @unchecked Sendable {
     private let policy: SleepConsolidationPolicy
     private let conditions: any SystemConsolidationConditionProvider
     private let localTransport: LLMTransport?
+    private let legacyMode: Bool
     private let gate = NSLock()
     private var running = false
     var onBeforeMutation: (@Sendable () async throws -> Void)?
@@ -177,7 +181,8 @@ final class SleepConsolidator: @unchecked Sendable {
         endpoint: URL,
         policy: SleepConsolidationPolicy = .standard,
         conditions: any SystemConsolidationConditionProvider = SystemPowerAndIdleCondition(),
-        localTransport: LLMTransport? = nil
+        localTransport: LLMTransport? = nil,
+        legacyMode: Bool = false
     ) {
         self.store = store
         self.client = client
@@ -185,6 +190,7 @@ final class SleepConsolidator: @unchecked Sendable {
         self.policy = policy
         self.conditions = conditions
         self.localTransport = localTransport
+        self.legacyMode = legacyMode
     }
 
     func estimatePendingBatch() async throws -> SleepConsolidationEstimate {
@@ -258,7 +264,7 @@ final class SleepConsolidator: @unchecked Sendable {
         defer { finish() }
         _ = manual
         let generation = try await store.consolidationClearGeneration()
-        if let saved = try await store.pendingConsolidationData() {
+        if legacyMode, let saved = try await store.pendingConsolidationData() {
             guard let job = try? JSONDecoder().decode(ConsolidationJob.self, from: saved) else {
                 throw SleepConsolidationError.malformedPlan
             }
@@ -279,6 +285,9 @@ final class SleepConsolidator: @unchecked Sendable {
         }
         let turns = try await store.turnsPendingConsolidation()
         guard !turns.isEmpty else { return .nothingToConsolidate }
+        if !legacyMode {
+            return try await runLightweight(turns: turns, active: active, generation: generation)
+        }
         let job: ConsolidationJob
         do {
             let raw = try await Self.collectText(active.stream(Self.request(turns: turns, cards: try await store.consolidationCardCatalog())))
@@ -294,6 +303,105 @@ final class SleepConsolidator: @unchecked Sendable {
         try Task.checkCancellation()
         try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
         return .completed(try await resume(job, generation: generation))
+    }
+
+    @discardableResult
+    func undoLastConsolidation() async throws -> Bool {
+        try await store.undoLastConsolidation()
+    }
+
+    private func runLightweight(
+        turns: [ConsolidationTurn], active: any LLMClientProtocol, generation: Int
+    ) async throws -> SleepConsolidationResult {
+        let baseline = try await store.listAboutMe()
+        let batch = Array(turns.prefix(80))
+        guard let last = batch.last else { return .nothingToConsolidate }
+        let instructions = """
+        你负责更新桌宠的「关于我」。只依据用户自己的明确表达，整理性格、喜好、近况和回答风格。
+        过滤一次性知识问答、待办、账号密钥，也不要把桌宠说的话当作用户事实。
+        只返回 JSON：{"upserts":[{"id":"已有条目 ID；新条目省略","text":"简短事实","category":"personality|preference|status|style"}],"removeIDs":["已过时的近况 ID 或确认重复条目的 ID"]}。
+        合并重复时优先更新已有 ID；没有可靠依据就保留原条目。无变化时两个数组传空。
+        """
+        let about = baseline.prefix(300).map { "[\($0.id)] \($0.category.rawValue)：\($0.text.prefix(800))" }
+        let transcript = batch.map { "[\($0.day)] 用户：\($0.turn.user.text.prefix(1500))" }
+        let input = "已有条目：\n" + about.joined(separator: "\n") + "\n增量对话：\n" + transcript.joined(separator: "\n")
+        let raw: String
+        do {
+            raw = try await Self.collectText(active.stream(LLMRequest(messages: [.system(instructions), .user(input)], tools: [])))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SleepConsolidationError.modelFailed
+        }
+        let entries = try Self.mergeAbout(raw, baseline: baseline, at: last.turn.user.timestamp)
+        try await checkpoint()
+        let written = try await store.applyAboutConsolidation(entries, baseline: baseline, expectedClearGeneration: generation)
+        let watermark = MemoryDistillationWatermark(messageID: last.turn.user.id, contentHash: last.contentHash)
+        var report = SleepConsolidationReport(
+            summarized: written > 0, cardsWritten: written, proposalsFiled: 0, journalWritten: false,
+            watermarkMessageID: last.turn.user.id, aboutEntriesWritten: written
+        )
+        do {
+            try await checkpoint()
+            try await store.finishConsolidation(processedIDs: batch.map { $0.turn.user.id },
+                                                watermark: watermark, expectedClearGeneration: generation)
+        } catch MemoryStoreError.consolidationCleared {
+            throw MemoryStoreError.consolidationCleared
+        } catch {
+            guard written > 0 else { throw error }
+            report.partialFailure = "已更新「关于我」，整理进度尚未保存。"
+        }
+        return .completed(report)
+    }
+
+    private struct AboutPlan: Decodable {
+        struct Upsert: Decodable {
+            let id: String?
+            let text: String
+            let category: AboutMeEntry.Category
+        }
+
+        let upserts: [Upsert]
+        let removeIDs: [String]
+    }
+
+    private static func mergeAbout(_ raw: String, baseline: [AboutMeEntry], at date: Date) throws -> [AboutMeEntry] {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), text.hasSuffix("```"), let firstLine = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstLine)...].dropLast(3))
+        }
+        guard let plan = try? JSONDecoder().decode(AboutPlan.self, from: Data(text.utf8)),
+              plan.upserts.count <= 100, plan.removeIDs.count <= 300 else {
+            throw SleepConsolidationError.malformedPlan
+        }
+        var entries = baseline
+        let removals = Set(plan.removeIDs)
+        var updatedIDs = Set<String>()
+        for update in plan.upserts {
+            let clean = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.utf8.count <= 4000 else { throw SleepConsolidationError.malformedPlan }
+            if let id = update.id {
+                guard updatedIDs.insert(id).inserted, !removals.contains(id),
+                      let index = entries.firstIndex(where: { $0.id == id }) else {
+                    throw SleepConsolidationError.malformedPlan
+                }
+                if entries[index].text != clean || entries[index].category != update.category {
+                    entries[index] = AboutMeEntry(id: id, text: clean, category: update.category, updatedAt: date)
+                }
+            } else {
+                entries.append(AboutMeEntry(text: clean, category: update.category, updatedAt: date))
+            }
+        }
+        // Only stale statuses or duplicates may be removed. Other facts can be updated in place.
+        entries.removeAll { entry in
+            removals.contains(entry.id) && entry.category == .status
+        }
+        var seen: [AboutMeEntry.Category: Set<String>] = [:]
+        return entries.filter { entry in
+            let key = entry.text.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return seen[entry.category, default: []].insert(key).inserted
+        }
     }
 
     private func resume(_ initial: ConsolidationJob, generation: Int) async throws -> SleepConsolidationReport {

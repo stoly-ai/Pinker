@@ -3,13 +3,21 @@ import SwiftUI
 
 enum MenuBarIcon {
     static let relativePath = "Skins/DefaultBocchi/menubar-bocchi.png"
-    static let pointSize = NSSize(width: 18, height: 18)
+    static let pointSize = NSSize(width: 22, height: 22)
 
     static func makeImage(in bundle: Bundle = .main) -> NSImage {
         let url = bundle.resourceURL?.appendingPathComponent(relativePath)
-        let image = url.flatMap { NSImage(contentsOf: $0) } ?? NSImage(size: pointSize)
+        let image = NSImage(size: pointSize)
         image.isTemplate = false
-        image.size = pointSize
+        if let url,
+           let source = NSImage(contentsOf: url),
+           let tiff = source.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiff),
+           let cgImage = bitmap.cgImage {
+            let representation = NSBitmapImageRep(cgImage: cgImage)
+            representation.size = pointSize
+            image.addRepresentation(representation)
+        }
         return image
     }
 }
@@ -55,7 +63,6 @@ struct PixelPetApp: App {
         } label: {
             Image(nsImage: MenuBarIcon.makeImage())
                 .renderingMode(.original)
-                .interpolation(.none)
                 .accessibilityLabel("PixelPet")
         }
     }

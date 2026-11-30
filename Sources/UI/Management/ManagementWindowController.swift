@@ -17,6 +17,10 @@ final class NSAppActivation: AppActivationSwitching {
 
 @MainActor
 final class ManagementWindowController: NSObject, NSWindowDelegate {
+    private static let defaultContentSize = NSSize(width: 660, height: 620)
+    private static let minimumContentSize = NSSize(width: 560, height: 460)
+    private static let maximumContentWidth: CGFloat = 760
+
     private let activation: any AppActivationSwitching
     private let makeContent: () -> NSView
     private var window: NSWindow?
@@ -36,7 +40,7 @@ final class ManagementWindowController: NSObject, NSWindowDelegate {
             }
         }
         let window = self.window ?? NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 560),
+            contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -46,6 +50,13 @@ final class ManagementWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         releasedContent = false
         window.contentView = makeContent()
+        // 设置面板保持紧凑：记住用户收窄后的尺寸，但不再允许拉成整屏宽。
+        window.contentMinSize = Self.minimumContentSize
+        window.contentMaxSize = NSSize(width: Self.maximumContentWidth, height: 1400)
+        let current = window.contentLayoutRect.size
+        let targetWidth = min(max(current.width, Self.minimumContentSize.width), Self.maximumContentWidth)
+        let targetHeight = max(current.height, Self.minimumContentSize.height)
+        window.setContentSize(NSSize(width: targetWidth, height: targetHeight))
         window.center()
         self.window = window
         window.makeKeyAndOrderFront(nil)
@@ -75,6 +86,6 @@ struct ManagementRootView: View {
             SettingsModelView(model: settings)
                 .tabItem { Label("模型与外观", systemImage: "cpu") }
         }
-        .frame(minWidth: 720, minHeight: 540)
+        .frame(minWidth: 560, minHeight: 460)
     }
 }

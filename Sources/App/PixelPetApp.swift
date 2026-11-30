@@ -1,12 +1,25 @@
 import AppKit
 import SwiftUI
 
+enum MenuBarIcon {
+    static let relativePath = "Skins/DefaultBocchi/menubar-bocchi.png"
+    static let pointSize = NSSize(width: 18, height: 18)
+
+    static func makeImage(in bundle: Bundle = .main) -> NSImage {
+        let url = bundle.resourceURL?.appendingPathComponent(relativePath)
+        let image = url.flatMap { NSImage(contentsOf: $0) } ?? NSImage(size: pointSize)
+        image.isTemplate = false
+        image.size = pointSize
+        return image
+    }
+}
+
 @main
 struct PixelPetApp: App {
     @NSApplicationDelegateAdaptor(PixelPetAppDelegate.self) private var appDelegate
     var body: some Scene {
         let desktop = appDelegate.desktop
-        MenuBarExtra("PixelPet", systemImage: "pawprint") {
+        MenuBarExtra {
             Toggle("彻底隐身", isOn: Binding(
                 get: { desktop.focusHidden }, set: desktop.setFocusHidden
             ))
@@ -39,6 +52,11 @@ struct PixelPetApp: App {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+        } label: {
+            Image(nsImage: MenuBarIcon.makeImage())
+                .renderingMode(.original)
+                .interpolation(.none)
+                .accessibilityLabel("PixelPet")
         }
     }
 }

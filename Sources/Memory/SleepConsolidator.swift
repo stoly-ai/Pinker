@@ -207,18 +207,28 @@ final class SleepConsolidator: @unchecked Sendable {
     }
 
     /// 后台自动跑。不空闲或没插电就直接返回，不占用桌宠状态。
-    func runAutomatically() async throws -> SleepConsolidationResult {
+    func runAutomatically(
+        shouldContinue: (@Sendable () async -> Bool)? = nil
+    ) async throws -> SleepConsolidationResult {
         guard policy.isEnabled else { return .disabled }
         guard await conditions.allowsAutomaticRun(idleThreshold: policy.idleThreshold) else {
             return .skippedNotIdleOrUnplugged
         }
-        return try await run(manual: false)
+        try Task.checkCancellation()
+        if let shouldContinue, !(await shouldContinue()) { throw CancellationError() }
+        try Task.checkCancellation()
+        return try await run(automaticCheck: { [conditions, policy] in
+            guard await conditions.allowsAutomaticRun(idleThreshold: policy.idleThreshold) else {
+                throw CancellationError()
+            }
+            if let shouldContinue, !(await shouldContinue()) { throw CancellationError() }
+        })
     }
 
     /// 用户或测试手动触发，不看空闲和电源。
     func runNow() async throws -> SleepConsolidationResult {
         guard policy.isEnabled else { return .disabled }
-        return try await run(manual: true)
+        return try await run(automaticCheck: nil)
     }
 
     func startAutomaticRun() {
@@ -259,16 +269,17 @@ final class SleepConsolidator: @unchecked Sendable {
         var journalBody: String? = nil
     }
 
-    private func run(manual: Bool) async throws -> SleepConsolidationResult {
+    private typealias AutomaticCheck = @Sendable () async throws -> Void
+
+    private func run(automaticCheck: AutomaticCheck?) async throws -> SleepConsolidationResult {
         guard begin() else { return .busy }
         defer { finish() }
-        _ = manual
         let generation = try await store.consolidationClearGeneration()
         if legacyMode, let saved = try await store.pendingConsolidationData() {
             guard let job = try? JSONDecoder().decode(ConsolidationJob.self, from: saved) else {
                 throw SleepConsolidationError.malformedPlan
             }
-            return .completed(try await resume(job, generation: generation))
+            return .completed(try await resume(job, generation: generation, automaticCheck: automaticCheck))
         }
         let active: any LLMClientProtocol
         if policy.localOllamaOnly {
@@ -286,7 +297,7 @@ final class SleepConsolidator: @unchecked Sendable {
         let turns = try await store.turnsPendingConsolidation()
         guard !turns.isEmpty else { return .nothingToConsolidate }
         if !legacyMode {
-            return try await runLightweight(turns: turns, active: active, generation: generation)
+            return try await runLightweight(turns: turns, active: active, generation: generation, automaticCheck: automaticCheck)
         }
         let job: ConsolidationJob
         do {
@@ -300,9 +311,10 @@ final class SleepConsolidator: @unchecked Sendable {
         } catch {
             throw SleepConsolidationError.modelFailed
         }
-        try Task.checkCancellation()
-        try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
-        return .completed(try await resume(job, generation: generation))
+        let data = try JSONEncoder().encode(job)
+        try await checkBeforeWrite(automaticCheck)
+        try await store.savePendingConsolidation(data, expectedClearGeneration: generation)
+        return .completed(try await resume(job, generation: generation, automaticCheck: automaticCheck))
     }
 
     @discardableResult
@@ -311,7 +323,7 @@ final class SleepConsolidator: @unchecked Sendable {
     }
 
     private func runLightweight(
-        turns: [ConsolidationTurn], active: any LLMClientProtocol, generation: Int
+        turns: [ConsolidationTurn], active: any LLMClientProtocol, generation: Int, automaticCheck: AutomaticCheck?
     ) async throws -> SleepConsolidationResult {
         let baseline = try await store.listAboutMe()
         let batch = Array(turns.prefix(80))
@@ -334,7 +346,7 @@ final class SleepConsolidator: @unchecked Sendable {
             throw SleepConsolidationError.modelFailed
         }
         let entries = try Self.mergeAbout(raw, baseline: baseline, at: last.turn.user.timestamp)
-        try await checkpoint()
+        try await checkpoint(automaticCheck)
         let written = try await store.applyAboutConsolidation(entries, baseline: baseline, expectedClearGeneration: generation)
         let watermark = MemoryDistillationWatermark(messageID: last.turn.user.id, contentHash: last.contentHash)
         var report = SleepConsolidationReport(
@@ -342,11 +354,13 @@ final class SleepConsolidator: @unchecked Sendable {
             watermarkMessageID: last.turn.user.id, aboutEntriesWritten: written
         )
         do {
-            try await checkpoint()
+            try await checkpoint(automaticCheck)
             try await store.finishConsolidation(processedIDs: batch.map { $0.turn.user.id },
                                                 watermark: watermark, expectedClearGeneration: generation)
         } catch MemoryStoreError.consolidationCleared {
             throw MemoryStoreError.consolidationCleared
+        } catch is CancellationError where automaticCheck != nil {
+            throw CancellationError()
         } catch {
             guard written > 0 else { throw error }
             report.partialFailure = "已更新「关于我」，整理进度尚未保存。"
@@ -404,15 +418,20 @@ final class SleepConsolidator: @unchecked Sendable {
         }
     }
 
-    private func resume(_ initial: ConsolidationJob, generation: Int) async throws -> SleepConsolidationReport {
+    private func resume(
+        _ initial: ConsolidationJob, generation: Int, automaticCheck: AutomaticCheck?
+    ) async throws -> SleepConsolidationReport {
         var job = initial
         for index in job.steps.indices where !job.steps[index].completed {
-            try await checkpoint()
-            try await perform(job.steps[index], generation: generation)
+            try await checkpoint(automaticCheck)
+            try await perform(job.steps[index], generation: generation, automaticCheck: automaticCheck)
+            // Save the receipt for the step we just wrote before checking whether another
+            // write may start. The store still rejects progress from a cleared generation.
             job.steps[index].completed = true
-            try await store.savePendingConsolidation(try JSONEncoder().encode(job), expectedClearGeneration: generation)
+            let data = try JSONEncoder().encode(job)
+            try await store.savePendingConsolidation(data, expectedClearGeneration: generation)
         }
-        try await checkpoint()
+        try await checkpoint(automaticCheck)
         try await store.finishConsolidation(
             processedIDs: job.messageIDs,
             watermark: MemoryDistillationWatermark(messageID: job.watermarkMessageID, contentHash: job.watermarkHash),
@@ -556,7 +575,7 @@ final class SleepConsolidator: @unchecked Sendable {
         )
     }
 
-    private func perform(_ step: ConsolidationStep, generation: Int) async throws {
+    private func perform(_ step: ConsolidationStep, generation: Int, automaticCheck: AutomaticCheck?) async throws {
         switch step.kind {
         case "summary":
             guard let summary = step.summary else { throw SleepConsolidationError.malformedPlan }
@@ -594,7 +613,7 @@ final class SleepConsolidator: @unchecked Sendable {
             } else {
                 action = .supersede(targetDocumentID: target, replacementDocumentID: replacement)
             }
-            _ = try await fileProposal(action, reason: step.reason ?? "把握不够，先等你确认", generation: generation)
+            _ = try await fileProposal(action, reason: step.reason ?? "把握不够，先等你确认", generation: generation, automaticCheck: automaticCheck)
         case "proposal":
             guard let op = step.proposalOp, let target = step.targetDocumentID else {
                 throw SleepConsolidationError.malformedPlan
@@ -616,7 +635,7 @@ final class SleepConsolidator: @unchecked Sendable {
             default:
                 throw SleepConsolidationError.malformedPlan
             }
-            _ = try await fileProposal(action, reason: step.reason ?? "睡眠整理建议", generation: generation)
+            _ = try await fileProposal(action, reason: step.reason ?? "睡眠整理建议", generation: generation, automaticCheck: automaticCheck)
         case "journal":
             guard let day = step.journalDay, let body = step.journalBody else {
                 throw SleepConsolidationError.malformedPlan
@@ -627,8 +646,14 @@ final class SleepConsolidator: @unchecked Sendable {
         }
     }
 
-    private func checkpoint() async throws {
+    private func checkpoint(_ automaticCheck: AutomaticCheck?) async throws {
         try await onBeforeMutation?()
+        try await checkBeforeWrite(automaticCheck)
+    }
+
+    private func checkBeforeWrite(_ automaticCheck: AutomaticCheck?) async throws {
+        try Task.checkCancellation()
+        try await automaticCheck?()
         try Task.checkCancellation()
     }
 
@@ -637,9 +662,12 @@ final class SleepConsolidator: @unchecked Sendable {
         if state == .missing { throw SleepConsolidationError.malformedPlan }
     }
 
-    private func fileProposal(_ action: MemoryProposalAction, reason: String, generation: Int) async throws -> Bool {
+    private func fileProposal(
+        _ action: MemoryProposalAction, reason: String, generation: Int, automaticCheck: AutomaticCheck?
+    ) async throws -> Bool {
         let pending = try await store.proposals(status: .pending, limit: 100)
         if pending.contains(where: { $0.action == action }) { return false }
+        try await checkBeforeWrite(automaticCheck)
         _ = try await store.submitProposal(action: action, reason: reason, expectedClearGeneration: generation)
         return true
     }

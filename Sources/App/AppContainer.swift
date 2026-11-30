@@ -186,16 +186,14 @@ final class AppContainer {
         return try await makeConsolidator(
             enabled: enabled,
             localOnly: localOnly,
-            journal: journal,
-            shouldContinue: shouldContinue
-        ).runAutomatically()
+            journal: journal
+        ).runAutomatically(shouldContinue: shouldContinue)
     }
 
     private func makeConsolidator(
         enabled: Bool,
         localOnly: Bool,
-        journal: Bool,
-        shouldContinue: (@Sendable () async -> Bool)? = nil
+        journal: Bool
     ) throws -> SleepConsolidator {
         let configuration = try settings.configuration()
         let policy = SleepConsolidationPolicy(
@@ -206,51 +204,12 @@ final class AppContainer {
             idleThreshold: 10 * 60,
             localModelName: settings.modelName
         )
-        let baseClient = LLMClient(configuration: configuration, transport: customTransport ?? .urlSession())
-        let client: any LLMClientProtocol = shouldContinue.map {
-            GuardedLLMClient(base: baseClient, shouldContinue: $0)
-        } ?? baseClient
         return SleepConsolidator(
             store: memory,
-            client: client,
+            client: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
             endpoint: configuration.baseURL,
             policy: policy,
             localTransport: customTransport
         )
-    }
-}
-
-private struct GuardedLLMClient: LLMClientProtocol {
-    let base: any LLMClientProtocol
-    let shouldContinue: @Sendable () async -> Bool
-
-    func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    try Task.checkCancellation()
-                    guard await shouldContinue() else { throw CancellationError() }
-                    for try await chunk in base.stream(request) {
-                        try Task.checkCancellation()
-                        guard await shouldContinue() else { throw CancellationError() }
-                        continuation.yield(chunk)
-                    }
-                    try Task.checkCancellation()
-                    guard await shouldContinue() else { throw CancellationError() }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-
-    func testConnection() async throws {
-        try await base.testConnection()
-    }
-
-    func detectLocalOllama() async throws -> URL? {
-        try await base.detectLocalOllama()
     }
 }

@@ -538,4 +538,125 @@ final class CompanionDirectorTests: XCTestCase {
         await fulfillment(of: [cancelled], timeout: 2)
         experience.stopIdleSleepScheduler()
     }
+
+    @MainActor
+    func testRealStoreThreeTabPersistenceAndCorruptLaneError() async throws {
+        let suite = "PixelPet.Tests.RealThreeTab.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let memDir = dir.appendingPathComponent("memory")
+        let runDir = dir.appendingPathComponent("runtime")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let gateway = KeychainGateway(
+            read: { _ in nil }, update: { _, _ in .updated }, add: { _, _ in }, remove: { _ in }
+        )
+        let container1 = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: runDir,
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book1 = container1.makeMemoryBook()
+        book1.newAboutMeText = "喜欢喝热茶"
+        await book1.addAboutMe()
+        book1.newTodoTitle = "交周报"
+        await book1.addTodo()
+
+        // 模拟重启后持久化保留
+        let container2 = try AppContainer(
+            memoryDirectory: memDir, runtimeDirectory: runDir,
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+        let book2 = container2.makeMemoryBook()
+        await book2.loadAll()
+        XCTAssertEqual(book2.aboutMeEntries.map(\.text), ["喜欢喝热茶"])
+        XCTAssertEqual(book2.todos.map(\.title), ["交周报"])
+
+        // 损坏 todos.json 后重启：状态提示错误，另两栏仍可用
+        let todosFile = memDir.appendingPathComponent("structured/todos.json")
+        if FileManager.default.fileExists(atPath: todosFile.path) {
+            try Data("{broken json".utf8).write(to: todosFile)
+            let container3 = try AppContainer(
+                memoryDirectory: memDir, runtimeDirectory: runDir,
+                keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+            )
+            let book3 = container3.makeMemoryBook()
+            await book3.loadAll()
+            XCTAssertFalse(book3.status.isEmpty)
+            XCTAssertEqual(book3.aboutMeEntries.map(\.text), ["喜欢喝热茶"])
+        }
+    }
+
+    @MainActor
+    func testCaptureNoticeUndoDeletesFromRealStore() async throws {
+        let suite = "PixelPet.Tests.CaptureUndo.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gateway = KeychainGateway(
+            read: { _ in nil }, update: { _, _ in .updated }, add: { _, _ in }, remove: { _ in }
+        )
+        let container = try AppContainer(
+            memoryDirectory: dir.appendingPathComponent("memory"),
+            runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+
+        let book = container.makeMemoryBook()
+        book.newTodoTitle = "买猫粮"
+        await book.addTodo()
+        let savedID = try XCTUnwrap(book.todos.first?.id)
+        await container.deleteCapturedMemory(MemoryCaptureNotice(id: savedID, kind: .todo, summary: "买猫粮"))
+        await book.loadAll()
+        XCTAssertTrue(book.todos.isEmpty)
+    }
+
+    @MainActor
+    func testSettingsSleepToggleCancelsInFlightConsolidation() async throws {
+        let suite = "PixelPet.Tests.SettingsToggleCancel.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        defaults.set(true, forKey: ModelPreferenceKey.sleepPrivacy)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gateway = KeychainGateway(
+            read: { _ in nil }, update: { _, _ in .updated }, add: { _, _ in }, remove: { _ in }
+        )
+        let container = try AppContainer(
+            memoryDirectory: dir.appendingPathComponent("memory"),
+            runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: gateway), defaults: defaults
+        )
+
+        let desktop = PetDesktopController(defaults: defaults)
+        let experience = ChatExperience(desktop: desktop)
+        experience.setContainer(container)
+        experience.start()
+        let wired = experience.connect(container)
+
+        let started = expectation(description: "consolidation started")
+        let cancelled = expectation(description: "consolidation cancelled")
+        experience.autoConsolidateForTests = { () -> SleepConsolidationResult in
+            started.fulfill()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            cancelled.fulfill()
+            return .disabled
+        }
+
+        let tickTask = Task { @MainActor in
+            await experience.runIdleSleepTick()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        wired.settings.setSleepEnabled(false)
+        await tickTask.value
+        await fulfillment(of: [cancelled], timeout: 2)
+        experience.stopIdleSleepScheduler()
+    }
 }

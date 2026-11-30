@@ -1,7 +1,7 @@
 import Foundation
 
 enum PetIdleBehavior: Equatable {
-    case breathing, walking(right: Bool), daydreaming
+    case breathing, walking(right: Bool), running(right: Bool), daydreaming
 }
 
 enum PetReaction: Equatable {
@@ -9,9 +9,7 @@ enum PetReaction: Equatable {
 
     var bubble: String? {
         switch self {
-        case .wave: "嗨！"
-        case .surprised: "咦？"
-        case .happy: "好舒服！"
+        case .wave, .surprised, .happy: nil
         case .landed, .returned: nil
         }
     }
@@ -22,8 +20,6 @@ enum PetState: Equatable {
     case ai(PetAIPhase)
     case reaction(PetReaction)
     case dragging
-    case sideHide(PetScreenEdge)
-    case sidePeek(PetScreenEdge)
     case context(PetContextSignal)
     case idle(PetIdleBehavior)
 
@@ -31,16 +27,9 @@ enum PetState: Equatable {
         switch self {
         case .hidden: .hidden
         case .ai: .aiInteraction
-        case .reaction, .dragging, .sideHide, .sidePeek: .physicalInteraction
+        case .reaction, .dragging: .physicalInteraction
         case .context: .context
         case .idle: .idle
-        }
-    }
-
-    var edge: PetScreenEdge? {
-        switch self {
-        case .sideHide(let edge), .sidePeek(let edge): edge
-        default: nil
         }
     }
 }
@@ -59,7 +48,9 @@ struct PetStateArbiter {
     private var pausedDuration: TimeInterval = 0
     private var ai: Interaction?
     // Late phase events can arrive at any time during this arbiter's lifetime.
-    private var retiredAI: Set<UUID> = []
+    private var retiredAI: [UUID] = []
+    private var retiredAISet: Set<UUID> = []
+    private static let retiredAILimit = 64
     private var activity: PetState?
     private var activityDeadline: TimeInterval?
     private var idle: PetIdleBehavior = .breathing
@@ -76,7 +67,7 @@ struct PetStateArbiter {
         self.now = now
         self.random = random
         idleDeadline = now()
-        idleDeadline += delay(8, 16)
+        idleDeadline += delay(10, 20)
     }
 
     var state: PetState {
@@ -110,8 +101,8 @@ struct PetStateArbiter {
             displayRevision &+= 1
             return
         case .aiPhaseChanged(let id, let phase):
-            guard !retiredAI.contains(id) else { return }
-            if let old = ai?.id, old != id { retiredAI.insert(old) }
+            guard !retiredAISet.contains(id) else { return }
+            if let old = ai?.id, old != id { retire(old) }
             ai = Interaction(id: id, phase: phase, interrupted: ai?.interrupted ?? baseState)
             updateClock()
             return
@@ -119,17 +110,15 @@ struct PetStateArbiter {
             guard let interaction = ai, interaction.id == id else { return }
             restore(interaction.interrupted)
             ai = nil
-            retiredAI.insert(id)
+            retire(id)
             updateClock()
             return
         case .contextChanged(let signal):
             guard signal != candidateContext else { return }
             candidateContext = signal
-            contextDeadline = signal == context ? nil : time + (signal == nil ? 5 : 20)
+            contextDeadline = signal == context ? nil : time + (signal == nil ? 3 : 6)
             return
         case .returnToDesktop:
-            // The menu can recover a docked position while the window itself is hidden.
-            if ai == nil, activity?.edge != nil { setActivity(.reaction(.returned), duration: 0.85) }
             return
         default: break
         }
@@ -137,17 +126,14 @@ struct PetStateArbiter {
         guard pauses.isEmpty, ai == nil else { return }
         switch event {
         case .tapped:
-            if activity?.edge != nil {
-                setActivity(.reaction(.returned), duration: 0.85)
-            } else if activity != .dragging {
-                setActivity(.reaction(unitRandom() < 0.5 ? .wave : .surprised), duration: 0.9)
+            if activity != .dragging {
+                setActivity(.reaction(.wave), duration: 0.9)
             }
         case .petted:
-            if activity?.edge == nil, activity != .dragging {
+            if activity != .dragging {
                 setActivity(.reaction(.happy), duration: 1.15)
             }
         case .dragBegan:
-            guard activity?.edge == nil else { return }
             setActivity(.dragging)
         case .dragged(let point):
             guard activity == .dragging else { return }
@@ -156,14 +142,8 @@ struct PetStateArbiter {
             guard activity == .dragging else { return }
             dragLocation = point
             setActivity(.reaction(.landed), duration: 0.55)
-        case .sideHide(let edge):
-            setActivity(.sideHide(edge), duration: delay(180, 360))
-        case .sidePeek:
-            if case .sideHide(let edge) = activity { beginPeek(edge) }
-        case .sidePeekEnded:
-            if case .sidePeek(let edge) = activity {
-                setActivity(.sideHide(edge), duration: delay(180, 360))
-            }
+        case .sideHide, .sidePeek, .sidePeekEnded:
+            break
         case .systemPauseChanged, .displaysChanged, .aiPhaseChanged, .aiInteractionEnded,
              .contextChanged, .returnToDesktop:
             break
@@ -176,29 +156,27 @@ struct PetStateArbiter {
         if let deadline = contextDeadline, instant >= deadline {
             contextDeadline = nil
             context = candidateContext
-            if context != nil, case .sideHide(let edge) = activity { beginPeek(edge) }
         }
         if let deadline = activityDeadline, instant >= deadline {
-            switch activity {
-            case .sideHide(let edge): beginPeek(edge)
-            case .sidePeek(let edge): setActivity(.sideHide(edge), duration: delay(180, 360))
-            default: setActivity(nil)
-            }
+            setActivity(nil)
         }
         guard activity == nil, context == nil, instant >= idleDeadline else { return }
         switch idle {
         case .breathing:
             switch unitRandom() {
-            case ..<0.34: idle = .walking(right: unitRandom() < 0.5)
-            case ..<0.68: idle = .daydreaming
+            case ..<0.40:
+                let right = unitRandom() < 0.5
+                idle = unitRandom() < 0.25 ? .running(right: right) : .walking(right: right)
+            case ..<0.72:
+                idle = .daydreaming
             default: break
             }
             switch idle {
-            case .walking: idleDeadline = instant + delay(2, 4)
-            case .daydreaming: idleDeadline = instant + delay(4, 8)
-            case .breathing: idleDeadline = instant + delay(8, 16)
+            case .walking, .running: idleDeadline = instant + delay(2, 4)
+            case .daydreaming: idleDeadline = instant + delay(12, 16)
+            case .breathing: idleDeadline = instant + delay(10, 20)
             }
-        case .walking, .daydreaming:
+        case .walking, .running, .daydreaming:
             resetIdle()
         }
     }
@@ -223,15 +201,19 @@ struct PetStateArbiter {
 
     private mutating func restore(_ previous: PetState) {
         switch previous {
-        case .reaction, .dragging, .sideHide, .sidePeek: activity = previous
+        case .reaction, .dragging: activity = previous
         case .context(let signal): context = signal
         case .idle(let behavior): idle = behavior
         case .hidden, .ai: break
         }
     }
 
-    private mutating func beginPeek(_ edge: PetScreenEdge) {
-        setActivity(.sidePeek(edge), duration: delay(3, 5))
+    private mutating func retire(_ id: UUID) {
+        guard retiredAISet.insert(id).inserted else { return }
+        retiredAI.append(id)
+        if retiredAI.count > Self.retiredAILimit {
+            retiredAISet.remove(retiredAI.removeFirst())
+        }
     }
 
     private mutating func setActivity(_ newActivity: PetState?, duration: TimeInterval? = nil) {
@@ -240,9 +222,17 @@ struct PetStateArbiter {
         if newActivity == nil, idle != .breathing { resetIdle() }
     }
 
+    mutating func resetIdleToBreathing() {
+        resetIdle()
+    }
+
+    mutating func setIdleForTests(_ behavior: PetIdleBehavior) {
+        idle = behavior
+    }
+
     private mutating func resetIdle() {
         idle = .breathing
-        idleDeadline = time + delay(8, 16)
+        idleDeadline = time + delay(10, 20)
     }
 
     private func unitRandom() -> Double {

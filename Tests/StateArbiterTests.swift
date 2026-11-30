@@ -9,7 +9,7 @@ final class StateArbiterTests: XCTestCase {
     func testP0CountsIndependentAndRepeatedPauseReasonsAndFreezesTimers() {
         let clock = TestClock()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { 0.5 })
-        arbiter.handle(.sideHide(edge: .right))
+        arbiter.handle(.dragBegan)
         clock.time = 60
         arbiter.handle(.systemPauseChanged(reason: .screenLock, isPaused: true))
         arbiter.handle(.systemPauseChanged(reason: .screenLock, isPaused: true))
@@ -23,18 +23,14 @@ final class StateArbiterTests: XCTestCase {
         arbiter.handle(.systemPauseChanged(reason: .displaySleep, isPaused: false))
         XCTAssertEqual(arbiter.state, .hidden)
         arbiter.handle(.systemPauseChanged(reason: .screenLock, isPaused: false))
-        XCTAssertEqual(arbiter.state, .sideHide(.right))
-        XCTAssertEqual(arbiter.secondsUntilUpdate, 210)
-
-        clock.time = 510
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .sidePeek(.right))
+        XCTAssertEqual(arbiter.state, .dragging)
+        XCTAssertNil(arbiter.secondsUntilUpdate)
     }
 
     func testP1CapturesFirstInterruptedStateAndIgnoresStaleEnding() {
         let clock = TestClock()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { 0.5 })
-        arbiter.handle(.sideHide(edge: .left))
+        arbiter.handle(.dragBegan)
         let incoming = UUID()
         let next = UUID()
         arbiter.handle(.aiPhaseChanged(interactionID: incoming, phase: .listening))
@@ -50,10 +46,9 @@ final class StateArbiterTests: XCTestCase {
         arbiter.handle(.aiInteractionEnded(interactionID: next))
         XCTAssertEqual(arbiter.state, .hidden)
         arbiter.handle(.systemPauseChanged(reason: .screenSaver, isPaused: false))
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
-        XCTAssertEqual(arbiter.secondsUntilUpdate, 270)
+        XCTAssertEqual(arbiter.state, .dragging)
         arbiter.handle(.aiPhaseChanged(interactionID: next, phase: .thinking))
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .dragging)
     }
 
     func testFirstAIInteractionCannotResumeAfterFortyCompletedInteractions() {
@@ -80,39 +75,38 @@ final class StateArbiterTests: XCTestCase {
         XCTAssertEqual(arbiter.state, .reaction(.landed))
     }
 
-    func testRecoverPositionWhileFocusHiddenClearsUnderlyingDockState() {
+    func testRecoverPositionWhileFocusHiddenLeavesIdle() {
         var arbiter = PetStateArbiter(now: { 0 }, random: { 0.5 })
-        arbiter.handle(.sideHide(edge: .right))
         arbiter.handle(.systemPauseChanged(reason: .focusHidden, isPaused: true))
         arbiter.handle(.returnToDesktop)
         XCTAssertEqual(arbiter.state, .hidden)
         arbiter.handle(.systemPauseChanged(reason: .focusHidden, isPaused: false))
-        XCTAssertEqual(arbiter.state, .reaction(.returned))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
     }
 
-    func testP3RequiresTwentySecondsToEnterFiveToExitAndCoalescesSignals() {
+    func testP3RequiresSixSecondsToEnterThreeToExitAndCoalescesSignals() {
         let clock = TestClock()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { 0.75 })
         arbiter.handle(.contextChanged(.working))
-        clock.time = 19.9
+        clock.time = 5.9
         arbiter.update()
         XCTAssertEqual(arbiter.state.priority, .idle)
         arbiter.handle(.contextChanged(.working))
-        clock.time = 20
+        clock.time = 6
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
 
         arbiter.handle(.contextChanged(nil))
-        clock.time = 24.9
+        clock.time = 8.9
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
         arbiter.handle(.contextChanged(.working))
-        clock.time = 25
+        clock.time = 9
         arbiter.update()
         XCTAssertEqual(arbiter.state, .context(.working))
 
         arbiter.handle(.contextChanged(nil))
-        clock.time = 30
+        clock.time = 12
         arbiter.update()
         XCTAssertEqual(arbiter.state.priority, .idle)
     }
@@ -138,34 +132,23 @@ final class StateArbiterTests: XCTestCase {
         XCTAssertEqual(arbiter.displayRevision, 1)
     }
 
-    func testDocksPeeksThenRetreatsAndClickReturnsToDesktop() {
-        let clock = TestClock()
-        var arbiter = PetStateArbiter(now: { clock.time }, random: { 0 })
+    func testStaleSideHideEventsStayIdle() {
+        var arbiter = PetStateArbiter(now: { 0 }, random: { 0 })
         arbiter.handle(.sideHide(edge: .left))
-        clock.time = 179
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
-        clock.time = 180
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .sidePeek(.left))
-        clock.time = 183
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
         arbiter.handle(.sidePeek)
         arbiter.handle(.sidePeekEnded)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
         arbiter.handle(.tapped)
-        XCTAssertEqual(arbiter.state, .reaction(.returned))
+        XCTAssertEqual(arbiter.state, .reaction(.wave))
     }
 
-    func testStableContextCanTriggerPeekBeforeRandomDeadline() {
+    func testStableContextDoesNotDock() {
         let clock = TestClock()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { 0.5 })
-        arbiter.handle(.sideHide(edge: .right))
         arbiter.handle(.contextChanged(.watchingVideo))
         clock.time = 20
         arbiter.update()
-        XCTAssertEqual(arbiter.state, .sidePeek(.right))
+        XCTAssertEqual(arbiter.state, .context(.watchingVideo))
         arbiter.handle(.returnToDesktop)
         clock.time = 21
         arbiter.update()
@@ -174,17 +157,37 @@ final class StateArbiterTests: XCTestCase {
 
     func testP4RollsForWalkAndReturnsToBreathingThenDaydreams() {
         let clock = TestClock()
-        var values = [0.0, 0.1, 0.2, 0.0, 0.0, 0.5, 0.1].makeIterator()
+        var values = [0.0, 0.1, 0.2, 0.5, 0.0, 0.0, 0.5].makeIterator()
         var arbiter = PetStateArbiter(now: { clock.time }, random: { values.next() ?? 0 })
         XCTAssertEqual(arbiter.state, .idle(.breathing))
-        clock.time = 8
-        arbiter.update()
-        XCTAssertEqual(arbiter.state, .idle(.walking(right: true)))
         clock.time = 10
         arbiter.update()
+        XCTAssertEqual(arbiter.state, .idle(.walking(right: true)))
+        clock.time = 12
+        arbiter.update()
         XCTAssertEqual(arbiter.state, .idle(.breathing))
-        clock.time = 18
+        clock.time = 22
         arbiter.update()
         XCTAssertEqual(arbiter.state, .idle(.daydreaming))
+    }
+
+    func testResetIdleToBreathingClearsWalk() {
+        let clock = TestClock()
+        var values = [0.0, 0.1, 0.2, 0.5].makeIterator()
+        var arbiter = PetStateArbiter(now: { clock.time }, random: { values.next() ?? 0 })
+        clock.time = 10
+        arbiter.update()
+        XCTAssertEqual(arbiter.state, .idle(.walking(right: true)))
+        arbiter.resetIdleToBreathing()
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
+    }
+
+    func testP4IdleMovementUsesIndependentRunFramesAboutAQuarterOfTheTime() {
+        let clock = TestClock()
+        var values = [0.0, 0.1, 0.2, 0.1, 0.0].makeIterator()
+        var arbiter = PetStateArbiter(now: { clock.time }, random: { values.next() ?? 0 })
+        clock.time = 10
+        arbiter.update()
+        XCTAssertEqual(arbiter.state, .idle(.running(right: true)))
     }
 }

@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "1.0",
+  "id": "bocchi-guitar-v2",
+  "name": "Bocchi 后藤ひとり",
+  "source": "https://petdex.dev/pets/bocchi-guitar",
+  "frameSize": [
+    256,
+    256
+  ],
+  "baselineRatio": 0.88,
+  "states": {
+    "strumming_guitar": {
+      "dir": "frames_256x256/strumming_guitar",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 3,
+      "loopEnd": 22
+    },
+    "waving": {
+      "dir": "frames_256x256/waving",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 6,
+      "loopEnd": 14
+    },
+    "jumping": {
+      "dir": "frames_256x256/jumping",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 3,
+      "loopEnd": 15
+    },
+    "failed": {
+      "dir": "frames_256x256/failed",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 12,
+      "loopEnd": 15
+    },
+    "waiting": {
+      "dir": "frames_256x256/waiting",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 6,
+      "loopEnd": 16
+    },
+    "play_guitar": {
+      "dir": "frames_256x256/play_guitar",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 5,
+      "loopEnd": 21
+    },
+    "review": {
+      "dir": "frames_256x256/review",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 5,
+      "loopEnd": 17
+    },
+    "run_right": {
+      "dir": "frames_256x256/run_right",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 9,
+      "loopEnd": 17
+    },
+    "run_left": {
+      "dir": "frames_256x256/run_left",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 9,
+      "loopEnd": 17
+    },
+    "eat": {
+      "dir": "frames_256x256/eat",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 10,
+      "loopEnd": 18
+    },
+    "walk_left": {
+      "dir": "frames_256x256/walk_left",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 10,
+      "loopEnd": 18
+    },
+    "watch_tv": {
+      "dir": "frames_256x256/watch_tv",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 11,
+      "loopEnd": 19
+    },
+    "play_phone": {
+      "dir": "frames_256x256/play_phone",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 10,
+      "loopEnd": 18
+    },
+    "drag": {
+      "dir": "frames_256x256/drag",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 6,
+      "loopEnd": 18
+    },
+    "play_game": {
+      "dir": "frames_256x256/play_game",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 8,
+      "loopEnd": 12
+    },
+    "strumming_guitar_2": {
+      "dir": "frames_256x256/strumming_guitar_2",
+      "frames": 24,
+      "fps": 8,
+      "loop": true,
+      "loopStart": 4,
+      "loopEnd": 22
+    },
+    "idle": {
+      "dir": "frames_256x256/idle",
+      "frames": 24,
+      "fps": 8,
+      "loop": true
+    }
+  }
+}

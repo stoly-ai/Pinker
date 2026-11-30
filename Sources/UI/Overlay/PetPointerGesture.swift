@@ -4,6 +4,8 @@ import Foundation
 struct PetPointerGesture {
     enum Outcome: Equatable { case tap, pet, beginDrag, moveDrag, endDrag }
 
+    static let holdPetSeconds: TimeInterval = 0.28
+
     private let start: CGPoint
     private let downAt: TimeInterval
     private let head: CGRect?
@@ -26,6 +28,7 @@ struct PetPointerGesture {
         if petted { return nil }
         let distance = hypot(point.x - start.x, point.y - start.y)
         if distance >= 7 { moved = true }
+        if let pet = holdPet(at: point, time: time) { return pet }
         if let head, head.contains(point) {
             let delta = point.x - turnX
             if abs(delta) >= 6 {
@@ -46,10 +49,28 @@ struct PetPointerGesture {
         return .beginDrag
     }
 
+    /// Holding still on the head also counts as petting; mouse-dragged may never fire.
+    mutating func poll(at point: CGPoint, time: TimeInterval) -> Outcome? {
+        if dragging || petted { return nil }
+        return holdPet(at: point, time: time)
+    }
+
     func end(at point: CGPoint, time: TimeInterval) -> Outcome? {
         if dragging { return .endDrag }
-        guard !petted, !moved, hypot(point.x - start.x, point.y - start.y) < 7,
+        if petted { return nil }
+        if head != nil, hypot(point.x - start.x, point.y - start.y) < 24,
+           time - downAt >= Self.holdPetSeconds {
+            return .pet
+        }
+        guard !moved, hypot(point.x - start.x, point.y - start.y) < 7,
               time - downAt < 0.5 else { return nil }
         return .tap
+    }
+
+    private mutating func holdPet(at point: CGPoint, time: TimeInterval) -> Outcome? {
+        guard head != nil, hypot(point.x - start.x, point.y - start.y) < 24,
+              time - downAt >= Self.holdPetSeconds else { return nil }
+        petted = true
+        return .pet
     }
 }

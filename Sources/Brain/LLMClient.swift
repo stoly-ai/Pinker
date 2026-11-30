@@ -5,7 +5,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
     case deepSeek
     case tongyiQianwen
     case siliconFlow
-    case ollama
 
     var displayName: String {
         switch self {
@@ -13,7 +12,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return "DeepSeek"
         case .tongyiQianwen: return "通义千问"
         case .siliconFlow: return "硅基流动"
-        case .ollama: return "本地 Ollama"
         }
     }
 
@@ -23,7 +21,6 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return URL(string: "https://api.deepseek.com/v1")!
         case .tongyiQianwen: return URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
         case .siliconFlow: return URL(string: "https://api.siliconflow.cn/v1")!
-        case .ollama: return URL(string: "http://127.0.0.1:11434/v1")!
         }
     }
 
@@ -33,11 +30,9 @@ enum LLMProviderPreset: String, CaseIterable, Sendable, Equatable {
         case .deepSeek: return "deepseek-chat"
         case .tongyiQianwen: return "qwen-plus"
         case .siliconFlow: return "deepseek-ai/DeepSeek-V3"
-        case .ollama: return "llama3.2"
         }
     }
 
-    var requiresAPIKey: Bool { self != .ollama }
 }
 
 struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
@@ -50,7 +45,7 @@ struct LLMClientConfiguration: Sendable, Equatable, CustomStringConvertible {
         baseURL = preset.baseURL
         self.model = model ?? preset.defaultModel
         self.apiKey = apiKey
-        requiresAPIKey = preset.requiresAPIKey
+        requiresAPIKey = true
     }
 
     init(baseURL: URL, model: String, apiKey: String?, requiresAPIKey: Bool) {
@@ -113,10 +108,35 @@ struct LLMTransportResponse: @unchecked Sendable {
     var body: AsyncThrowingStream<Data, Error>
 }
 
+final class LLMRedirectGuard: NSObject, URLSessionTaskDelegate {
+    static func allows(from source: URL?, to destination: URL?) -> Bool {
+        guard let source, let destination,
+              let scheme = source.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              scheme == destination.scheme?.lowercased(),
+              let host = source.host?.lowercased(), host == destination.host?.lowercased(),
+              destination.user == nil, destination.password == nil else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (source.port ?? defaultPort) == (destination.port ?? defaultPort)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        Self.allows(from: task.originalRequest?.url, to: request.url) ? request : nil
+    }
+}
+
 struct LLMTransport: Sendable {
     var fetch: @Sendable (URLRequest) async throws -> LLMTransportResponse
 
-    static func urlSession(_ session: URLSession = .shared) -> LLMTransport {
+    private static let productionSession = URLSession(
+        configuration: .ephemeral, delegate: LLMRedirectGuard(), delegateQueue: nil
+    )
+    static let maxLineBytes = 256 * 1024
+    static let maxResponseBytes = 8 * 1024 * 1024
+
+    static func urlSession(_ session: URLSession = productionSession) -> LLMTransport {
         LLMTransport { request in
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
@@ -125,12 +145,20 @@ struct LLMTransport: Sendable {
             let stream = AsyncThrowingStream<Data, Error> { continuation in
                 let task = Task {
                     do {
-                        for try await line in bytes.lines {
-                            try Task.checkCancellation()
-                            var data = Data(line.utf8)
-                            data.append(0x0A)
-                            continuation.yield(data)
+                        var line = Data()
+                        var total = 0
+                        for try await byte in bytes {
+                            total += 1
+                            guard total <= maxResponseBytes else {
+                                throw LLMClientError.invalidResponse
+                            }
+                            line.append(byte)
+                            if byte == 0x0A || line.count == 8 * 1024 {
+                                if case .terminated = continuation.yield(line) { return }
+                                line.removeAll(keepingCapacity: true)
+                            }
                         }
+                        if !line.isEmpty { continuation.yield(line) }
                         continuation.finish()
                     } catch is CancellationError {
                         continuation.finish(throwing: CancellationError())
@@ -213,33 +241,15 @@ struct LLMClient: LLMClientProtocol {
         var body = Data()
         do {
             for try await chunk in response.body {
+                guard chunk.count <= LLMTransport.maxResponseBytes - body.count else {
+                    throw LLMClientError.invalidResponse
+                }
                 body.append(chunk)
             }
         } catch {
             throw Self.publicError(error, key: configuration.apiKey, url: request.url)
         }
         try Self.ensureModelListed(body, model: configuration.model, key: configuration.apiKey)
-    }
-
-    func detectLocalOllama() async throws -> URL? {
-        guard let url = URL(string: "http://127.0.0.1:11434/api/tags") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 1.5
-        do {
-            let response = try await transport.fetch(request)
-            guard response.statusCode == 200 else { return nil }
-            var data = Data()
-            for try await chunk in response.body {
-                data.append(chunk)
-            }
-            guard !data.isEmpty, (try? JSONSerialization.jsonObject(with: data)) != nil else { return nil }
-            return URL(string: "http://127.0.0.1:11434/v1")
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
     }
 
     private static func ensureKey(_ configuration: LLMClientConfiguration) throws {
@@ -399,6 +409,7 @@ struct LLMClient: LLMClientProtocol {
 }
 
 struct SSEAssembler {
+    private var receivedBytes = 0
     private var pendingBytes = Data()
     private var lineBuffer = ""
     private var think = ThinkSplitter()
@@ -411,17 +422,37 @@ struct SSEAssembler {
 
     mutating func consume(_ data: Data) -> [LLMOutputChunk] {
         if shouldStop { return [] }
+        guard data.count <= LLMTransport.maxResponseBytes - receivedBytes else {
+            failed = true
+            shouldStop = true
+            return []
+        }
+        receivedBytes += data.count
         pendingBytes.append(data)
         let (text, remainder) = Self.validUTF8Prefix(pendingBytes)
         pendingBytes = remainder
         guard !text.isEmpty else { return [] }
         lineBuffer += text
         var output: [LLMOutputChunk] = []
-        while !shouldStop, let newline = lineBuffer.firstIndex(of: "\n") {
-            var line = String(lineBuffer[..<newline])
-            lineBuffer = String(lineBuffer[lineBuffer.index(after: newline)...])
+        var lineStart = lineBuffer.startIndex
+        while !shouldStop, let newline = lineBuffer.unicodeScalars[lineStart...].firstIndex(of: "\n") {
+            var line = String(lineBuffer.unicodeScalars[lineStart..<newline])
+            lineStart = lineBuffer.unicodeScalars.index(after: newline)
+            guard line.utf8.count <= LLMTransport.maxLineBytes else {
+                failed = true
+                shouldStop = true
+                return []
+            }
             if line.hasSuffix("\r") { line.removeLast() }
             output.append(contentsOf: consumeLine(line))
+        }
+        if lineStart != lineBuffer.startIndex {
+            lineBuffer = String(lineBuffer.unicodeScalars[lineStart...])
+        }
+        if !shouldStop && lineBuffer.utf8.count + pendingBytes.count > LLMTransport.maxLineBytes {
+            failed = true
+            shouldStop = true
+            return []
         }
         return output
     }

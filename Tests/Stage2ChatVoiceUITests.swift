@@ -1,0 +1,795 @@
+import AppKit
+import Foundation
+import Security
+import XCTest
+@testable import PixelPet
+
+final class Stage2ChatVoiceUITests: XCTestCase {
+    @MainActor
+    func testZeroKeyOpensOnboardingAndIncognitoDoesNotPersist() async throws {
+        let fixture = try MemoryFixture()
+        defer { fixture.close() }
+        let llm = ScriptedChatModel(text: "记下了")
+        let orchestrator = ChatOrchestrator(llm: llm, router: IntentRouter(), memory: fixture.store)
+        let incognito = Flag()
+        let chat = ChatTurnController { text, isIncognito in
+            orchestrator.reply(to: text, incognito: isIncognito)
+        }
+        chat.speakingHold = .zero
+        var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
+        chat.send = { arbiter.handle($0) }
+        var asked = false
+        chat.needsOnboarding = { true }
+        chat.onNeedsOnboarding = { asked = true }
+        chat.incognito = { incognito.value }
+        chat.submit("记住我只喝热茶")
+        XCTAssertTrue(asked)
+        XCTAssertTrue(llm.requests.isEmpty)
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
+
+        chat.needsOnboarding = { false }
+        incognito.value = true
+        chat.submit("记住我只喝热茶")
+        await chat.waitUntilIdle()
+        let hidden = try await fixture.store.search("热茶", limit: 5)
+        XCTAssertTrue(hidden.isEmpty)
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
+
+        incognito.value = false
+        var sawThinking = false
+        var sawSpeaking = false
+        chat.send = { event in
+            arbiter.handle(event)
+            if arbiter.state == .ai(.thinking) { sawThinking = true }
+            if arbiter.state == .ai(.speaking) { sawSpeaking = true }
+        }
+        chat.submit("记住我只喝热茶")
+        await chat.waitUntilIdle()
+        let visible = try await fixture.store.search("热茶", limit: 5)
+        XCTAssertFalse(visible.isEmpty)
+        XCTAssertTrue(sawThinking)
+        XCTAssertTrue(sawSpeaking)
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
+        XCTAssertFalse(llm.requests.isEmpty)
+    }
+
+    @MainActor
+    func testReasoningIsNotShownOrSpoken() async {
+        let chat = ChatTurnController { _, _ in
+            AsyncThrowingStream { continuation in
+                continuation.yield(.reasoning("不要朗读这段思考"))
+                continuation.yield(.text("就说这句话。"))
+                continuation.finish()
+            }
+        }
+        chat.speakingHold = .zero
+        chat.needsOnboarding = { false }
+        var shown = ""
+        chat.onVisibleText = { shown = $0 }
+        chat.submit("你好")
+        await chat.waitUntilIdle()
+        XCTAssertEqual(shown, "就说这句话。")
+        XCTAssertFalse(shown.contains("思考"))
+    }
+
+    @MainActor
+    func testAPIKeyStaysOutOfDefaultsAndErrors() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let keys = InMemoryAPIKeyStore()
+        let secret = "sk-supersecretvalue"
+        let model = ModelSettingsModel(keys: keys, defaults: defaults, transport: LLMTransport { _ in
+            throw LeakMarker(secret: secret)
+        })
+        model.apply(preset: .deepSeek)
+        model.keyField = secret
+        try model.save()
+        XCTAssertEqual(try keys.load(for: "https://api.deepseek.com"), secret)
+        XCTAssertEqual(model.keyField, "••••alue")
+        XCTAssertFalse(model.keyField.contains("secret"))
+        let stored = defaults.persistentDomain(forName: domain) ?? [:]
+        let blob = stored.values.map { "\($0)" }.joined(separator: "\n")
+        XCTAssertFalse(blob.contains(secret))
+        XCTAssertFalse(blob.contains("sk-"))
+        XCTAssertEqual(stored[ModelPreferenceKey.preset] as? String, LLMProviderPreset.deepSeek.rawValue)
+        await model.testConnection()
+        XCTAssertFalse(model.status.contains(secret))
+        XCTAssertFalse(model.status.contains("sk-"))
+        XCTAssertEqual(APIKeyStoreError.saveFailed.localizedDescription.contains(secret), false)
+        let query = PixelPetKeychain.query(account: "https://api.deepseek.com")
+        XCTAssertEqual(query[kSecClass as String] as? NSString, kSecClassGenericPassword as NSString)
+        XCTAssertEqual(query[kSecAttrService as String] as? String, "PixelPet.LLM")
+        XCTAssertEqual(query[kSecAttrAccount as String] as? String, "https://api.deepseek.com")
+    }
+
+    func testSavedKeyRoundTripUsesGenericPasswordAttributesOnlyInMemory() throws {
+        let box = MemoryKeychain()
+        let store = KeychainAPIKeyStore(gateway: box.gateway)
+        let origin = "https://api.deepseek.com"
+        try store.save("sk-memory-only", for: origin)
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-only")
+        XCTAssertEqual(box.addAttempts, 1)
+        XCTAssertEqual(box.updateAttempts, 1)
+        try store.save("sk-memory-next", for: origin)
+        XCTAssertEqual(box.addAttempts, 1)
+        XCTAssertEqual(box.updateAttempts, 2)
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-next")
+        box.rejectUpdate = true
+        XCTAssertThrowsError(try store.save("sk-memory-lost", for: origin))
+        XCTAssertEqual(try store.load(for: origin), "sk-memory-next")
+        XCTAssertEqual(box.addAttempts, 1)
+        try store.clear(for: origin)
+        XCTAssertNil(try store.load(for: origin))
+    }
+
+    @MainActor
+    func testLegacyLocalSleepWithoutConsentDisablesMigrationAndBlocksBothRequests() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        defaults.set(true, forKey: "PixelPet.sleep.localOllamaOnly")
+        let keys = InMemoryAPIKeyStore()
+        try keys.save("test-only", for: "https://api.openai.com")
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory"), runtimeDirectory: root.appendingPathComponent("Runtime"),
+            keys: keys, defaults: defaults, transport: LLMTransport { _ in
+                XCTFail("没有云端同意时不能发送请求")
+                throw URLError(.unsupportedURL)
+            }, startWatcher: false
+        )
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
+        XCTAssertNil(defaults.object(forKey: "PixelPet.sleep.localOllamaOnly"))
+        let now = Date(timeIntervalSince1970: 1_796_000_000)
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: "migration", user: ConversationMessage(id: "u-migration", text: "合成数据", timestamp: now),
+            assistant: ConversationMessage(id: "a-migration", text: "回复", timestamp: now)
+        ))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let automatic = try await container.consolidateAutomatically(enabled: true, journal: false)
+        XCTAssertEqual(automatic, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let manual = try await container.consolidateNow(enabled: true, journal: false)
+        XCTAssertEqual(manual, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        let watermark = try await container.memory.distillationWatermark()
+        XCTAssertNil(watermark)
+    }
+
+    @MainActor
+    func testStoredOllamaPresetMigratesToCloudPreset() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("ollama", forKey: ModelPreferenceKey.preset)
+        defaults.set("http://127.0.0.1:11434/v1", forKey: ModelPreferenceKey.baseURL)
+        defaults.set("old-local-model", forKey: ModelPreferenceKey.model)
+        defaults.set(true, forKey: "PixelPet.sleep.privacyAcknowledged")
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+
+        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults)
+        XCTAssertEqual(model.preset, .openAI)
+        XCTAssertEqual(model.baseURL, LLMProviderPreset.openAI.baseURL.absoluteString)
+        XCTAssertEqual(model.modelName, LLMProviderPreset.openAI.defaultModel)
+        XCTAssertFalse(model.hasUsableModel)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
+    }
+
+    @MainActor
+    func testMemoryBookThreeTabsAndConfirmedClear() async throws {
+        let fixture = try MemoryFixture()
+        defer { fixture.close() }
+        let provider = MemoryBookDataProvider.inMemory(
+            aboutMe: [AboutMeEntryView(id: "a1", text: "喜欢喝冰美式", category: "preference", updatedAt: Date())],
+            todos: [TodoItemView(id: "t1", title: "周五前交周报", dueAt: Date(), isCompleted: false)],
+            reviewCards: [ReviewCardView(id: "r1", topic: "Swift Actor", prompt: "隔离可变状态", nextReviewAt: Date(), mastered: false)]
+        )
+        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory, provider: provider)
+        await book.loadAll()
+        XCTAssertEqual(book.aboutMeEntries.count, 1)
+        XCTAssertEqual(book.todos.count, 1)
+        XCTAssertEqual(book.reviewCards.count, 1)
+
+        book.newAboutMeText = "解释要通俗"
+        await book.addAboutMe()
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
+
+        await book.toggleTodo("t1")
+        XCTAssertTrue(book.todos.first?.isCompleted == true)
+
+        await book.markReviewMastered("r1")
+        XCTAssertTrue(book.reviewCards.first?.mastered == true)
+
+        book.query = "周报"
+        XCTAssertEqual(book.filteredTodos.count, 1)
+        XCTAssertEqual(book.filteredAboutMe.count, 0)
+
+        await book.confirmClearAll()
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
+        book.requestClear()
+        await book.confirmClearAll()
+        XCTAssertTrue(book.aboutMeEntries.isEmpty)
+        XCTAssertTrue(book.todos.isEmpty)
+        XCTAssertTrue(book.reviewCards.isEmpty)
+    }
+
+    @MainActor
+    func testSleepSwitchWaitsForPrivacyAndManualTriggerStaysLocal() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        var ran = 0
+        let settings = SettingsModel(models: ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults),
+                                     defaults: defaults, runSleepNow: { ran += 1 })
+        settings.setSleepEnabled(true)
+        XCTAssertFalse(settings.sleepEnabled)
+        XCTAssertTrue(settings.showPrivacyNotice)
+        XCTAssertNotEqual(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled), true)
+        settings.acknowledgePrivacyAndEnable()
+        XCTAssertTrue(settings.sleepEnabled)
+        XCTAssertTrue(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
+        settings.writeDailyJournal = true
+        settings.persistSleepOptions()
+        XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepJournal), true)
+        await settings.runSleepNow()
+        XCTAssertEqual(ran, 1)
+        let report = DiagnosticReport.make(
+            accessibilityTrusted: false,
+            baseURL: URL(string: "http://192.168.1.8:11434/v1")
+        )
+        settings.loadDiagnostics = { report }
+        await settings.refreshDiagnostics()
+        XCTAssertTrue(report.network.contains("ATS"))
+        XCTAssertTrue(report.accessibility.contains("未授权"))
+        XCTAssertEqual(settings.diagnostics, report)
+        let https = DiagnosticReport.make(
+            accessibilityTrusted: true,
+            baseURL: URL(string: "https://api.example.com/v1")
+        )
+        XCTAssertEqual(https.network, "当前地址走 HTTPS")
+        XCTAssertEqual(https.accessibility, "辅助功能已授权")
+        XCTAssertEqual(
+            DiagnosticReport.make(accessibilityTrusted: false, baseURL: nil).network,
+            "还没有模型地址"
+        )
+    }
+
+    @MainActor
+    func testManagementWindowActivatesThenReleases() {
+        let activation = FakeActivation()
+        let content = NSView()
+        let window = ManagementWindowController(activation: activation) { content }
+        window.open()
+        XCTAssertEqual(activation.policies, [.regular])
+        XCTAssertEqual(activation.activations, 1)
+        let opened = try? XCTUnwrap(content.window)
+        XCTAssertEqual(opened?.contentLayoutRect.width ?? 0, 660, accuracy: 1)
+        opened?.setContentSize(NSSize(width: 1200, height: 900))
+        window.open()
+        XCTAssertLessThanOrEqual(opened?.contentLayoutRect.width ?? 9999, 760)
+        window.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(activation.policies, [.regular, .accessory])
+        XCTAssertTrue(window.releasedContent)
+    }
+
+    @MainActor
+    func testDoubleClickOpensChatAndOutsideClickDismissesWithoutChromeHints() throws {
+        let panel = PetOverlayPanel()
+        var clicks = 0
+        panel.onDoubleClick = { clicks += 1 }
+        let view = try XCTUnwrap(panel.contentView)
+        let point = CGPoint(x: 40, y: 34)
+        func event(_ count: Int) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 3,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: count, pressure: 1
+            ))
+        }
+        view.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 2.9,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 2, pressure: 1
+        )))
+        view.mouseUp(with: try event(2))
+        XCTAssertEqual(clicks, 1)
+
+        var cancelled = false
+        var dismissed = false
+        let overlay = PetOverlayPanel()
+        overlay.orderFrontRegardless()
+        defer { overlay.orderOut(nil) }
+        let hud = BubbleHUDPanel { _ in }
+        hud.onCancel = { cancelled = true }
+        hud.onDismiss = { dismissed = true }
+        hud.present(above: overlay, preface: "怎么了呢？")
+        hud.setReply("正在说")
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.usesSystemGlassForTests)
+        XCTAssertFalse(hud.hasCloseButtonForTests)
+        XCTAssertFalse(hud.chromeLabelsForTests.contains(where: {
+            $0.contains("回车发送") || $0.contains("点别处关闭")
+        }))
+        hud.handleOutsideClickForTests()
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
+
+        cancelled = false
+        dismissed = false
+        hud.present(above: overlay)
+        hud.setReply("还在说")
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.textView(hud.inputForTests, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
+    }
+
+    @MainActor
+    func testContainerIsolatesMemoryRuntimeAndStartsTheWatcher() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-stage2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let memory = PixelPetPaths.memoryDirectory(home: home)
+        let runtime = PixelPetPaths.runtimeDirectory(home: home)
+        XCTAssertTrue(memory.path.contains("Application Support/PixelPet/Memory"))
+        XCTAssertTrue(runtime.path.contains("Application Support/PixelPet/Runtime"))
+        XCTAssertNotEqual(memory.standardizedFileURL, runtime.standardizedFileURL)
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = try AppContainer(
+            memoryDirectory: memory, runtimeDirectory: runtime, keys: InMemoryAPIKeyStore(),
+            defaults: defaults, startWatcher: true
+        )
+        container.stopWatching()
+        XCTAssertEqual(container.memoryDirectory.standardizedFileURL, memory.standardizedFileURL)
+        XCTAssertEqual(container.runtimeDirectory.standardizedFileURL, runtime.standardizedFileURL)
+    }
+
+    @MainActor
+    func testCancelledReplyLeavesThinkingAndAcceptsTapAndDrag() async {
+        let chat = ChatTurnController { _, _ in
+            AsyncThrowingStream { continuation in
+                continuation.finish(throwing: CancellationError())
+            }
+        }
+        chat.speakingHold = .zero
+        chat.needsOnboarding = { false }
+        var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
+        chat.send = { arbiter.handle($0) }
+        chat.submit("你好")
+        await chat.waitUntilIdle()
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
+        arbiter.handle(.tapped)
+        XCTAssertEqual(arbiter.state, .reaction(.wave))
+        arbiter.handle(.dragBegan)
+        XCTAssertEqual(arbiter.state, .dragging)
+    }
+
+    @MainActor
+    func testSwitchingHostDropsTheOldKeyAndRejectsCredentialURLs() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let keys = InMemoryAPIKeyStore()
+        let model = ModelSettingsModel(keys: keys, defaults: defaults, transport: LLMTransport { _ in
+            LLMTransportResponse(statusCode: 200, body: Self.bytes(""))
+        })
+        model.apply(preset: .openAI)
+        model.keyField = "sk-openai-secret"
+        try model.save()
+        model.baseURL = "https://api.deepseek.com/v1"
+        let moved = try model.configuration()
+        XCTAssertNil(moved.apiKey)
+        XCTAssertEqual(moved.baseURL.host, "api.deepseek.com")
+        XCTAssertEqual(try keys.load(for: "https://api.openai.com"), "sk-openai-secret")
+        XCTAssertNil(try keys.load(for: "https://api.deepseek.com"))
+        model.apply(preset: .deepSeek)
+        model.baseURL = "https://user:s3cret@api.openai.com/v1"
+        XCTAssertThrowsError(try model.save())
+        model.baseURL = "https://api.deepseek.com/v1?api_key=sk-leak"
+        XCTAssertThrowsError(try model.save())
+        let stored = defaults.persistentDomain(forName: domain) ?? [:]
+        let blob = stored.values.map { "\($0)" }.joined(separator: "\n")
+        XCTAssertFalse(blob.contains("s3cret"))
+        XCTAssertFalse(blob.contains("sk-leak"))
+        XCTAssertFalse(blob.contains("user:"))
+        XCTAssertEqual(stored[ModelPreferenceKey.baseURL] as? String, LLMProviderPreset.openAI.baseURL.absoluteString)
+    }
+
+    @MainActor
+    func testQueryParametersAreRejectedAndUnsavedKeysStayOnTheirHost() async throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let headers = HeaderLog()
+        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults, transport: LLMTransport { request in
+            headers.values.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
+            return LLMTransportResponse(statusCode: 200, body: Self.bytes(""))
+        })
+        model.apply(preset: .openAI)
+        try model.save()
+        let kept = defaults.persistentDomain(forName: domain) ?? [:]
+        for raw in [
+            "https://api.openai.com/v1?apiKey=sk-query",
+            "https://api.openai.com/v1?client_secret=sk-client",
+            "https://api.openai.com/v1?refresh_token=sk-refresh",
+        ] {
+            model.baseURL = raw
+            XCTAssertThrowsError(try model.save())
+        }
+        let stored = defaults.persistentDomain(forName: domain) ?? [:]
+        let blob = stored.values.map { "\($0)" }.joined(separator: "\n")
+        XCTAssertFalse(blob.contains("apiKey"))
+        XCTAssertFalse(blob.contains("client_secret"))
+        XCTAssertFalse(blob.contains("refresh_token"))
+        XCTAssertFalse(blob.contains("sk-query"))
+        XCTAssertFalse(blob.contains("sk-client"))
+        XCTAssertFalse(blob.contains("sk-refresh"))
+        XCTAssertEqual(stored[ModelPreferenceKey.baseURL] as? String, kept[ModelPreferenceKey.baseURL] as? String)
+
+        model.apply(preset: .openAI)
+        model.keyField = "sk-handtyped"
+        model.baseURL = "https://api.deepseek.com/v1"
+        XCTAssertFalse(model.keyField.contains("handtyped"))
+        await model.testConnection()
+        XCTAssertTrue(headers.values.allSatisfy { !$0.contains("handtyped") })
+    }
+
+    @MainActor
+    func testManualConsolidationUsesConfiguredCloudModelAndThenFindsNothingNew() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-wire-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let traffic = RequestLog()
+        let plan = #"{"upserts":[{"text":"喜欢周末散步","category":"preference"}],"removeIDs":[]}"#
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
+            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
+            keys: InMemoryAPIKeyStore(),
+            defaults: defaults,
+            transport: traffic.transport(body: plan),
+            startWatcher: false
+        )
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await container.memory.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        let spoken = "天气好的时候我喜欢周末散步"
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: session,
+            user: ConversationMessage(id: "u-wire", text: spoken, timestamp: when),
+            assistant: ConversationMessage(id: "a-wire", text: "好", timestamp: when.addingTimeInterval(1))
+        ))
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
+        let wired = experience.connect(container)
+        await experience.refreshSleepHint()
+        XCTAssertTrue(wired.settings.sleepHint.contains("1 轮"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("Token"))
+        XCTAssertTrue(wired.settings.privacyNotice.contains("Token"))
+        let hostPrivacy = UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepPrivacy)
+        let hostEnabled = UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepEnabled)
+        wired.settings.acknowledgePrivacyAndEnable()
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepPrivacy), hostPrivacy)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: ModelPreferenceKey.sleepEnabled), hostEnabled)
+        XCTAssertTrue(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        wired.settings.models.apply(preset: .openAI)
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 0)
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理中途出错"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+        let blocked = try await container.memory.search("周末散步", limit: 5)
+        XCTAssertFalse(blocked.contains { $0.kind == .memory })
+
+        wired.settings.models.apply(preset: .deepSeek)
+        wired.settings.models.keyField = "sk-test"
+        try wired.settings.models.save()
+        wired.settings.models.modelName = "pixel-pet-cloud"
+        try wired.settings.models.save()
+        wired.settings.writeDailyJournal = true
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertEqual(traffic.hosts, ["api.deepseek.com"])
+        let body = try XCTUnwrap(traffic.bodies.first)
+        let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
+        XCTAssertTrue(posted.contains("pixel-pet-cloud"))
+        XCTAssertFalse(posted.contains("sk-"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理完成"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("关于我"))
+        XCTAssertFalse(wired.settings.sleepHint.contains("写了一篇短日记"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+        let found = try await container.memory.search("周末散步", limit: 5)
+        XCTAssertEqual(found.filter { $0.kind == .memory }.count, 1)
+        let about = try await container.memory.listAboutMe()
+        XCTAssertEqual(about.map(\.text), ["喜欢周末散步"])
+
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertTrue(wired.settings.sleepHint.contains("没有新的对话"))
+        XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
+    }
+
+    @MainActor
+    func testSecondConsolidationWhileTheFirstIsRunningStaysBusy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-busy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let traffic = HoldingTransport()
+        let plan = #"{"summary":null,"cards":[],"proposals":[],"journal":null}"#
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
+            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
+            keys: InMemoryAPIKeyStore(),
+            defaults: defaults,
+            transport: traffic.transport(body: plan),
+            startWatcher: false
+        )
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        let session = try await container.memory.rotateSessionIfIdle(at: when, idleTimeout: 1800)
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: session,
+            user: ConversationMessage(id: "u-busy", text: "先等一下", timestamp: when),
+            assistant: ConversationMessage(id: "a-busy", text: "好", timestamp: when.addingTimeInterval(1))
+        ))
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
+        let wired = experience.connect(container)
+        wired.settings.acknowledgePrivacyAndEnable()
+        wired.settings.models.keyField = "test-key"
+        try wired.settings.models.save()
+        let first = Task { await wired.settings.runSleepNow() }
+        var spins = 0
+        while !traffic.waiting && spins < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+        XCTAssertTrue(traffic.waiting)
+        XCTAssertTrue(wired.settings.consolidating)
+        XCTAssertEqual(traffic.calls, 1)
+        let second = try await container.consolidateNow(enabled: true, journal: false)
+        XCTAssertEqual(second, .busy)
+        await wired.settings.runSleepNow()
+        XCTAssertEqual(wired.settings.sleepHint, "正在整理，请稍等。")
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertTrue(wired.settings.consolidating)
+        traffic.release()
+        await first.value
+        XCTAssertEqual(traffic.calls, 1)
+        XCTAssertFalse(wired.settings.consolidating)
+    }
+
+    private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(Data(text.utf8))
+            continuation.finish()
+        }
+    }
+}
+
+private final class HoldingTransport: @unchecked Sendable {
+    private(set) var calls = 0
+    private(set) var waiting = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    func transport(body: String) -> LLMTransport {
+        LLMTransport { _ in
+            self.calls += 1
+            await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
+                self.gate = gate
+                self.waiting = true
+            }
+            let escaped = body
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
+            return LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                continuation.yield(Data(payload.utf8))
+                continuation.finish()
+            })
+        }
+    }
+
+    func release() {
+        gate?.resume()
+        gate = nil
+    }
+}
+
+private final class RequestLog: @unchecked Sendable {
+    private(set) var calls = 0
+    private(set) var hosts: [String] = []
+    private(set) var bodies: [Data] = []
+
+    func transport(body: String) -> LLMTransport {
+        LLMTransport { request in
+            self.calls += 1
+            self.hosts.append(request.url?.host ?? "")
+            self.bodies.append(request.httpBody ?? Data())
+            let escaped = body
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"\(escaped)\"}}]}\n\ndata: [DONE]\n"
+            return LLMTransportResponse(statusCode: 200, body: AsyncThrowingStream { continuation in
+                continuation.yield(Data(payload.utf8))
+                continuation.finish()
+            })
+        }
+    }
+}
+
+private final class HeaderLog: @unchecked Sendable {
+    var values: [String] = []
+}
+
+private final class Flag: @unchecked Sendable {
+    var value = false
+}
+
+private struct LeakMarker: Error, LocalizedError {
+    var secret: String
+    var errorDescription: String? { "服务器拒绝了 \(secret)" }
+}
+
+private final class MemoryKeychain: @unchecked Sendable {
+    var updateAttempts = 0
+    var addAttempts = 0
+    var rejectUpdate = false
+    private var slots: [String: Data] = [:]
+    var gateway: KeychainGateway {
+        KeychainGateway(
+            read: { self.slots[$0] },
+            update: { origin, data in
+                self.updateAttempts += 1
+                guard self.slots[origin] != nil else { return .missing }
+                if self.rejectUpdate { return .rejected }
+                self.slots[origin] = data
+                return .updated
+            },
+            add: { origin, data in
+                self.addAttempts += 1
+                self.slots[origin] = data
+            },
+            remove: { self.slots[$0] = nil }
+        )
+    }
+}
+
+private final class ScriptedChatModel: LLMClientProtocol, @unchecked Sendable {
+    var text: String
+    var requests: [LLMRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+    private let lock = NSLock()
+    private var stored: [LLMRequest] = []
+
+    init(text: String) { self.text = text }
+
+    func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error> {
+        lock.lock()
+        stored.append(request)
+        lock.unlock()
+        let text = text
+        return AsyncThrowingStream { continuation in
+            continuation.yield(.reasoning("不要出声"))
+            continuation.yield(.text(text))
+            continuation.finish()
+        }
+    }
+
+    func testConnection() async throws {}
+}
+
+private final class PausingCoreStore: MemoryStoreProtocol, @unchecked Sendable {
+    let inner: MarkdownMemoryStore
+    var pauseAfterSnapshot = false
+    private(set) var paused = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    init(inner: MarkdownMemoryStore) { self.inner = inner }
+
+    func coreMemoryMarkdown() async throws -> String {
+        let text = try await inner.coreMemoryMarkdown()
+        if pauseAfterSnapshot {
+            pauseAfterSnapshot = false
+            paused = true
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gate = continuation
+            }
+        }
+        return text
+    }
+
+    func resume() {
+        gate?.resume()
+        gate = nil
+    }
+
+    func updateCoreMemoryByUser(_ markdown: String) async throws {
+        try await inner.updateCoreMemoryByUser(markdown)
+    }
+
+    func rotateSessionIfIdle(at date: Date, idleTimeout: TimeInterval) async throws -> String {
+        try await inner.rotateSessionIfIdle(at: date, idleTimeout: idleTimeout)
+    }
+    func recentContext(sessionID: String, maxTurns: Int, maxTokens: Int) async throws -> [ConversationTurn] {
+        try await inner.recentContext(sessionID: sessionID, maxTurns: maxTurns, maxTokens: maxTokens)
+    }
+    func recordTurn(_ turn: ConversationTurn) async throws { try await inner.recordTurn(turn) }
+    func saveNote(_ note: MemoryNote) async throws -> String { try await inner.saveNote(note) }
+    func createQuickMemoryCard(from extractedText: String) async throws -> String {
+        try await inner.createQuickMemoryCard(from: extractedText)
+    }
+    func search(_ query: String, limit: Int) async throws -> [MemorySearchHit] {
+        try await inner.search(query, limit: limit)
+    }
+    func updateCoreMemorySummaryByAI(_ summaryMarkdown: String) async throws {
+        try await inner.updateCoreMemorySummaryByAI(summaryMarkdown)
+    }
+    func documentMarkdown(id: String) async throws -> String { try await inner.documentMarkdown(id: id) }
+    func updateDocumentMarkdown(id: String, markdown: String) async throws {
+        try await inner.updateDocumentMarkdown(id: id, markdown: markdown)
+    }
+    func syncExternalChange(at url: URL) async throws { try await inner.syncExternalChange(at: url) }
+    func rebuildIndex() async throws { try await inner.rebuildIndex() }
+    func clearAllMemories() async throws { try await inner.clearAllMemories() }
+    func distillationWatermark() async throws -> MemoryDistillationWatermark? {
+        try await inner.distillationWatermark()
+    }
+    func setDistillationWatermark(_ watermark: MemoryDistillationWatermark) async throws {
+        try await inner.setDistillationWatermark(watermark)
+    }
+    func submitProposal(action: MemoryProposalAction, reason: String) async throws -> MemoryChangeProposal {
+        try await inner.submitProposal(action: action, reason: reason)
+    }
+    func proposals(status: MemoryProposalStatus?, limit: Int) async throws -> [MemoryChangeProposal] {
+        try await inner.proposals(status: status, limit: limit)
+    }
+    func resolveProposal(id: String, decision: MemoryProposalDecision) async throws -> MemoryChangeProposal {
+        try await inner.resolveProposal(id: id, decision: decision)
+    }
+    func recentAIChanges(limit: Int) async throws -> [MemoryRollbackSnapshot] {
+        try await inner.recentAIChanges(limit: limit)
+    }
+    func rollbackAIChange(id: String) async throws { try await inner.rollbackAIChange(id: id) }
+}
+
+private final class MemoryFixture {
+    let root: URL
+    let memory: URL
+    let store: MarkdownMemoryStore
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-stage2-\(UUID().uuidString)", isDirectory: true)
+        memory = root.appendingPathComponent("Memory", isDirectory: true)
+        store = try MarkdownMemoryStore(memoryDirectory: memory, runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true))
+    }
+
+    func close() {
+        store.stopExternalChangeWatch()
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+@MainActor
+private final class FakeActivation: AppActivationSwitching {
+    var policy: NSApplication.ActivationPolicy = .accessory
+    var policies: [NSApplication.ActivationPolicy] = []
+    var activations = 0
+    func setPolicy(_ policy: NSApplication.ActivationPolicy) {
+        self.policy = policy
+        policies.append(policy)
+    }
+    func activate() { activations += 1 }
+}

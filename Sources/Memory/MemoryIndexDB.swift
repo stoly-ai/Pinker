@@ -254,9 +254,35 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    /// 重建索引前抄下已有失效时间。键同时覆盖文档编号和路径。
+    func invalidationStamps() throws -> [String: Date] {
+        try queue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, path, invalid_at FROM documents WHERE invalid_at IS NOT NULL"
+            )
+            var stamps: [String: Date] = [:]
+            for row in rows {
+                guard let date: Date = row["invalid_at"] else { continue }
+                if let id: String = row["id"], !id.isEmpty { stamps[id] = date }
+                if let path: String = row["path"], !path.isEmpty { stamps[path] = date }
+            }
+            return stamps
+        }
+    }
+
     func removeAllDocuments() throws {
         try queue.write { db in
             try db.execute(sql: "DELETE FROM documents")
+        }
+    }
+
+    func replaceDocuments(path: String, documents: [MemoryDocument]) throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM documents WHERE path = ?", arguments: [path])
+            for document in documents {
+                try DocumentRow(document: document, tokens: Self.tokens(for: document)).insert(db)
+            }
         }
     }
 
@@ -271,9 +297,23 @@ final class MemoryIndexDB: Sendable {
             try db.execute(sql: "DELETE FROM memory_proposals")
             try db.execute(sql: "DELETE FROM ai_change_log")
             try db.execute(
-                sql: "DELETE FROM meta WHERE key IN (?, ?)",
-                arguments: [Self.distilledMessageKey, Self.distilledHashKey]
+                sql: "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)",
+                arguments: [
+                    Self.distilledMessageKey,
+                    Self.distilledHashKey,
+                    Self.processedMessagesKey,
+                    Self.pendingJobKey,
+                    Self.structuredSnapshotKey,
+                ]
             )
+            let next = try Self.generation(db) + 1
+            try Self.setMeta(db, key: Self.clearGenerationKey, value: String(next))
+        }
+    }
+
+    func clearGeneration() throws -> Int {
+        try queue.read { db in
+            try Self.generation(db)
         }
     }
 
@@ -305,6 +345,109 @@ final class MemoryIndexDB: Sendable {
                     arguments: [Self.distilledMessageKey, Self.distilledHashKey]
                 )
             }
+        }
+    }
+
+    func consolidationProcessedIDs() throws -> Set<String> {
+        try queue.read { db in
+            guard let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+                  let ids = try? JSONDecoder().decode([String].self, from: data) else {
+                return []
+            }
+            return Set(ids)
+        }
+    }
+
+    func rememberConsolidationProcessed(_ ids: [String]) throws {
+        let fresh = ids.filter { !$0.isEmpty }
+        guard !fresh.isEmpty else { return }
+        try queue.write { db in
+            let existing: Set<String>
+            if let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String].self, from: data) {
+                existing = Set(decoded)
+            } else {
+                existing = []
+            }
+            let merged = Array(existing.union(fresh)).sorted()
+            let encoded = try JSONEncoder().encode(merged)
+            guard let text = String(data: encoded, encoding: .utf8) else { return }
+            try Self.setMeta(db, key: Self.processedMessagesKey, value: text)
+        }
+    }
+
+    func pendingConsolidationData() throws -> Data? {
+        try queue.read { db in
+            guard let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.pendingJobKey]
+            ), !raw.isEmpty else { return nil }
+            return Data(raw.utf8)
+        }
+    }
+
+    func savePendingConsolidation(_ data: Data, expectedClearGeneration: Int) throws {
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+        try queue.write { db in
+            let current = try Self.generation(db)
+            if current != expectedClearGeneration { throw MemoryStoreError.consolidationCleared }
+            try Self.setMeta(db, key: Self.pendingJobKey, value: text)
+        }
+    }
+
+    func discardPendingConsolidation() throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM meta WHERE key = ?", arguments: [Self.pendingJobKey])
+        }
+    }
+
+    func committedStructuredConsolidationID() throws -> UUID? {
+        try queue.read { db in
+            try String.fetchOne(db, sql: "SELECT value FROM meta WHERE key = ?",
+                                arguments: [Self.structuredSnapshotKey]).flatMap(UUID.init(uuidString:))
+        }
+    }
+
+    /// 已处理编号、水位和待执行计划在同一次写入里提交。清空代数变了就整笔取消。
+    func finishConsolidation(
+        processedIDs: [String], watermark: MemoryDistillationWatermark,
+        expectedClearGeneration: Int, structuredSnapshotID: UUID? = nil
+    ) throws {
+        let fresh = processedIDs.filter { !$0.isEmpty }
+        try queue.write { db in
+            let current = try Self.generation(db)
+            if current != expectedClearGeneration { throw MemoryStoreError.consolidationCleared }
+            let existing: Set<String>
+            if let raw = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM meta WHERE key = ?",
+                arguments: [Self.processedMessagesKey]
+            ), let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String].self, from: data) {
+                existing = Set(decoded)
+            } else {
+                existing = []
+            }
+            let merged = Array(existing.union(fresh)).sorted()
+            let encoded = try JSONEncoder().encode(merged)
+            if let text = String(data: encoded, encoding: .utf8) {
+                try Self.setMeta(db, key: Self.processedMessagesKey, value: text)
+            }
+            try Self.setMeta(db, key: Self.distilledMessageKey, value: watermark.messageID)
+            try Self.setMeta(db, key: Self.distilledHashKey, value: watermark.contentHash)
+            if let structuredSnapshotID {
+                try Self.setMeta(db, key: Self.structuredSnapshotKey, value: structuredSnapshotID.uuidString)
+            }
+            try db.execute(sql: "DELETE FROM meta WHERE key = ?", arguments: [Self.pendingJobKey])
         }
     }
 
@@ -438,7 +581,20 @@ final class MemoryIndexDB: Sendable {
     }
 
     private static let distilledMessageKey = "last_distilled_message_id"
+    private static let structuredSnapshotKey = "committed_structured_snapshot"
     private static let distilledHashKey = "last_distilled_hash"
+    private static let processedMessagesKey = "consolidation_processed_ids"
+    private static let pendingJobKey = "consolidation_pending_plan"
+    private static let clearGenerationKey = "consolidation_clear_generation"
+
+    private static func generation(_ db: Database) throws -> Int {
+        guard let raw = try String.fetchOne(
+            db,
+            sql: "SELECT value FROM meta WHERE key = ?",
+            arguments: [clearGenerationKey]
+        ), let value = Int(raw) else { return 0 }
+        return value
+    }
 
     private static func setMeta(_ db: Database, key: String, value: String) throws {
         try db.execute(

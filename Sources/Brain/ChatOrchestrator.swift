@@ -64,7 +64,8 @@ struct ChatOrchestrator: Sendable {
         to userText: String,
         selectedTool: ToolName? = nil,
         incognito: Bool = false,
-        now: Date = Date()
+        now: Date = Date(),
+        onMemoryCapture: (@Sendable (MemoryCaptureNotice) -> Void)? = nil
     ) -> AsyncThrowingStream<LLMOutputChunk, Error> {
         let llm = llm
         let router = router
@@ -76,9 +77,15 @@ struct ChatOrchestrator: Sendable {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
+                    let structuredStore = incognito ? nil : memory as? MarkdownMemoryStore
+                    let generation = try await structuredStore?.clearGeneration()
                     let routing = router.route(userText, selectedTool: selectedTool)
                     if !incognito, let trigger = routing.explicitMemoryTrigger {
-                        _ = try await memory.createQuickMemoryCard(from: trigger)
+                        if let structuredStore, let generation {
+                            _ = try await structuredStore.createQuickMemoryCard(from: trigger, expectedClearGeneration: generation)
+                        } else {
+                            _ = try await memory.createQuickMemoryCard(from: trigger)
+                        }
                     }
                     let sessionID: String?
                     let context: [ConversationTurn]
@@ -86,7 +93,13 @@ struct ChatOrchestrator: Sendable {
                         sessionID = nil
                         context = []
                     } else {
-                        sessionID = try await memory.rotateSessionIfIdle(at: now, idleTimeout: idleTimeout)
+                        if let structuredStore {
+                            sessionID = try await structuredStore.rotateSessionIfIdle(
+                                at: now, idleTimeout: idleTimeout, expectedClearGeneration: generation
+                            )
+                        } else {
+                            sessionID = try await memory.rotateSessionIfIdle(at: now, idleTimeout: idleTimeout)
+                        }
                         context = try await memory.recentContext(
                             sessionID: sessionID ?? "",
                             maxTurns: maxTurns,
@@ -97,17 +110,43 @@ struct ChatOrchestrator: Sendable {
                     let hits = userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? []
                         : try await memory.search(userText, limit: 5)
+                    var captureContext: String?
+                    var about: [AboutMeEntry] = []
+                    if let structuredStore {
+                        let todos = (try? await structuredStore.listTodos()) ?? []
+                        let cards = (try? await structuredStore.listReviewCards()) ?? []
+                        about = (try? await structuredStore.listAboutMe()) ?? []
+                        let formatter = ISO8601DateFormatter()
+                        formatter.timeZone = .current
+                        let dateText = formatter.string(from: now)
+                        let openTodos = todos.lazy.filter { !$0.isCompleted }.prefix(20).map { String($0.title.prefix(100)) }
+                        let reviewTopics = cards.lazy.filter { !$0.mastered }.prefix(20).map { String($0.topic.prefix(100)) }
+                        captureContext = "当前本地时间：\(dateText)；未完成待办：\(openTodos)；复习主题：\(reviewTopics)。"
+                    }
                     let request = LLMRequest(
-                        messages: Self.messages(userText: userText, core: core, hits: hits, context: context),
+                        messages: Self.messages(userText: userText, core: core, hits: hits, context: context,
+                                                about: about, captureContext: captureContext),
                         tools: Self.toolDefinitions(routing, catalog: tools)
                     )
                     var assistantText = ""
+                    var filter = MemoryCaptureFilter()
                     for try await chunk in llm.stream(request) {
                         try Task.checkCancellation()
                         if case .text(let text) = chunk {
-                            assistantText += text
+                            let visible = filter.consume(text)
+                            if !visible.isEmpty {
+                                assistantText += visible
+                                continuation.yield(.text(visible))
+                            }
+                        } else {
+                            continuation.yield(chunk)
                         }
-                        continuation.yield(chunk)
+                    }
+                    try Task.checkCancellation()
+                    let finalText = filter.finish()
+                    if !finalText.isEmpty {
+                        assistantText += finalText
+                        continuation.yield(.text(finalText))
                     }
                     if !incognito, let sessionID, !assistantText.isEmpty {
                         let user = ConversationMessage(id: UUID().uuidString, text: userText, timestamp: now)
@@ -116,7 +155,21 @@ struct ChatOrchestrator: Sendable {
                             text: assistantText,
                             timestamp: now.addingTimeInterval(0.001)
                         )
-                        try await memory.recordTurn(ConversationTurn(sessionID: sessionID, user: user, assistant: assistant))
+                        let turn = ConversationTurn(sessionID: sessionID, user: user, assistant: assistant)
+                        if let structuredStore, let generation {
+                            do {
+                                try await structuredStore.recordTurn(turn, expectedClearGeneration: generation)
+                            } catch MemoryStoreError.consolidationCleared {
+                                continuation.finish()
+                                return
+                            }
+                        } else {
+                            try await memory.recordTurn(turn)
+                        }
+                    }
+                    if let structuredStore, let generation, let capture = MemoryCapture(filter.captured) {
+                        await capture.apply(to: structuredStore, userText: userText, date: now,
+                                            generation: generation, notice: onMemoryCapture)
                     }
                     continuation.finish()
                 } catch is CancellationError {
@@ -140,9 +193,11 @@ struct ChatOrchestrator: Sendable {
         userText: String,
         core: String,
         hits: [MemorySearchHit],
-        context: [ConversationTurn]
+        context: [ConversationTurn],
+        about: [AboutMeEntry],
+        captureContext: String?
     ) -> [LLMMessage] {
-        var messages: [LLMMessage] = [.system(systemPrompt(core: core, hits: hits))]
+        var messages: [LLMMessage] = [.system(systemPrompt(core: core, hits: hits, about: about, captureContext: captureContext))]
         for turn in context {
             messages.append(.user(turn.user.text))
             messages.append(.assistant(text: turn.assistant.text, toolCalls: []))
@@ -151,10 +206,14 @@ struct ChatOrchestrator: Sendable {
         return messages
     }
 
-    private static func systemPrompt(core: String, hits: [MemorySearchHit]) -> String {
+    private static func systemPrompt(
+        core: String, hits: [MemorySearchHit], about: [AboutMeEntry], captureContext: String?
+    ) -> String {
         var lines = [
             "你是 PixelPet，一只住在 macOS 桌面上的像素桌宠。",
-            "用简短、自然的口语回答，像朋友随口说话。",
+            "你的性格热情、开朗，喜欢陪用户聊天。用简短、自然的口语回应，像熟悉的朋友。",
+            "用户打招呼时，可以轻快地接一句，比如「怎么了呢？」。如果用户说无聊，可以问「要找我玩吗？」。根据上下文换着说，避免反复用同一句寒暄。",
+            "用户说到烦心事时，先听懂并回应对方的感受，语气温和。",
             "不要使用 Markdown、代码块或表情符号。",
             "不要把思考过程说出来。",
         ]
@@ -167,6 +226,14 @@ struct ChatOrchestrator: Sendable {
         if !excerpts.isEmpty {
             lines.append("可能相关的本地记忆：")
             lines.append(contentsOf: excerpts)
+        }
+        if !about.isEmpty {
+            lines.append("关于用户的本地记忆，作为聊天背景参考：")
+            lines.append(contentsOf: about.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map { String($0.text.prefix(120)) })
+        }
+        if let captureContext {
+            lines.append(MemoryCapture.instruction)
+            lines.append(captureContext)
         }
         return lines.joined(separator: "\n")
     }

@@ -3,16 +3,13 @@ import XCTest
 @testable import PixelPet
 
 final class LLMClientAndRouterTests: XCTestCase {
-    func testPresetsCoverCloudAndLocalOllama() {
+    func testPresetsExposeOnlyCloudProviders() {
         let names = LLMProviderPreset.allCases.map(\.displayName)
         XCTAssertTrue(names.contains("OpenAI"))
         XCTAssertTrue(names.contains("DeepSeek"))
         XCTAssertTrue(names.contains("通义千问"))
         XCTAssertTrue(names.contains("硅基流动"))
-        XCTAssertTrue(names.contains("本地 Ollama"))
-        XCTAssertEqual(LLMProviderPreset.ollama.baseURL.absoluteString, "http://127.0.0.1:11434/v1")
-        XCTAssertFalse(LLMProviderPreset.ollama.requiresAPIKey)
-        XCTAssertTrue(LLMProviderPreset.openAI.requiresAPIKey)
+        XCTAssertTrue(LLMProviderPreset.allCases.allSatisfy { LLMClientConfiguration(preset: $0).requiresAPIKey })
     }
 
     func testSSESplitReasoningAndThinkTagsStayOutOfText() async throws {
@@ -339,27 +336,6 @@ final class LLMClientAndRouterTests: XCTestCase {
         }
     }
 
-    func testOllamaDetectionUsesAShortProbe() async throws {
-        let seen = ProbeCapture()
-        let up = LLMTransport { request in
-            seen.url = request.url?.absoluteString
-            seen.timeout = request.timeoutInterval
-            return LLMTransportResponse(statusCode: 200, body: Self.emptyBody(#"{"models":[]}"#))
-        }
-        let client = LLMClient(configuration: LLMClientConfiguration(preset: .ollama), transport: up)
-        let url = try await client.detectLocalOllama()
-        XCTAssertEqual(url?.absoluteString, "http://127.0.0.1:11434/v1")
-        XCTAssertEqual(seen.url, "http://127.0.0.1:11434/api/tags")
-        XCTAssertLessThanOrEqual(seen.timeout, 2)
-
-        let down = LLMClient(
-            configuration: LLMClientConfiguration(preset: .ollama),
-            transport: LLMTransport { _ in throw URLError(.cannotConnectToHost) }
-        )
-        let missing = try await down.detectLocalOllama()
-        XCTAssertNil(missing)
-    }
-
     func testRouterKeepsChatFreeOfToolsAndCapturesExplicitMemory() {
         let router = IntentRouter()
         let chat = router.route("今天天气不错", selectedTool: nil)
@@ -507,10 +483,6 @@ private final class Flag: @unchecked Sendable {
     var value = false
 }
 
-private final class ProbeCapture: @unchecked Sendable {
-    var url: String?
-    var timeout: TimeInterval = 0
-}
 
 private final class ScriptedLLM: LLMClientProtocol, @unchecked Sendable {
     var chunks: [LLMOutputChunk]
@@ -546,7 +518,6 @@ private final class ScriptedLLM: LLMClientProtocol, @unchecked Sendable {
 
     func testConnection() async throws {}
 
-    func detectLocalOllama() async throws -> URL? { nil }
 }
 
 private final class MemorySpy: MemoryStoreProtocol, @unchecked Sendable {

@@ -88,11 +88,32 @@ final class SettingsModel {
     }
 }
 
+struct SettingsPageHeader: View {
+    var title: String
+    var subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 21, weight: .bold, design: .rounded))
+            Text(subtitle)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 10)
+    }
+}
+
 struct SettingsToolsView: View {
     @Bindable var model: SettingsModel
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsPageHeader(title: "情境与工具", subtitle: "宠物、开机启动与睡眠整理")
+            Form {
             Section {
                 LabeledContent("当前角色", value: model.petName())
                 Button("导入宠物包文件夹…", action: model.importPack)
@@ -119,12 +140,13 @@ struct SettingsToolsView: View {
                 Text(model.sleepHint.isEmpty ? "空闲且插电时才会自动整理。" : model.sleepHint)
             }
         }
-        .formStyle(.grouped)
-        .alert("开启睡眠整理", isPresented: $model.showPrivacyNotice) {
-            Button("知道了，开启") { model.acknowledgePrivacyAndEnable() }
-            Button("先不开启", role: .cancel) {}
-        } message: {
-            Text(model.privacyNotice)
+            .formStyle(.grouped)
+            .alert("开启睡眠整理", isPresented: $model.showPrivacyNotice) {
+                Button("知道了，开启") { model.acknowledgePrivacyAndEnable() }
+                Button("先不开启", role: .cancel) {}
+            } message: {
+                Text(model.privacyNotice)
+            }
         }
     }
 }
@@ -134,7 +156,9 @@ struct SettingsModelView: View {
     @ObservedObject private var accessibility = AccessibilityStatus.shared
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsPageHeader(title: "模型与外观", subtitle: "聊天与整理使用同一个云端模型")
+            Form {
             Section {
                 Picker("厂商", selection: $model.models.preset) {
                     ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
@@ -176,11 +200,13 @@ struct SettingsModelView: View {
                     }
                 }
             }
-        }
-            .padding(8)
-        .task {
-            accessibility.refresh()
-            await model.refreshDiagnostics()
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+            .task {
+                accessibility.refresh()
+                await model.refreshDiagnostics()
+            }
         }
     }
 }

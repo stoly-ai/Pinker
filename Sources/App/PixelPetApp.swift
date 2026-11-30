@@ -38,7 +38,10 @@ struct PixelPetApp: App {
             if let message = desktop.loginMessage { Text(message) }
             Divider()
             Menu("M0 实机验证") { M0DesktopVoiceMenu(probe: appDelegate.m0Probe) }
-                .onAppear { desktop.refreshLogin() }
+                .onAppear {
+                    accessibility.refresh()
+                    desktop.refreshLogin()
+                }
             Divider()
             Button("Quit PixelPet") {
                 NSApplication.shared.terminate(nil)

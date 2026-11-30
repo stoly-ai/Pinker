@@ -184,10 +184,6 @@ struct SettingsModelView: View {
             }
         }
             .padding(8)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            accessibility.refresh()
-            Task { await model.refreshDiagnostics() }
-        }
         .task {
             accessibility.refresh()
             await model.refreshDiagnostics()

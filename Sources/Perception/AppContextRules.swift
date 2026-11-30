@@ -61,15 +61,32 @@ struct AppContextRules {
                        isMeeting: Bool = false) -> PetContextSignal? {
         guard let title else { return nil }
         let normalized = title.lowercased()
-        func matches(_ keyword: String) -> Bool {
-            !keyword.isEmpty && normalized.contains(keyword.lowercased())
+        func matches(_ text: String, keyword: String) -> Bool {
+            !keyword.isEmpty && text.contains(keyword.lowercased())
         }
-        if musicKeywords.contains(where: matches) { return .listeningToMusic }
-        if workKeywords.contains(where: matches) { return .working }
-        if videoKeywords.contains(where: matches) {
+        func classify(_ text: String, allowVideo: Bool) -> PetContextSignal? {
+            if musicKeywords.contains(where: { matches(text, keyword: $0) }) { return .listeningToMusic }
+            if workKeywords.contains(where: { matches(text, keyword: $0) }) { return .working }
+            if allowVideo, videoKeywords.contains(where: { matches(text, keyword: $0) }) {
+                return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
+            }
+            return nil
+        }
+
+        let allowVideo = !isMeeting
+        let separators = [" - ", " — ", " | ", " · "]
+        if let tail = separators.compactMap({ normalized.components(separatedBy: $0).last }).min(by: { $0.count < $1.count }),
+           tail != normalized,
+           let tailSignal = classify(tail, allowVideo: allowVideo) {
+            return tailSignal
+        }
+
+        if workKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .working }
+        if musicKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .listeningToMusic }
+        if allowVideo, videoKeywords.contains(where: { matches(normalized, keyword: $0) }) {
             return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
         }
-        if !isMeeting && audioActive() { return .watchingVideo }
+        if allowVideo, audioActive() { return .watchingVideo }
         return nil
     }
 }

@@ -466,9 +466,9 @@ final class PetDesktopController {
         let pose = poseDirector.pose(state: state, idleSeconds: lastIdleSeconds, activity: lastActivity, now: Date())
         play(pose)
         switch state {
-        case .idle(.walking(let right)) where contextSignal != .watchingVideo:
+        case .idle(.walking(let right)) where stableContextSignal != .watchingVideo:
             startTravel(right: right, running: false)
-        case .idle(.running(let right)) where contextSignal != .watchingVideo:
+        case .idle(.running(let right)) where stableContextSignal != .watchingVideo:
             startTravel(right: right, running: true)
         default: break
         }

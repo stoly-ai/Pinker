@@ -5,6 +5,19 @@ import ApplicationServices
 final class AccessibilityStatus: ObservableObject {
     static let shared = AccessibilityStatus()
     @Published private(set) var isTrusted: Bool = AXIsProcessTrusted()
+    private var activeObserver: NSObjectProtocol?
+
+    private init() {
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
 
     func refresh() {
         isTrusted = AXIsProcessTrusted()

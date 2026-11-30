@@ -325,6 +325,45 @@ final class CompanionRhythmTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSamePosePlayRestartsStoppedClock() throws {
+        let pack = try PetPackLoader.bundled()
+        let waiting = try XCTUnwrap(pack.stateClips["waiting"])
+        let view = PixelSpriteLayerView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        view.install(pack)
+        view.setReduceMotion(false)
+        view.setPlaying(true)
+        view.play(.media, reaction: .waiting, stateName: "waiting", immediate: true)
+        XCTAssertTrue(view.playbackRunningForTests)
+        view.setPlaying(false)
+        XCTAssertFalse(view.playbackRunningForTests)
+        view.play(.media, reaction: .waiting, stateName: "waiting", immediate: true)
+        view.setPlaying(true)
+        XCTAssertTrue(view.playbackRunningForTests)
+        XCTAssertEqual(view.playingStateNameForTests, "waiting")
+        XCTAssertTrue(Set(waiting.loop).contains(try XCTUnwrap(view.currentFrameForTests)))
+    }
+
+    @MainActor
+    func testImmediateChatWaitingLeavesGuitarFrames() throws {
+        let pack = try PetPackLoader.bundled()
+        let guitar = try XCTUnwrap(pack.stateClips["play_guitar"])
+        let waiting = try XCTUnwrap(pack.stateClips["waiting"])
+        let view = PixelSpriteLayerView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        view.install(pack)
+        view.setReduceMotion(false)
+        view.setPlaying(true)
+        let companion = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        view.play(.media, stateName: "play_guitar", immediate: true, playback: companion)
+        XCTAssertEqual(view.playingStateNameForTests, "play_guitar")
+        view.play(.media, reaction: .waiting, stateName: "waiting", immediate: true)
+        XCTAssertEqual(view.playingStateNameForTests, "waiting")
+        XCTAssertTrue(view.playbackRunningForTests)
+        let frame = try XCTUnwrap(view.currentFrameForTests)
+        XCTAssertTrue(Set(waiting.start + waiting.loop).contains(frame))
+        XCTAssertFalse(Set(guitar.end).contains(frame))
+    }
+
     func testRestTimingBuckets() {
         XCTAssertTrue(CompanionRestTiming.isOncePose("waving"))
         XCTAssertTrue(CompanionRestTiming.isTimedMini("review"))

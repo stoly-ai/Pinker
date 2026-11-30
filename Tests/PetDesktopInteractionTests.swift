@@ -181,6 +181,25 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testChattingLeavesCompanionGuitarAndKeepsWaitingAnimating() throws {
+        let desktop = try liveDesktop()
+        defer { desktop.setFocusHidden(true) }
+        desktop.setReduceMotionForTests(false)
+        desktop.previewPose("play_guitar")
+        let overlay = try XCTUnwrap(desktop.overlayPanel)
+        XCTAssertEqual(overlay.playingStateNameForTests, "play_guitar")
+        desktop.setChatting(true)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "waiting")
+        XCTAssertEqual(overlay.playingStateNameForTests, "waiting")
+        XCTAssertTrue(overlay.isSpritePlayingForTests)
+        overlay.setPlayingForTests(false)
+        XCTAssertFalse(overlay.isSpritePlayingForTests)
+        overlay.keepAnimating()
+        XCTAssertTrue(overlay.isSpritePlayingForTests)
+        XCTAssertEqual(overlay.playingStateNameForTests, "waiting")
+    }
+
+    @MainActor
     func testPosePreviewLocksNamedClipAndWalkStartsTravel() throws {
         let desktop = try liveDesktop()
         defer { desktop.setFocusHidden(true) }

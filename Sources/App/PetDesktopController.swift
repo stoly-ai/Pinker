@@ -150,6 +150,7 @@ final class PetDesktopController {
             heldPose = nil
         }
         if started { synchronize(force: true) }
+        if value { overlay?.keepAnimating() }
     }
 
     var isChattingForTests: Bool { chatting }
@@ -677,9 +678,10 @@ final class PetDesktopController {
                 return
             }
         }
-        if chatting, Self.acceptsPose(state) {
+        if chatting, state != .hidden, state != .dragging {
             cancelTravel()
-            play(PetPose.semantic(heldPose?.name ?? resolvedPose("waiting")))
+            play(PetPose.semantic(heldPose?.name ?? resolvedPose("waiting"), immediate: true))
+            overlay.keepAnimating()
             if !overlay.isVisible { overlay.orderFrontRegardless() }
             return
         }

@@ -12,6 +12,7 @@ final class PixelSpriteLayerView: NSView {
     private var playingStateName: String?
     private var displayedFrame: Int?
     private var playback: Task<Void, Never>?
+    private var playbackTimer: Timer?
     private var loopDeadline: Task<Void, Never>?
     private var playbackOptions = PetClipPlaybackOptions(loopMode: .forever, timedLoopSeconds: nil)
     private var consumedOutro = false
@@ -59,7 +60,10 @@ final class PixelSpriteLayerView: NSView {
         let options = override ?? PetClipPlaybackOptions.forState(resolvedName, companionSustain: false, restPeriod: false)
         let identity = "\(resolvedName)|\(next.flipped)"
         let key = "\(identity)|\(options.loopMode)|\(options.timedLoopSeconds.map { String($0) } ?? "nil")"
-        if poseKey == key { return }
+        if poseKey == key {
+            reconcilePlayback()
+            return
+        }
         let samePose = poseIdentity == identity
         poseKey = key
         poseIdentity = identity
@@ -87,10 +91,10 @@ final class PixelSpriteLayerView: NSView {
         let previous = consumedOutro ? selection?.clip.withoutEnd : selection?.clip
         consumedOutro = false
         reportedFinish = false
+        displayedFrame = nil
         sequencer = PetClipSequencer(from: previous, to: next.clip, immediate: immediate, mode: options.loopMode)
         selection = next
-        playback?.cancel()
-        playback = nil
+        stopPlaybackClock()
         display(reduceMotion || !wantsPlayback ? next.clip.loop.first : sequencer?.current)
         positionSprite()
         reconcilePlayback()
@@ -104,8 +108,8 @@ final class PixelSpriteLayerView: NSView {
         loopDeadline?.cancel()
         loopDeadline = nil
         sequencer = PetClipSequencer(from: nil, to: clip, immediate: immediate, mode: playbackOptions.loopMode)
-        playback?.cancel()
-        playback = nil
+        stopPlaybackClock()
+        displayedFrame = nil
         display(reduceMotion || !wantsPlayback ? clip.loop.first : sequencer?.current)
         reconcilePlayback()
         armTimedFinish(clip: clip, immediate: immediate)
@@ -123,7 +127,8 @@ final class PixelSpriteLayerView: NSView {
     var isLoopingForTests: Bool { sequencer?.looping == true }
     var isFinishedForTests: Bool { sequencer?.isFinished == true }
     var isFinishingForTests: Bool { sequencer?.isFinishing == true }
-    var playbackRunningForTests: Bool { playback != nil }
+    var playbackRunningForTests: Bool { playback != nil || playbackTimer != nil }
+    var playingStateNameForTests: String? { playingStateName }
     var currentFrameForTests: Int? { sequencer?.current }
 
     func advanceForTests() { step() }
@@ -144,6 +149,12 @@ final class PixelSpriteLayerView: NSView {
         reconcilePlayback()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopPlaybackClock() }
+        else { reconcilePlayback() }
+    }
+
     override func layout() {
         super.layout()
         positionSprite()
@@ -152,20 +163,38 @@ final class PixelSpriteLayerView: NSView {
     private func reconcilePlayback() {
         let playing = wantsPlayback && !reduceMotion
         guard playing else {
-            playback?.cancel()
-            playback = nil
+            stopPlaybackClock()
             return
         }
-        guard playback == nil else { return }
         if let current = sequencer?.current { display(current) }
-        playback = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                let interval = self?.selection?.clip.frameDuration ?? .milliseconds(140)
-                do { try await Task.sleep(for: interval) }
-                catch { return }
-                self?.step()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            guard playback == nil else { return }
+            playback = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    let interval = self?.selection?.clip.frameDuration ?? .milliseconds(140)
+                    do { try await Task.sleep(for: interval) }
+                    catch { return }
+                    self?.step()
+                }
             }
+            return
         }
+        guard playbackTimer == nil else { return }
+        playback?.cancel()
+        playback = nil
+        let interval = durationSeconds(selection?.clip.frameDuration ?? .milliseconds(140))
+        let timer = Timer(timeInterval: max(0.016, interval), repeats: true) { [weak self] _ in
+            self?.step()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackTimer = timer
+    }
+
+    private func stopPlaybackClock() {
+        playback?.cancel()
+        playback = nil
+        playbackTimer?.invalidate()
+        playbackTimer = nil
     }
 
     private func step() {

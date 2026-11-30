@@ -36,7 +36,9 @@ struct AppContextRules {
         "com.valvesoftware.steam", "com.epicgames.launcher", "com.riotgames.leagueoflegends",
         "com.blizzard.worldofwarcraft", "com.mojang.minecraftlauncher",
     ]
-    var videoKeywords = ["bilibili", "哔哩哔哩", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
+    var videoKeywords = ["bilibili", "哔哩哔哩", "b23.tv", "youtube", "netflix", "爱奇艺", "腾讯视频", "优酷"]
+    /// 浏览器标题命中这些词时立刻判为看视频（频道规则）；其余视频站仍保留有声 / 闲置门槛，避免 TTS 期间仅靠 “YouTube” 标题误判。
+    private let immediateBrowserVideoKeywords = ["bilibili", "哔哩哔哩", "b23.tv"]
     var musicKeywords = ["spotify", "网易云", "apple music", "youtube music", "qq 音乐", "qq音乐", "kugou"]
     var workKeywords = [
         "github", "gitlab", "figma", "notion", "飞书", "feishu", "lark",
@@ -112,12 +114,40 @@ struct AppContextRules {
         func matches(_ text: String, keyword: String) -> Bool {
             !keyword.isEmpty && text.contains(keyword.lowercased())
         }
+        func immediateVideo(in text: String) -> Bool {
+            immediateBrowserVideoKeywords.contains { matches(text, keyword: $0) }
+        }
+        func gatedVideoSignal(in text: String, allowVideo: Bool) -> PetContextSignal? {
+            guard allowVideo, videoKeywords.contains(where: { matches(text, keyword: $0) }) else { return nil }
+            if immediateVideo(in: text) { return .watchingVideo }
+            return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
+        }
+        func titlePrefix(beforeShortestTail separators: [String]) -> String? {
+            var bestTail: String?
+            var bestSep: String?
+            for sep in separators {
+                let parts = normalized.components(separatedBy: sep)
+                guard parts.count > 1, let last = parts.last, last != normalized else { continue }
+                if bestTail == nil || last.count < bestTail!.count {
+                    bestTail = last
+                    bestSep = sep
+                }
+            }
+            guard let sep = bestSep, let tail = bestTail else { return nil }
+            let needle = sep + tail
+            guard let range = normalized.range(of: needle, options: .backwards) else { return nil }
+            let prefix = String(normalized[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            return prefix.isEmpty ? nil : prefix
+        }
+        func prefixSuggestsWork(_ prefix: String) -> Bool {
+            workKeywords.contains { matches(prefix, keyword: $0) }
+        }
         func classifyTail(_ text: String, allowVideo: Bool) -> (matched: Bool, signal: PetContextSignal?) {
             if musicKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .listeningToMusic) }
             if workKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .working) }
             if videoKeywords.contains(where: { matches(text, keyword: $0) }) {
                 guard allowVideo else { return (true, nil) }
-                return (true, (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil)
+                return (true, gatedVideoSignal(in: text, allowVideo: true))
             }
             return (false, nil)
         }
@@ -128,15 +158,18 @@ struct AppContextRules {
            tail != normalized {
             let tailResult = classifyTail(tail, allowVideo: allowVideo)
             if tailResult.matched {
+                if tailResult.signal == nil,
+                   let prefix = titlePrefix(beforeShortestTail: separators),
+                   prefixSuggestsWork(prefix) {
+                    return .working
+                }
                 return tailResult.signal
             }
         }
 
         if workKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .working }
         if musicKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .listeningToMusic }
-        if allowVideo, videoKeywords.contains(where: { matches(normalized, keyword: $0) }) {
-            return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
-        }
+        if let video = gatedVideoSignal(in: normalized, allowVideo: allowVideo) { return video }
         if allowVideo, audioActive() { return .watchingVideo }
         return nil
     }

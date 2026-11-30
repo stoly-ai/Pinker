@@ -290,12 +290,10 @@ final class SleepConsolidator: @unchecked Sendable {
         let additions = (plan.reviewAdditions ?? []).prefix(12).filter {
             !$0.sourceTurnIDs.isEmpty && $0.sourceTurnIDs.allSatisfy(sourceIDs.contains)
         }.map { ReviewCardDraft(topic: $0.topic, question: $0.question, answer: $0.answer, aliases: $0.aliases) }
-        let batchData = try JSONEncoder().encode(batch.map { [$0.turn.user.id, $0.contentHash] })
-        let batchID = SHA256.hash(data: batchData).map { String(format: "%02x", $0) }.joined()
         try await checkpoint(automaticCheck)
         let result = try await store.applyStructuredConsolidation(
             entries, baseline: baseline, reviewBaseline: reviewBaseline, additions: additions,
-            merges: Array((plan.reviewMerges ?? []).prefix(12)), at: last.turn.user.timestamp, batchID: batchID,
+            merges: Array((plan.reviewMerges ?? []).prefix(12)), at: last.turn.user.timestamp,
             expectedClearGeneration: generation
         )
         let written = result.about
@@ -308,7 +306,8 @@ final class SleepConsolidator: @unchecked Sendable {
         do {
             try await checkpoint(automaticCheck)
             try await store.finishConsolidation(processedIDs: batch.map { $0.turn.user.id },
-                                                watermark: watermark, expectedClearGeneration: generation)
+                                                watermark: watermark, expectedClearGeneration: generation,
+                                                structuredSnapshotID: result.pendingID)
         } catch MemoryStoreError.consolidationCleared {
             throw MemoryStoreError.consolidationCleared
         } catch is CancellationError where automaticCheck != nil {

@@ -501,7 +501,38 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertEqual(cards, [definition, comparison])
     }
 
+    func testHighConfidenceCannotMergeDifferentTopicsSharingBroadAlias() async throws {
+        let store = try makeStore()
+        let vector = try await store.insertReviewCard(
+            topic: "向量数据库", question: "什么是向量数据库？", answer: "按向量相似度检索",
+            at: date, expectedClearGeneration: nil, aliases: ["数据库"]
+        )
+        let relational = try await store.insertReviewCard(
+            topic: "关系数据库", question: "什么是关系数据库？", answer: "按关系表存储和查询",
+            at: date, expectedClearGeneration: nil, aliases: ["数据库"]
+        )
+        let first = try XCTUnwrap(vector)
+        let second = try XCTUnwrap(relational)
+        try await store.recordTurn(makeTurn(id: "database-topics", text: "学习向量数据库和关系数据库"))
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewMerges":[{"firstID":"\(first.id)","secondID":"\(second.id)","confidence":"high"}]}
+        """
+        let engine = makeEngine(store: store, mock: MockLLM { _ in Self.stream([body]) })
+        guard case .completed(let report) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertEqual(report.reviewCardsMerged, 0)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards, [first, second])
+    }
+
     func testUndoRestoresFirstSnapshotAfterRetryOfSameBatch() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: false)
+    }
+
+    func testUndoRestoresFirstSnapshotAfterRetryWithNewTurn() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: true)
+    }
+
+    private func assertUndoRestoresFirstSnapshot(appendTurn: Bool) async throws {
         let store = try makeStore()
         try await store.recordTurn(makeTurn(id: "retry-study", text: "学习 RAG 和智能体"))
         let first = MockLLM { _ in Self.stream([
@@ -518,9 +549,14 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertNil(beforeRetry)
 
         let reopened = try makeStore()
-        let second = MockLLM { _ in Self.stream([
-            #"{"upserts":[],"removeIDs":[],"reviewAdditions":[{"topic":"智能体","question":"能做什么？","answer":"调用工具","sourceTurnIDs":["retry-study"]}]}"#,
-        ]) }
+        let retryID = appendTurn ? "new-study" : "retry-study"
+        if appendTurn {
+            try await reopened.recordTurn(makeTurn(id: retryID, text: "继续学习智能体", at: date.addingTimeInterval(1)))
+        }
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewAdditions":[{"topic":"智能体","question":"能做什么？","answer":"调用工具","sourceTurnIDs":["\(retryID)"]}]}
+        """
+        let second = MockLLM { _ in Self.stream([body]) }
         guard case .completed(let retried) = try await makeEngine(store: reopened, mock: second).runNow() else {
             return XCTFail()
         }
@@ -528,7 +564,7 @@ final class StructuredMemoryEngineTests: XCTestCase {
         let cards = try await reopened.listReviewCards()
         XCTAssertEqual(cards.map(\.topic), ["RAG", "智能体"])
         let watermark = try await reopened.distillationWatermark()
-        XCTAssertEqual(watermark?.messageID, "retry-study")
+        XCTAssertEqual(watermark?.messageID, retryID)
         let undone = try await reopened.undoLastConsolidation()
         XCTAssertTrue(undone)
         let restored = try await reopened.listReviewCards()

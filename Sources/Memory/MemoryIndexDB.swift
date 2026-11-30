@@ -297,12 +297,13 @@ final class MemoryIndexDB: Sendable {
             try db.execute(sql: "DELETE FROM memory_proposals")
             try db.execute(sql: "DELETE FROM ai_change_log")
             try db.execute(
-                sql: "DELETE FROM meta WHERE key IN (?, ?, ?, ?)",
+                sql: "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)",
                 arguments: [
                     Self.distilledMessageKey,
                     Self.distilledHashKey,
                     Self.processedMessagesKey,
                     Self.pendingJobKey,
+                    Self.structuredSnapshotKey,
                 ]
             )
             let next = try Self.generation(db) + 1
@@ -409,8 +410,18 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    func committedStructuredConsolidationID() throws -> UUID? {
+        try queue.read { db in
+            try String.fetchOne(db, sql: "SELECT value FROM meta WHERE key = ?",
+                                arguments: [Self.structuredSnapshotKey]).flatMap(UUID.init(uuidString:))
+        }
+    }
+
     /// 已处理编号、水位和待执行计划在同一次写入里提交。清空代数变了就整笔取消。
-    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark, expectedClearGeneration: Int) throws {
+    func finishConsolidation(
+        processedIDs: [String], watermark: MemoryDistillationWatermark,
+        expectedClearGeneration: Int, structuredSnapshotID: UUID? = nil
+    ) throws {
         let fresh = processedIDs.filter { !$0.isEmpty }
         try queue.write { db in
             let current = try Self.generation(db)
@@ -433,6 +444,9 @@ final class MemoryIndexDB: Sendable {
             }
             try Self.setMeta(db, key: Self.distilledMessageKey, value: watermark.messageID)
             try Self.setMeta(db, key: Self.distilledHashKey, value: watermark.contentHash)
+            if let structuredSnapshotID {
+                try Self.setMeta(db, key: Self.structuredSnapshotKey, value: structuredSnapshotID.uuidString)
+            }
             try db.execute(sql: "DELETE FROM meta WHERE key = ?", arguments: [Self.pendingJobKey])
         }
     }
@@ -567,6 +581,7 @@ final class MemoryIndexDB: Sendable {
     }
 
     private static let distilledMessageKey = "last_distilled_message_id"
+    private static let structuredSnapshotKey = "committed_structured_snapshot"
     private static let distilledHashKey = "last_distilled_hash"
     private static let processedMessagesKey = "consolidation_processed_ids"
     private static let pendingJobKey = "consolidation_pending_plan"

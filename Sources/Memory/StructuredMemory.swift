@@ -92,7 +92,7 @@ private extension ReviewCard {
         let first = canonicalQuestion
         let second = other.canonicalQuestion
         guard first.text.count >= 3, first.text == second.text else { return false }
-        if !topicKeys.isDisjoint(with: other.topicKeys) { return true }
+        if normalized(topic) == normalized(other.topic) { return true }
         let firstAnswer = normalized(answer)
         // A matching definition and substantive answer support two names for the same concept.
         return first.text == "§的定义" && first.mentionsTopic && second.mentionsTopic &&
@@ -136,7 +136,7 @@ private struct AboutMemory: Codable {
     struct Snapshot: Codable {
         var before: [AboutMeEntry]
         var after: [AboutMeEntry]
-        var batchID: String? = nil
+        var pendingID: UUID? = nil
         var reviewsBefore: [ReviewCard]? = nil
         var reviewsAfter: [ReviewCard]? = nil
     }
@@ -416,8 +416,8 @@ extension MarkdownMemoryStore {
 
     func applyStructuredConsolidation(
         _ entries: [AboutMeEntry], baseline: [AboutMeEntry], reviewBaseline: [ReviewCard],
-        additions: [ReviewCardDraft], merges: [ReviewCardMerge], at date: Date, batchID: String, expectedClearGeneration: Int
-    ) async throws -> (about: Int, added: Int, merged: Int) {
+        additions: [ReviewCardDraft], merges: [ReviewCardMerge], at date: Date, expectedClearGeneration: Int
+    ) async throws -> (about: Int, added: Int, merged: Int, pendingID: UUID?) {
         try withStructuredMemory(generation: expectedClearGeneration) {
             let original = try aboutMemory()
             guard original.entries == baseline else { throw MemoryStoreError.versionConflict }
@@ -455,9 +455,15 @@ extension MarkdownMemoryStore {
                     added += 1
                 }
             }
-            guard about > 0 || added > 0 || merged > 0 else { return (0, 0, 0) }
+            // The index commits the snapshot ID and watermark together.
+            let committedID = try committedStructuredConsolidationID()
+            let previous = original.snapshot.flatMap { snapshot -> AboutMemory.Snapshot? in
+                guard let pendingID = snapshot.pendingID, pendingID != committedID else { return nil }
+                return snapshot
+            }
+            guard about > 0 || added > 0 || merged > 0 else { return (0, 0, 0, previous?.pendingID) }
             let reviewChanged = before != after
-            let previous = original.snapshot.flatMap { $0.batchID == batchID ? $0 : nil }
+            let pendingID = UUID()
             let aboutBefore = try previous.map { try restoring($0.before, after: $0.after, current: baseline) }
                 ?? baseline
             var reviewsBefore = previous?.reviewsBefore
@@ -470,11 +476,11 @@ extension MarkdownMemoryStore {
                 }
                 reviewsAfter = after
             }
-            value.snapshot = AboutMemory.Snapshot(before: aboutBefore, after: entries, batchID: batchID,
+            value.snapshot = AboutMemory.Snapshot(before: aboutBefore, after: entries, pendingID: pendingID,
                                                   reviewsBefore: reviewsBefore, reviewsAfter: reviewsAfter)
             value.entries = entries
             try saveConsolidation(value, original: original, reviews: reviewChanged ? after : nil)
-            return (about, added, merged)
+            return (about, added, merged, pendingID)
         }
     }
 

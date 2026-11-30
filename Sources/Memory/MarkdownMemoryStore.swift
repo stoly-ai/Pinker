@@ -375,11 +375,21 @@ final class MarkdownMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
     }
 
-    func finishConsolidation(processedIDs: [String], watermark: MemoryDistillationWatermark, expectedClearGeneration: Int) async throws {
+    func committedStructuredConsolidationID() throws -> UUID? {
+        try database.committedStructuredConsolidationID()
+    }
+
+    func finishConsolidation(
+        processedIDs: [String], watermark: MemoryDistillationWatermark,
+        expectedClearGeneration: Int, structuredSnapshotID: UUID? = nil
+    ) async throws {
         guard MemoryRanking.isUsable(now()) else { throw MemoryStoreError.invalidDate }
         try withLock {
             try requireClearGeneration(expectedClearGeneration)
-            try database.finishConsolidation(processedIDs: processedIDs, watermark: watermark, expectedClearGeneration: expectedClearGeneration)
+            try database.finishConsolidation(
+                processedIDs: processedIDs, watermark: watermark, expectedClearGeneration: expectedClearGeneration,
+                structuredSnapshotID: structuredSnapshotID
+            )
         }
     }
 

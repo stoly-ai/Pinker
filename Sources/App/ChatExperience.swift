@@ -89,6 +89,11 @@ final class ChatExperience {
         companion.onOpenChat = { [weak self] line in self?.openTextInput(preface: line) }
         companion.start()
         self.companion = companion
+        startIdleSleepScheduler()
+    }
+
+    deinit {
+        idleSleepTask?.cancel()
     }
 
     static func prompt(opening: String, typed: String) -> String {
@@ -134,12 +139,15 @@ final class ChatExperience {
               settings.sleepEnabled, !settings.consolidating else { return }
         settings.consolidating = true
         defer { settings.consolidating = false }
-        _ = try? await container.consolidateNow(
+        let result = try? await container.consolidateAutomatically(
             enabled: settings.sleepEnabled,
             localOnly: settings.localOllamaOnly,
             journal: settings.writeDailyJournal
         )
-        await memoryBook?.loadAll()
+        guard !Task.isCancelled, !systemPaused, !desktop.focusHidden, settings.sleepEnabled else { return }
+        if let result, case .completed = result {
+            await memoryBook?.loadAll()
+        }
     }
 
     private func silenceForStealth() {

@@ -390,4 +390,69 @@ final class CompanionDirectorTests: XCTestCase {
         XCTAssertTrue(undone)
         XCTAssertFalse(hud.chromeLabelsForTests.contains("已顺手记下：周五前交周报"))
     }
+
+    @MainActor
+    func testPreviewMeetingFullscreenAndLockDoNotConsumeTodoOrReviewQuota() throws {
+        let suite = "PixelPet.Tests.SchedulerGuard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let desktop = PetDesktopController(defaults: defaults)
+        desktop.start()
+        var isMeeting = false
+        var isFullscreen = false
+        let scheduler = CompanionScheduler(
+            desktop: desktop,
+            defaults: defaults,
+            idleSeconds: { 10 },
+            meeting: { isMeeting },
+            fullscreen: { isFullscreen },
+            pace: { .quiet }
+        )
+
+        var remindedTodos: [String] = []
+        var promptedReviews: [String] = []
+        scheduler.nextDueTodo = { _ in nil }
+        scheduler.onTodoReminded = { id, _ in remindedTodos.append(id) }
+        scheduler.nextDueReviewCard = { _ in (id: "r1", topic: "Actor") }
+        scheduler.onReviewPrompted = { id, _ in promptedReviews.append(id) }
+
+        // 1. 试动作预览期间不扣复习额度
+        desktop.previewPose("idle")
+        scheduler.evaluateTick(now: Date())
+        XCTAssertTrue(promptedReviews.isEmpty)
+        XCTAssertEqual(CompanionDirector(defaults: defaults).reviewCountToday(on: Date()), 0)
+
+        // 2. 开会 / 全屏 / 锁屏期间不扣额度也不标待办已提醒
+        let desktop2 = PetDesktopController(defaults: defaults)
+        desktop2.start()
+        let scheduler2 = CompanionScheduler(
+            desktop: desktop2,
+            defaults: defaults,
+            idleSeconds: { 10 },
+            meeting: { isMeeting },
+            fullscreen: { isFullscreen },
+            pace: { .quiet }
+        )
+        scheduler2.nextDueTodo = { _ in (id: "t1", title: "交周报") }
+        scheduler2.onTodoReminded = { id, _ in remindedTodos.append(id) }
+        isMeeting = true
+        scheduler2.evaluateTick(now: Date())
+        XCTAssertTrue(remindedTodos.isEmpty)
+
+        isMeeting = false
+        isFullscreen = true
+        scheduler2.evaluateTick(now: Date())
+        XCTAssertTrue(remindedTodos.isEmpty)
+
+        isFullscreen = false
+        desktop2.send(.systemPauseChanged(reason: .screenLock, isPaused: true))
+        scheduler2.evaluateTick(now: Date())
+        XCTAssertTrue(remindedTodos.isEmpty)
+
+        // 3. 恢复后正常触发
+        desktop2.send(.systemPauseChanged(reason: .screenLock, isPaused: false))
+        scheduler2.evaluateTick(now: Date())
+        XCTAssertEqual(remindedTodos, ["t1"])
+    }
 }

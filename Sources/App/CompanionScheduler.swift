@@ -107,8 +107,9 @@ final class CompanionScheduler {
         silenced = nowSilent
 
         if !nowSilent, let todo = nextDueTodo?(now) {
-            desktop.showCompanion(line: "提醒一下：\(todo.title)（点我可以说「做完了」）", pose: "idle")
-            onTodoReminded?(todo.id, now)
+            if desktop.showCompanion(line: "提醒一下：\(todo.title)（点我可以说「做完了」）", pose: "idle") {
+                onTodoReminded?(todo.id, now)
+            }
             return
         }
         if let scene = director.tick(sample, calendar: calendar) {
@@ -120,9 +121,10 @@ final class CompanionScheduler {
            sample.idleSeconds >= CompanionDirector.typingGrace,
            director.canShowReviewBubble(on: now, calendar: calendar),
            let card = nextDueReviewCard?(now) {
-            director.recordReviewBubbleShown(on: now, calendar: calendar)
-            desktop.showCompanion(line: "前两天聊过「\(card.topic)」，还记得大概是干嘛的吗？", pose: "idle")
-            onReviewPrompted?(card.id, now)
+            if desktop.showCompanion(line: "前两天聊过「\(card.topic)」，还记得大概是干嘛的吗？", pose: "idle") {
+                director.recordReviewBubbleShown(on: now, calendar: calendar)
+                onReviewPrompted?(card.id, now)
+            }
         }
     }
 }

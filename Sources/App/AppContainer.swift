@@ -84,6 +84,13 @@ final class AppContainer {
         return try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
     }
 
+    func consolidateAutomatically(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+        if consolidating { return .busy }
+        consolidating = true
+        defer { consolidating = false }
+        return try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runAutomatically()
+    }
+
     private func makeConsolidator(enabled: Bool, localOnly: Bool, journal: Bool) throws -> SleepConsolidator {
         let configuration = try settings.configuration()
         let policy = SleepConsolidationPolicy(

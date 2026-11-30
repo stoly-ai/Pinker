@@ -377,11 +377,12 @@ final class PetDesktopController {
         if started { synchronize(force: true) }
     }
 
-    func showCompanion(line: String, pose: String, seconds: TimeInterval = 6) {
-        guard previewingPoseId == nil else { return }
+    @discardableResult
+    func showCompanion(line: String, pose: String, seconds: TimeInterval = 6) -> Bool {
+        guard previewingPoseId == nil, !focusHidden else { return false }
         let resolved = resolvedPose(pose)
         heldPose = (resolved, Date().addingTimeInterval(seconds))
-        guard let overlay, let bounds = screenForDesktop()?.visibleFrame else { return }
+        guard let overlay, let bounds = screenForDesktop()?.visibleFrame else { return false }
         let panel = companionBubble ?? CompanionBubblePanel()
         companionBubble = panel
         panel.onActivate = { [weak self] text in self?.onCompanionLine?(text) }
@@ -390,6 +391,7 @@ final class PetDesktopController {
         if let state = renderedState, Self.acceptsPose(state) {
             render(state, after: state)
         }
+        return true
     }
 
     func dismissCompanion() { companionBubble?.orderOut(nil) }

@@ -38,12 +38,20 @@ final class ContextMonitor: NSObject {
     struct Foreground {
         let bundleID: String?
         let pid: pid_t
+        var bundleURL: URL? = nil
+    }
+
+    struct Snapshot: Equatable {
+        var signal: PetContextSignal?
+        var bundleID: String?
+        var bundleURL: URL?
     }
 
     struct Sources {
         var foreground: () -> Foreground? = {
             NSWorkspace.shared.frontmostApplication.map {
-                Foreground(bundleID: $0.bundleIdentifier, pid: $0.processIdentifier)
+                Foreground(bundleID: $0.bundleIdentifier, pid: $0.processIdentifier,
+                           bundleURL: $0.bundleURL)
             }
         }
         var isTrusted: () -> Bool = { AXIsProcessTrusted() }
@@ -72,7 +80,9 @@ final class ContextMonitor: NSObject {
     private var browserSampling: Task<Void, Never>?
     private var running = false
     private var lastSignal: PetContextSignal?
+    private var lastForeign: Foreground?
     private var audioSuppressed = false
+    private(set) var lastSnapshot = Snapshot()
 
     init(rules: AppContextRules = .init(), sources: Sources = .init(),
          onSignal: @escaping (PetContextSignal?) -> Void) {
@@ -115,14 +125,20 @@ final class ContextMonitor: NSObject {
 
     func refreshForeground() {
         guard running else { return }
-        let frontmost = sources.foreground()
-        guard let foreground = frontmost, rules.isSupportedBrowser(foreground.bundleID) else {
-            let signal = rules.appSignal(bundleID: frontmost?.bundleID) ?? backgroundMusicSignal()
-            deliver(signal)
+        let frontmost = resolvedForeground()
+        guard let foreground = frontmost else {
+            deliver(backgroundMusicSignal(), foreground: nil)
+            return
+        }
+        guard rules.isSupportedBrowser(foreground.bundleID) else {
+            let category = AppContextRules.category(from: foreground.bundleURL)
+            let signal = rules.appSignal(bundleID: foreground.bundleID, category: category)
+                ?? backgroundMusicSignal()
+            deliver(signal, foreground: foreground)
             return
         }
         guard sources.isTrusted() else {
-            deliver(backgroundMusicSignal())
+            deliver(backgroundMusicSignal(), foreground: foreground)
             return
         }
         sampleBrowser(foreground)
@@ -132,9 +148,25 @@ final class ContextMonitor: NSObject {
         Task { @MainActor [weak self] in self?.refreshForeground() }
     }
 
+    private func resolvedForeground() -> Foreground? {
+        guard let current = sources.foreground() else {
+            lastForeign = nil
+            return nil
+        }
+        if rules.isDesktopShell(current.bundleID) {
+            lastForeign = nil
+            return nil
+        }
+        if rules.isOwnApp(current.bundleID) {
+            return lastForeign
+        }
+        lastForeign = current
+        return current
+    }
+
     private func sampleBrowser(_ foreground: Foreground) {
         guard let title = sources.windowTitle(foreground.pid) else {
-            deliver(backgroundMusicSignal())
+            deliver(backgroundMusicSignal(), foreground: foreground)
             return
         }
         // Only the classified enum leaves this scope. The title is never retained by the monitor.
@@ -144,7 +176,7 @@ final class ContextMonitor: NSObject {
             audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID),
             isMeeting: sources.isMeeting()
         )
-        deliver(browserSignal ?? backgroundMusicSignal())
+        deliver(browserSignal ?? backgroundMusicSignal(), foreground: foreground)
     }
 
     private func backgroundMusicSignal() -> PetContextSignal? {
@@ -153,8 +185,10 @@ final class ContextMonitor: NSObject {
         return activeBundles.contains(where: { rules.music.contains($0.lowercased()) }) ? .listeningToMusic : nil
     }
 
-    private func deliver(_ signal: PetContextSignal?) {
-        guard lastSignal != signal else { return }
+    private func deliver(_ signal: PetContextSignal?, foreground: Foreground?) {
+        let snapshot = Snapshot(signal: signal, bundleID: foreground?.bundleID, bundleURL: foreground?.bundleURL)
+        guard lastSnapshot != snapshot else { return }
+        lastSnapshot = snapshot
         lastSignal = signal
         onSignal(signal)
     }

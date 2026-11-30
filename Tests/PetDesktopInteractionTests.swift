@@ -234,12 +234,65 @@ final class PetDesktopInteractionTests: XCTestCase {
 
     @MainActor
     func testBrowserAndDesktopActivityIgnoreStaleWorkSignal() {
-        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .browsing)
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .working)
         XCTAssertEqual(PetDesktopController.activity(signal: .watchingVideo, bundleID: "com.apple.Safari"), .video)
         XCTAssertEqual(PetDesktopController.activity(signal: nil, bundleID: "com.apple.Safari"), .browsing)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.electron.lark"), .working)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.finder"), .none)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: nil), .none)
+    }
+
+    @MainActor
+    func testCodingAppsAndBrowserWorkMapToReviewNotPhone() throws {
+        let noon = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 15))!
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+
+        for id in ["com.google.antigravity", "com.anysphere.sand", "com.electron.lark", "com.jetbrains.intellij"] {
+            XCTAssertEqual(PetDesktopController.activity(signal: nil, bundleID: id), .working, id)
+            XCTAssertEqual(
+                desktop.poseNameAfterForegroundForTests(bundleID: id, signal: nil, idleSeconds: 0, now: noon),
+                "review",
+                id
+            )
+        }
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .working)
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.Safari", signal: .working,
+                                                    idleSeconds: 0, now: noon),
+            "review"
+        )
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.Safari", signal: nil,
+                                                    idleSeconds: 0, now: noon),
+            "play_phone"
+        )
+    }
+
+    @MainActor
+    func testLateNightAwaySkipsIdleWalkTravel() throws {
+        let late = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 4, hour: 23, minute: 40))!
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: nil, signal: nil, idleSeconds: 300, now: late,
+                                                    idleBehavior: .walking(right: true)),
+            "waiting"
+        )
+        XCTAssertNil(PetDesktopController.travelIntent(
+            state: .idle(.walking(right: true)),
+            pose: PetPose.named("waiting"),
+            blocksTravel: false
+        ))
+        XCTAssertNotNil(PetDesktopController.travelIntent(
+            state: .idle(.walking(right: true)),
+            pose: PetPose(action: .walk, facingRight: true),
+            blocksTravel: false
+        ))
     }
 
     @MainActor

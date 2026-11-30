@@ -118,9 +118,15 @@ struct PetPoseDirector {
                            now: now, calendar: calendar)
         case .idle(.walking(let right)):
             if let scene = scenePose(activity) { return scene }
+            if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
+                return PetPose.named("waiting")
+            }
             return PetPose(action: .walk, facingRight: right)
         case .idle(.running(let right)):
             if let scene = scenePose(activity) { return scene }
+            if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
+                return PetPose.named("waiting")
+            }
             return PetPose.semantic(right ? "run_right" : "run_left")
         case .idle(.breathing), .idle(.daydreaming):
             return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar)
@@ -145,7 +151,11 @@ struct PetPoseDirector {
     private mutating func ambient(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
                          now: Date, calendar: Calendar) -> PetPose {
         if let scene = scenePose(activity) { return scene }
-        if Self.isLateNight(now, calendar: calendar) { return PetPose.named("waiting") }
+        if Self.isLateNight(now, calendar: calendar) {
+            if idleSeconds >= Self.awayAfter { return PetPose.named("waiting") }
+            if case .idle(.daydreaming) = state { return fidget() }
+            return PetPose.named("idle")
+        }
         if idleSeconds >= Self.awayAfter { return PetPose.named("play_game") }
         if idleSeconds >= Self.waitingAfter { return PetPose.named("waiting") }
         if idleSeconds >= Self.browsingAfter { return PetPose.named("play_phone") }

@@ -298,7 +298,7 @@ struct CompanionActivityCadence {
         case .timedMini(let interval):
             restPoseUntil = current.addingTimeInterval(interval)
         case .once:
-            restPoseUntil = nil
+            restPoseUntil = current.addingTimeInterval(CompanionRestTiming.onceFallbackSeconds)
         }
         return .restPoseChanged
     }
@@ -318,6 +318,8 @@ enum CompanionRestTiming {
     case hold(TimeInterval)
     case timedMini(TimeInterval)
     case once
+
+    static let onceFallbackSeconds: TimeInterval = 4
 
     static func isOncePose(_ name: String) -> Bool {
         name == "waving" || name == "jumping"

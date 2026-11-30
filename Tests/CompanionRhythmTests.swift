@@ -143,6 +143,69 @@ final class CompanionRhythmTests: XCTestCase {
         XCTAssertEqual(drag.stateName, "drag")
         let ai = director.pose(state: .ai(.speaking), idleSeconds: 0, activity: .video, now: Date(), ambientRestPose: "eat")
         XCTAssertEqual(ai.stateName, "waving")
+        let reaction = director.pose(state: .reaction(.happy), idleSeconds: 0, activity: .browsing, now: Date(),
+                                     ambientRestPose: "eat")
+        XCTAssertEqual(reaction.stateName, "jumping")
+        let thinking = director.pose(state: .ai(.thinking), idleSeconds: 0, activity: .gaming, now: Date(),
+                                     ambientRestPose: "eat")
+        XCTAssertEqual(thinking.stateName, "review")
+    }
+
+    func testBrowsingAndGamingRestBlocksWalkAndRun() {
+        var director = PetPoseDirector()
+        for activity: CompanionActivity in [.browsing, .gaming] {
+            let walk = director.pose(state: .idle(.walking(right: true)), idleSeconds: 0, activity: activity,
+                                     now: Date(), ambientRestPose: "eat")
+            XCTAssertEqual(walk.stateName, "eat", "rest pose must win over walk for \(activity)")
+            XCTAssertNotEqual(walk.action, .walk)
+            let run = director.pose(state: .idle(.running(right: false)), idleSeconds: 0, activity: activity,
+                                    now: Date(), ambientRestPose: "waiting")
+            XCTAssertEqual(run.stateName, "waiting", "rest pose must win over run for \(activity)")
+        }
+    }
+
+    func testOnceRestPoseFallsBackToIdleWithoutClipCallback() {
+        let clock = FixedDateClock(start: Date(timeIntervalSince1970: 6_000_000))
+        var cadence = CompanionActivityCadence(random: { 0.99 }, now: { clock.now })
+        cadence.adopt(contextActivity: .video)
+        clock.advance(by: CompanionActivityCadence.accompanyDuration)
+        XCTAssertEqual(cadence.tick(contextActivity: .video), .requestSceneOutro)
+        cadence.sceneOutroFinished(sceneName: "watch_tv")
+        XCTAssertEqual(cadence.forcedPoseName(at: clock.now), "waving")
+        clock.advance(by: CompanionRestTiming.onceFallbackSeconds)
+        XCTAssertEqual(cadence.tick(contextActivity: .video), .restPoseChanged)
+        XCTAssertEqual(cadence.forcedPoseName(at: clock.now), "idle")
+        let wait = cadence.nextWakeDelay(now: clock.now) ?? 0
+        XCTAssertGreaterThanOrEqual(wait, 25)
+        XCTAssertLessThanOrEqual(wait, 40)
+    }
+
+    @MainActor
+    func testSamePoseKeepsLoopWhenPlaybackLimitChanges() throws {
+        let pack = try PetPackLoader.bundled()
+        let view = PixelSpriteLayerView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        view.install(pack)
+        view.setReduceMotion(false)
+        let desktop = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: 0.12)
+        let companion = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: desktop)
+        XCTAssertTrue(view.hasTimedLoopDeadlineForTests)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: companion)
+        XCTAssertFalse(view.hasTimedLoopDeadlineForTests)
+        XCTAssertNil(view.playbackOptionsForTests.timedLoopSeconds)
+        let leftover = expectation(description: "leftover desktop timer must not finish companion loop")
+        leftover.isInverted = true
+        view.onClipFinished = { _ in leftover.fulfill() }
+        wait(for: [leftover], timeout: 0.3)
+        XCTAssertFalse(view.finishRequestedForTests)
+        view.onClipFinished = nil
+        view.play(.media, stateName: "play_phone", immediate: true, playback: desktop)
+        XCTAssertTrue(view.hasTimedLoopDeadlineForTests)
+        XCTAssertEqual(view.playbackOptionsForTests.timedLoopSeconds, 0.12)
+        let restored = expectation(description: "desktop timed loop requests finish")
+        restored.isInverted = true
+        wait(for: [restored], timeout: 0.3)
+        XCTAssertTrue(view.finishRequestedForTests)
     }
 
     func testRestTimingBuckets() {

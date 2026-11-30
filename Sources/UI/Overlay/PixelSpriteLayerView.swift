@@ -8,6 +8,7 @@ final class PixelSpriteLayerView: NSView {
     private var selection: (clip: PetClip, flipped: Bool)?
     private var sequencer: PetClipSequencer?
     private var poseKey: String?
+    private var poseIdentity: String?
     private var playingStateName: String?
     private var displayedFrame: Int?
     private var playback: Task<Void, Never>?
@@ -40,6 +41,7 @@ final class PixelSpriteLayerView: NSView {
         selection = nil
         sequencer = nil
         poseKey = nil
+        poseIdentity = nil
         playingStateName = nil
         consumedOutro = false
         loopDeadline?.cancel()
@@ -55,16 +57,28 @@ final class PixelSpriteLayerView: NSView {
         let next = pack.clip(action, facingRight: facingRight, reaction: reaction, stateName: stateName)
         let resolvedName = stateName ?? action.rawValue
         let options = override ?? PetClipPlaybackOptions.forState(resolvedName, companionSustain: false, restPeriod: false)
-        let key = "\(resolvedName)|\(next.flipped)|\(options.loopMode)"
+        let identity = "\(resolvedName)|\(next.flipped)"
+        let key = "\(identity)|\(options.loopMode)|\(options.timedLoopSeconds.map { String($0) } ?? "nil")"
         if poseKey == key { return }
+        let samePose = poseIdentity == identity
         poseKey = key
+        poseIdentity = identity
         playingStateName = resolvedName
+        let previousOptions = playbackOptions
         playbackOptions = options
+        loopDeadline?.cancel()
+        loopDeadline = nil
+        if samePose {
+            if previousOptions.loopMode != options.loopMode {
+                sequencer = PetClipSequencer(from: selection?.clip, to: next.clip, immediate: true, mode: options.loopMode)
+                selection = next
+            }
+            armTimedFinish(clip: next.clip, immediate: true)
+            return
+        }
         let previous = consumedOutro ? selection?.clip.withoutEnd : selection?.clip
         consumedOutro = false
         reportedFinish = false
-        loopDeadline?.cancel()
-        loopDeadline = nil
         sequencer = PetClipSequencer(from: previous, to: next.clip, immediate: immediate, mode: options.loopMode)
         selection = next
         playback?.cancel()
@@ -94,6 +108,10 @@ final class PixelSpriteLayerView: NSView {
         player.requestFinish()
         sequencer = player
     }
+
+    var hasTimedLoopDeadlineForTests: Bool { loopDeadline != nil }
+    var playbackOptionsForTests: PetClipPlaybackOptions { playbackOptions }
+    var finishRequestedForTests: Bool { sequencer?.isFinishRequested == true }
 
     var isAdvancingGait: Bool {
         sequencer?.looping == true && sequencer?.isFinished == false

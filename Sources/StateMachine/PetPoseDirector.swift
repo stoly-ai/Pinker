@@ -135,12 +135,14 @@ struct PetPoseDirector {
             return ambient(state: .idle(.breathing), idleSeconds: idleSeconds, activity: activity,
                            now: now, calendar: calendar, ambientRestPose: ambientRestPose)
         case .idle(.walking(let right)):
+            if let ambientRestPose { return PetPose.named(ambientRestPose) }
             if let scene = scenePose(activity) { return scene }
             if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
                 return PetPose.named("waiting")
             }
             return PetPose(action: .walk, facingRight: right)
         case .idle(.running(let right)):
+            if let ambientRestPose { return PetPose.named(ambientRestPose) }
             if let scene = scenePose(activity) { return scene }
             if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
                 return PetPose.named("waiting")

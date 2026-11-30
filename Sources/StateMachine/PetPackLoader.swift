@@ -176,6 +176,8 @@ struct PetClipSequencer: Equatable {
         return prefix.isEmpty ? loop.first : prefix[min(index, max(prefix.count - 1, 0))]
     }
 
+    var isFinishRequested: Bool { finishRequested }
+
     mutating func requestFinish() {
         finishRequested = true
         if looping, loop.isEmpty { enterSuffix() }

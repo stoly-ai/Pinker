@@ -73,6 +73,14 @@ final class PixelSpriteLayerView: NSView {
                 sequencer = PetClipSequencer(from: selection?.clip, to: next.clip, immediate: true, mode: options.loopMode)
                 selection = next
             }
+            if options.timedLoopSeconds == nil, var player = sequencer {
+                player.cancelFinishAndResumeLoop()
+                sequencer = player
+                consumedOutro = false
+                reportedFinish = false
+                if let frame = player.current { display(frame) }
+                reconcilePlayback()
+            }
             armTimedFinish(clip: next.clip, immediate: true)
             return
         }
@@ -112,6 +120,13 @@ final class PixelSpriteLayerView: NSView {
     var hasTimedLoopDeadlineForTests: Bool { loopDeadline != nil }
     var playbackOptionsForTests: PetClipPlaybackOptions { playbackOptions }
     var finishRequestedForTests: Bool { sequencer?.isFinishRequested == true }
+    var isLoopingForTests: Bool { sequencer?.looping == true }
+    var isFinishedForTests: Bool { sequencer?.isFinished == true }
+    var isFinishingForTests: Bool { sequencer?.isFinishing == true }
+    var playbackRunningForTests: Bool { playback != nil }
+    var currentFrameForTests: Int? { sequencer?.current }
+
+    func advanceForTests() { step() }
 
     var isAdvancingGait: Bool {
         sequencer?.looping == true && sequencer?.isFinished == false

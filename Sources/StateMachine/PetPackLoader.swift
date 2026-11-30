@@ -177,10 +177,21 @@ struct PetClipSequencer: Equatable {
     }
 
     var isFinishRequested: Bool { finishRequested }
+    var isFinishing: Bool { finishing }
 
     mutating func requestFinish() {
         finishRequested = true
         if looping, loop.isEmpty { enterSuffix() }
+    }
+
+    /// Drop a leftover timed-loop finish so the same pose can keep looping without replaying intro.
+    mutating func cancelFinishAndResumeLoop() {
+        finishRequested = false
+        guard finishing || isFinished else { return }
+        finishing = false
+        isFinished = false
+        looping = !loop.isEmpty
+        index = 0
     }
 
     mutating func advance() -> Int? {

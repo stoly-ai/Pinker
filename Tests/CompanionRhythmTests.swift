@@ -208,6 +208,123 @@ final class CompanionRhythmTests: XCTestCase {
         XCTAssertTrue(view.finishRequestedForTests)
     }
 
+    func testSequencerResumesLoopAfterFinishRequestWithoutPrefix() throws {
+        let pack = try PetPackLoader.bundled()
+        let phone = try XCTUnwrap(pack.stateClips["play_phone"])
+        let loopFrames = Set(phone.loop)
+        var seq = PetClipSequencer(from: nil, to: phone, immediate: true, mode: .untilTold)
+        XCTAssertTrue(seq.looping)
+        seq.requestFinish()
+        var steps = 0
+        while !seq.isFinishing, !seq.isFinished, steps < 80 {
+            _ = seq.advance()
+            steps += 1
+        }
+        XCTAssertTrue(seq.isFinishing || seq.isFinished)
+        seq.cancelFinishAndResumeLoop()
+        XCTAssertFalse(seq.isFinishRequested)
+        XCTAssertFalse(seq.isFinishing)
+        XCTAssertFalse(seq.isFinished)
+        XCTAssertTrue(seq.looping)
+        XCTAssertTrue(loopFrames.contains(try XCTUnwrap(seq.current)))
+        XCTAssertTrue(seq.prefix.isEmpty)
+        for _ in 0..<(phone.loop.count * 2) {
+            let frame = try XCTUnwrap(seq.advance())
+            XCTAssertTrue(loopFrames.contains(frame))
+            XCTAssertFalse(seq.isFinished)
+        }
+    }
+
+    func testSequencerResumesLoopAfterClipAlreadyFinished() throws {
+        let pack = try PetPackLoader.bundled()
+        let phone = try XCTUnwrap(pack.stateClips["play_phone"])
+        let loopFrames = Set(phone.loop)
+        var seq = PetClipSequencer(from: nil, to: phone, immediate: true, mode: .untilTold)
+        seq.requestFinish()
+        var steps = 0
+        while !seq.isFinished, steps < 200 {
+            _ = seq.advance()
+            steps += 1
+        }
+        XCTAssertTrue(seq.isFinished)
+        seq.cancelFinishAndResumeLoop()
+        XCTAssertTrue(seq.looping)
+        XCTAssertFalse(seq.isFinished)
+        XCTAssertTrue(loopFrames.contains(try XCTUnwrap(seq.current)))
+        for _ in 0..<(phone.loop.count * 2) {
+            let frame = try XCTUnwrap(seq.advance())
+            XCTAssertTrue(loopFrames.contains(frame))
+            XCTAssertFalse(seq.isFinished)
+        }
+    }
+
+    @MainActor
+    func testSamePoseCompanionClearsTriggeredFinishAndKeepsLooping() throws {
+        let pack = try PetPackLoader.bundled()
+        let phone = try XCTUnwrap(pack.stateClips["play_phone"])
+        let view = PixelSpriteLayerView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        view.install(pack)
+        view.setReduceMotion(false)
+        view.setPlaying(true)
+        let desktop = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: 8)
+        let companion = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: desktop)
+        view.finishLooping()
+        var steps = 0
+        while !view.isFinishingForTests, !view.isFinishedForTests, steps < 80 {
+            view.advanceForTests()
+            steps += 1
+        }
+        XCTAssertTrue(view.finishRequestedForTests || view.isFinishingForTests || view.isFinishedForTests)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: companion)
+        XCTAssertFalse(view.finishRequestedForTests)
+        XCTAssertFalse(view.isFinishedForTests)
+        XCTAssertFalse(view.isFinishingForTests)
+        XCTAssertTrue(view.isLoopingForTests)
+        XCTAssertTrue(view.playbackRunningForTests)
+        let loopFrames = Set(phone.loop)
+        for _ in 0..<(phone.loop.count * 2) {
+            view.advanceForTests()
+            XCTAssertFalse(view.isFinishedForTests)
+            XCTAssertTrue(view.isLoopingForTests)
+        }
+        XCTAssertTrue(loopFrames.contains(try XCTUnwrap(view.currentFrameForTests)))
+    }
+
+    @MainActor
+    func testSamePoseCompanionResumesLoopAfterClipFinished() throws {
+        let pack = try PetPackLoader.bundled()
+        let phone = try XCTUnwrap(pack.stateClips["play_phone"])
+        let view = PixelSpriteLayerView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        view.install(pack)
+        view.setReduceMotion(false)
+        view.setPlaying(true)
+        let desktop = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: 8)
+        let companion = PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: desktop)
+        view.finishLooping()
+        var steps = 0
+        while !view.isFinishedForTests, steps < 200 {
+            view.advanceForTests()
+            steps += 1
+        }
+        XCTAssertTrue(view.isFinishedForTests)
+        view.setPlaying(false)
+        XCTAssertFalse(view.playbackRunningForTests)
+        view.play(.media, stateName: "play_phone", immediate: true, playback: companion)
+        view.setPlaying(true)
+        XCTAssertFalse(view.isFinishedForTests)
+        XCTAssertTrue(view.isLoopingForTests)
+        XCTAssertTrue(view.playbackRunningForTests)
+        let loopFrames = Set(phone.loop)
+        XCTAssertTrue(loopFrames.contains(try XCTUnwrap(view.currentFrameForTests)))
+        for _ in 0..<(phone.loop.count * 2) {
+            view.advanceForTests()
+            XCTAssertFalse(view.isFinishedForTests)
+            XCTAssertTrue(view.isLoopingForTests)
+        }
+    }
+
     func testRestTimingBuckets() {
         XCTAssertTrue(CompanionRestTiming.isOncePose("waving"))
         XCTAssertTrue(CompanionRestTiming.isTimedMini("review"))

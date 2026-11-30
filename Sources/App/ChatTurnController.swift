@@ -7,7 +7,6 @@ final class ChatTurnController {
     var needsOnboarding: () -> Bool = { false }
     var onNeedsOnboarding: () -> Void = {}
     var onVisibleText: (String) -> Void = { _ in }
-    var onAudible: (Bool) -> Void = { _ in }
     var onFailure: () -> Void = {}
     var send: (PetStateEvent) -> Void = { _ in }
     var speakingHold: Duration = .seconds(2.5)

@@ -18,8 +18,6 @@ final class SettingsModel {
     var setLoginEnabled: (Bool) -> Void
     var importPack: () -> Void
     var useBuiltInPack: () -> Void
-    var summonEnabled: () -> Bool
-    var setSummonEnabled: (Bool) -> Void
     var runSleepNow: () async -> Void
     var loadDiagnostics: () async -> DiagnosticReport
     private let defaults: UserDefaults
@@ -31,11 +29,9 @@ final class SettingsModel {
          setLoginEnabled: @escaping (Bool) -> Void = { _ in },
          importPack: @escaping () -> Void = {},
          useBuiltInPack: @escaping () -> Void = {},
-         summonEnabled: @escaping () -> Bool = { true },
-         setSummonEnabled: @escaping (Bool) -> Void = { _ in },
          runSleepNow: @escaping () async -> Void = {},
          loadDiagnostics: @escaping () async -> DiagnosticReport = { DiagnosticReport.make(
-            accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil) }) {
+            accessibilityTrusted: false, baseURL: nil) }) {
         self.models = models
         self.defaults = defaults
         sleepEnabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
@@ -47,19 +43,19 @@ final class SettingsModel {
         self.setLoginEnabled = setLoginEnabled
         self.importPack = importPack
         self.useBuiltInPack = useBuiltInPack
-        self.summonEnabled = summonEnabled
-        self.setSummonEnabled = setSummonEnabled
         self.runSleepNow = runSleepNow
         self.loadDiagnostics = loadDiagnostics
         companionPace = CompanionPace(rawValue: defaults.string(forKey: ModelPreferenceKey.companionPace) ?? "") ?? .quiet
         diagnostics = DiagnosticReport.make(
-            accessibilityTrusted: false, hotkeys: "尚未检查", baseURL: nil)
+            accessibilityTrusted: false, baseURL: nil)
     }
 
     func setCompanionPace(_ pace: CompanionPace) {
         companionPace = pace
         defaults.set(pace.rawValue, forKey: ModelPreferenceKey.companionPace)
     }
+
+    var onSleepEnabledChanged: (Bool) -> Void = { _ in }
 
     func setSleepEnabled(_ enabled: Bool) {
         guard enabled != sleepEnabled else { return }
@@ -69,6 +65,7 @@ final class SettingsModel {
         }
         sleepEnabled = enabled
         defaults.set(enabled, forKey: ModelPreferenceKey.sleepEnabled)
+        onSleepEnabledChanged(enabled)
     }
 
     func acknowledgePrivacyAndEnable() {
@@ -99,8 +96,8 @@ struct SettingsToolsView: View {
 
     var body: some View {
         Form {
-            Section("宠物与开机") {
-                Text("当前角色 \(model.petName())")
+            Section {
+                LabeledContent("当前角色", value: model.petName())
                 Button("导入宠物包文件夹…", action: model.importPack)
                 Button("恢复默认角色（后藤一里）", action: model.useBuiltInPack)
                 Picker("主动冒泡", selection: Binding(get: { model.companionPace }, set: model.setCompanionPace)) {
@@ -108,10 +105,12 @@ struct SettingsToolsView: View {
                         Text(pace.title).tag(pace)
                     }
                 }
-                Toggle("双击桌面召唤", isOn: Binding(get: { model.summonEnabled() }, set: model.setSummonEnabled))
                 Toggle("开机自启", isOn: Binding(get: { model.loginEnabled() }, set: model.setLoginEnabled))
+            } header: {
+                Text("宠物与开机")
             }
-            Section("睡眠整理") {
+
+            Section {
                 Toggle("空闲时整理记忆", isOn: Binding(get: { model.sleepEnabled }, set: model.setSleepEnabled))
                 Toggle("仅用本地 Ollama 整理", isOn: $model.localOllamaOnly)
                     .onChange(of: model.localOllamaOnly) { _, _ in model.persistSleepOptions() }
@@ -119,15 +118,13 @@ struct SettingsToolsView: View {
                     .onChange(of: model.writeDailyJournal) { _, _ in model.persistSleepOptions() }
                 Button("现在整理") { Task { await model.runSleepNow() } }
                     .disabled(!model.sleepEnabled || model.consolidating)
+            } header: {
+                Text("睡眠整理")
+            } footer: {
                 Text(model.sleepHint.isEmpty ? "空闲且插电时才会自动整理。" : model.sleepHint)
-                    .font(.caption)
-            }
-            Section("快捷键") {
-                Text("文字聊天 ⌃⌥K。")
-                Text(model.diagnostics.hotkeys)
             }
         }
-        .padding(8)
+        .formStyle(.grouped)
         .alert("开启睡眠整理", isPresented: $model.showPrivacyNotice) {
             Button("知道了，开启") { model.acknowledgePrivacyAndEnable() }
             Button("先不开启", role: .cancel) {}
@@ -143,7 +140,7 @@ struct SettingsModelView: View {
 
     var body: some View {
         Form {
-            Section("模型") {
+            Section {
                 Picker("厂商", selection: $model.models.preset) {
                     ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
                         Text(preset.displayName).tag(preset)
@@ -152,19 +149,22 @@ struct SettingsModelView: View {
                 .onChange(of: model.models.preset) { _, preset in
                     model.models.apply(preset: preset)
                 }
-                TextField("Base URL", text: $model.models.baseURL)
-                TextField("Model", text: $model.models.modelName)
+                TextField("地址", text: $model.models.baseURL)
+                TextField("模型", text: $model.models.modelName)
                 SecureField("API Key", text: $model.models.keyField)
                 HStack {
-                    Button("自动探测本地 Ollama") { Task { await model.models.detectOllama() } }
+                    Button("探测本机 Ollama") { Task { await model.models.detectOllama() } }
                     Button("测试连接") { Task { await model.models.testConnection() } }
+                    Spacer()
                     Button("保存") { try? model.models.save() }
                 }
-                Text(model.models.status)
+            } header: {
+                Text("模型")
+            } footer: {
+                Text(model.models.status.isEmpty ? "密钥只保存在本机钥匙串。" : model.models.status)
             }
             Section("诊断") {
                 Text(accessibility.isTrusted ? "辅助功能权限：已授权（可读取浏览器窗口标题）" : "辅助功能权限：未授权（仅按应用判断）")
-                Text(model.diagnostics.hotkeys)
                 Text(model.diagnostics.network)
                 HStack {
                     if !accessibility.isTrusted {

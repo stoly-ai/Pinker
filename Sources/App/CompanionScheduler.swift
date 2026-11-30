@@ -10,6 +10,7 @@ final class CompanionScheduler {
     private var rotator = DialogueRotator()
     private var book = DialogueBook.fallback
     private var bookDirectory: URL?
+    private var bookStamp: Date?
     private var silenced = false
     private var task: Task<Void, Never>?
     private let idleSeconds: () -> TimeInterval
@@ -17,6 +18,10 @@ final class CompanionScheduler {
     private let fullscreen: () -> Bool
     private let pace: () -> CompanionPace
     var onOpenChat: ((String) -> Void)?
+    var nextDueTodo: ((Date) -> (id: String, title: String)?)?
+    var onTodoReminded: ((String, Date) -> Void)?
+    var nextDueReviewCard: ((Date) -> (id: String, topic: String)?)?
+    var onReviewPrompted: ((String, Date) -> Void)?
 
     init(desktop: PetDesktopController,
          defaults: UserDefaults = .standard,
@@ -42,8 +47,10 @@ final class CompanionScheduler {
         task?.cancel()
         task = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                self?.tick()
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.tick()
             }
         }
     }
@@ -57,12 +64,24 @@ final class CompanionScheduler {
             bookDirectory = directory
         }
         book = next
+        bookStamp = DialogueCatalog.dialoguesStamp(directory: directory)
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        task?.cancel()
+        task = nil
+    }
+
+    private func refreshBookIfNeeded() {
+        let directory = desktop.activePackDirectory
+        let stamp = DialogueCatalog.dialoguesStamp(directory: directory)
+        if directory?.path != bookDirectory?.path || stamp != bookStamp {
+            reloadBook()
+        }
+    }
 
     private func reactionLine(_ reaction: PetReaction) -> String? {
-        reloadBook()
+        refreshBookIfNeeded()
         switch reaction {
         case .wave, .surprised: return rotator.next(.click, from: book)
         case .happy: return rotator.next(.petting, from: book)
@@ -71,10 +90,14 @@ final class CompanionScheduler {
     }
 
     private func tick() {
-        reloadBook()
+        evaluateTick(now: Date(), calendar: .current)
+    }
+
+    func evaluateTick(now: Date, calendar: Calendar = .current) {
+        refreshBookIfNeeded()
         let flags = desktop.companionSampleFlags()
         let sample = CompanionSample(
-            now: Date(), idleSeconds: idleSeconds(), activity: flags.activity,
+            now: now, idleSeconds: idleSeconds(), activity: flags.activity,
             fullscreen: fullscreen(), hidden: flags.hidden, paused: flags.paused,
             meeting: meeting(), pace: pace()
         )
@@ -82,9 +105,27 @@ final class CompanionScheduler {
         let nowSilent = sample.pace == .off || sample.meeting || sample.fullscreen || sample.hidden || sample.paused
         if nowSilent, !silenced { desktop.dismissCompanion() }
         silenced = nowSilent
-        guard let scene = director.tick(sample) else { return }
-        let line = rotator.next(scene, from: book)
-        desktop.showCompanion(line: line, pose: scene.pose)
+
+        if !nowSilent, let todo = nextDueTodo?(now) {
+            if desktop.showCompanion(line: "提醒一下：\(todo.title)（点我可以说「做完了」）", pose: "idle") {
+                onTodoReminded?(todo.id, now)
+            }
+            return
+        }
+        if let scene = director.tick(sample, calendar: calendar) {
+            let line = rotator.next(scene, from: book)
+            desktop.showCompanion(line: line, pose: scene.pose)
+            return
+        }
+        if !nowSilent,
+           sample.idleSeconds >= CompanionDirector.typingGrace,
+           director.canShowReviewBubble(on: now, calendar: calendar),
+           let card = nextDueReviewCard?(now) {
+            if desktop.showCompanion(line: "前两天聊过「\(card.topic)」，还记得大概是干嘛的吗？", pose: "idle") {
+                director.recordReviewBubbleShown(on: now, calendar: calendar)
+                onReviewPrompted?(card.id, now)
+            }
+        }
     }
 }
 

@@ -3,13 +3,11 @@ import Foundation
 
 struct DiagnosticReport: Equatable {
     var accessibility: String
-    var hotkeys: String
     var network: String
 
-    static func make(accessibilityTrusted: Bool, hotkeys: String, baseURL: URL?) -> DiagnosticReport {
+    static func make(accessibilityTrusted: Bool, baseURL: URL?) -> DiagnosticReport {
         DiagnosticReport(
             accessibility: accessibilityTrusted ? "辅助功能已授权" : "辅助功能未授权",
-            hotkeys: hotkeys,
             network: networkLabel(baseURL)
         )
     }

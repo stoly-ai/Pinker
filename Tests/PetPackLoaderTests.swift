@@ -21,9 +21,106 @@ final class PetPackLoaderTests: XCTestCase {
         XCTAssertEqual(pack.clips[.drag]?.loop, pack.stateClips["drag"]?.loop)
         XCTAssertEqual(pack.anchor.y, 0.88, accuracy: 0.001)
         XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
-        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "play_phone").clip.loop.count, 24)
-        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "eat").clip.loop.count, 24)
-        XCTAssertEqual(pack.clip(.idle, facingRight: false, stateName: "failed").clip.loop.count, 24)
+        XCTAssertEqual(pack.stateClips["idle"]?.loop.count, 24)
+        XCTAssertTrue(pack.stateClips["idle"]?.start.isEmpty == true)
+        let expectedLoops: [String: (start: Int, loop: Int, end: Int)] = [
+            "walk_left": (9, 9, 6),
+            "run_right": (8, 9, 7),
+            "run_left": (8, 9, 7),
+            "drag": (5, 13, 6),
+            "watch_tv": (10, 9, 5),
+            "play_game": (7, 5, 12),
+            "play_guitar": (4, 17, 3),
+            "strumming_guitar": (2, 20, 2),
+            "strumming_guitar_2": (3, 19, 2),
+            "play_phone": (9, 9, 6),
+            "eat": (9, 9, 6),
+            "review": (4, 13, 7),
+            "waiting": (5, 11, 8),
+            "waving": (5, 9, 10),
+            "jumping": (2, 13, 9),
+            "failed": (11, 4, 9)
+        ]
+        for (name, parts) in expectedLoops {
+            let clip = try XCTUnwrap(pack.stateClips[name], name)
+            XCTAssertEqual(clip.start.count, parts.start, name)
+            XCTAssertEqual(clip.loop.count, parts.loop, name)
+            XCTAssertEqual(clip.end.count, parts.end, name)
+            XCTAssertEqual(clip.start.count + clip.loop.count + clip.end.count, 24, name)
+        }
+        let walk = try XCTUnwrap(pack.stateClips["walk_left"])
+        let drag = try XCTUnwrap(pack.stateClips["drag"])
+        XCTAssertEqual(PetClip.playbackPrefix(from: walk, to: drag, immediate: true), [])
+        XCTAssertEqual(PetClip.playbackPrefix(from: drag, to: walk, immediate: false), drag.end + walk.start)
+        XCTAssertEqual(PetClip.playbackPrefix(from: walk, to: walk, immediate: false), [])
+        let idle = try XCTUnwrap(pack.stateClips["idle"])
+        let tv = try XCTUnwrap(pack.stateClips["watch_tv"])
+        var hold = PetClipSequencer(from: idle, to: tv, immediate: false)
+        XCTAssertEqual(hold.current, tv.start.first)
+        var held: [Int] = []
+        for _ in 0..<(tv.start.count + tv.loop.count * 3) {
+            if let frame = hold.advance() { held.append(frame) }
+        }
+        XCTAssertEqual(Array(held.prefix(tv.start.count - 1)), Array(tv.start.dropFirst()))
+        let looping = Array(held.dropFirst(tv.start.count - 1))
+        XCTAssertGreaterThan(looping.count, tv.loop.count)
+        XCTAssertTrue(Set(looping).isSubset(of: Set(tv.loop)), "held frames must stay in the middle loop")
+        XCTAssertTrue(Set(looping).isDisjoint(with: Set(tv.end)), "outro must not play while the pose is held")
+        var leave = PetClipSequencer(from: tv, to: idle, immediate: false)
+        var transition: [Int] = []
+        if let first = leave.current { transition.append(first) }
+        for _ in 0..<tv.end.count {
+            if let frame = leave.advance() { transition.append(frame) }
+        }
+        XCTAssertEqual(Array(transition.prefix(tv.end.count)), tv.end)
+        XCTAssertEqual(PetClipPolicy.mode(for: "waiting"), .forever)
+        XCTAssertEqual(PetClipPolicy.mode(for: "waving"), .once)
+        XCTAssertEqual(PetClipPolicy.mode(for: "walk_left"), .untilTold)
+        XCTAssertEqual(PetClipPolicy.timedLoopSeconds(for: "watch_tv"), 8)
+        XCTAssertNil(PetClipPolicy.timedLoopSeconds(for: "waiting"))
+        let game = try XCTUnwrap(pack.stateClips["play_game"])
+        XCTAssertEqual(game.loop.count, 5)
+        XCTAssertEqual(game.end.count, 12, "cheer and sit-up stay out of the 8–12 loop")
+        let jump = try XCTUnwrap(pack.stateClips["jumping"])
+        let jumpFrames = jump.start + jump.loop + jump.end
+        XCTAssertEqual(jump.localFrameNumber(of: jumpFrames[6]), 7)
+        XCTAssertEqual(jump.localFrameNumber(of: jumpFrames[11]), 12)
+        XCTAssertEqual(BocchiLoopTable.hopFrames, [7, 8, 11, 12])
+        XCTAssertEqual(BocchiLoopTable.hopLift(spriteHeight: 256), 256.0 * 2 / 5, accuracy: 0.001)
+        XCTAssertEqual(BocchiLoopTable.travelBudget(running: false, screenWidth: 1440), 480)
+        XCTAssertEqual(BocchiLoopTable.travelBudget(running: true, screenWidth: 1440), 960)
+        var introWalk = PetClipSequencer(from: idle, to: walk, immediate: false, mode: .untilTold)
+        XCTAssertFalse(introWalk.looping)
+        for _ in 0..<walk.start.count { _ = introWalk.advance() }
+        XCTAssertTrue(introWalk.looping)
+        let wave = try XCTUnwrap(pack.stateClips["waving"])
+        var once = PetClipSequencer(from: idle, to: wave, immediate: false, mode: .once)
+        var oncePlayed: [Int] = []
+        if let first = once.current { oncePlayed.append(first) }
+        for _ in 0..<(wave.start.count + wave.loop.count + wave.end.count + 4) {
+            if let frame = once.advance() { oncePlayed.append(frame) }
+        }
+        XCTAssertTrue(once.isFinished)
+        XCTAssertEqual(Array(oncePlayed.prefix(wave.start.count)), wave.start)
+        XCTAssertEqual(Array(oncePlayed.dropFirst(wave.start.count).prefix(wave.loop.count)), wave.loop)
+        XCTAssertEqual(Array(oncePlayed.dropFirst(wave.start.count + wave.loop.count).prefix(wave.end.count)),
+                       wave.end)
+        XCTAssertEqual(Set(Array(oncePlayed.dropFirst(wave.start.count).prefix(wave.loop.count))),
+                       Set(wave.loop))
+        var walkSeq = PetClipSequencer(from: idle, to: walk, immediate: true, mode: .untilTold)
+        XCTAssertEqual(walkSeq.current, walk.loop.first)
+        XCTAssertFalse(walkSeq.isFinished)
+        for _ in 0..<walk.loop.count { _ = walkSeq.advance() }
+        XCTAssertFalse(walkSeq.isFinished)
+        walkSeq.requestFinish()
+        var closing: [Int] = []
+        if let first = walkSeq.current { closing.append(first) }
+        for _ in 0..<(walk.loop.count + walk.end.count) {
+            if let frame = walkSeq.advance() { closing.append(frame) }
+            if walkSeq.isFinished { break }
+        }
+        XCTAssertTrue(walkSeq.isFinished)
+        XCTAssertEqual(Array(closing.suffix(walk.end.count)), walk.end)
         let directory = try XCTUnwrap(PetPackLoader.bundledDirectory())
         let book = try XCTUnwrap(DialogueCatalog.load(from: directory))
         XCTAssertGreaterThanOrEqual(book.lines[.click]?.count ?? 0, 2)
@@ -234,6 +331,53 @@ final class PetPackLoaderTests: XCTestCase {
         }
     }
 
+    func testLoopRangeSplitsIntroGaitAndOutroAndRejectsABrokenRange() throws {
+        try inTemporaryDirectory { directory in
+            let idleDir = directory.appendingPathComponent("frames/idle", isDirectory: true)
+            let walkDir = directory.appendingPathComponent("frames/walk_left", isDirectory: true)
+            try FileManager.default.createDirectory(at: idleDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: walkDir, withIntermediateDirectories: true)
+            for number in 1...2 {
+                try png(width: 4, height: 4, at: idleDir.appendingPathComponent(String(format: "%02d.png", number)))
+            }
+            for number in 1...8 {
+                try png(width: 4, height: 4, at: walkDir.appendingPathComponent(String(format: "%02d.png", number)))
+            }
+            try json([
+                "schemaVersion": "1.0", "id": "gait-fox", "name": "Gait Fox",
+                "frameSize": [4, 4], "baselineRatio": 0.88,
+                "states": [
+                    "idle": ["dir": "frames/idle", "frames": 2, "fps": 8, "loop": true],
+                    "walk_left": [
+                        "dir": "frames/walk_left", "frames": 8, "fps": 8, "loop": true,
+                        "loopStart": 3, "loopEnd": 6
+                    ]
+                ]
+            ], at: directory.appendingPathComponent("pet.json"))
+            let pack = try PetPackLoader.load(directory: directory)
+            let walk = try XCTUnwrap(pack.stateClips["walk_left"])
+            XCTAssertEqual(walk.start.count, 2)
+            XCTAssertEqual(walk.loop.count, 4)
+            XCTAssertEqual(walk.end.count, 2)
+            XCTAssertEqual(walk.start + walk.loop + walk.end, Array(2..<10))
+
+            try json([
+                "schemaVersion": "1.0", "id": "gait-fox", "name": "Gait Fox",
+                "frameSize": [4, 4], "baselineRatio": 0.88,
+                "states": [
+                    "idle": ["dir": "frames/idle", "frames": 2, "fps": 8, "loop": true],
+                    "walk_left": [
+                        "dir": "frames/walk_left", "frames": 8, "fps": 8, "loop": true,
+                        "loopStart": 6, "loopEnd": 3
+                    ]
+                ]
+            ], at: directory.appendingPathComponent("pet.json"))
+            XCTAssertThrowsError(try PetPackLoader.load(directory: directory)) {
+                XCTAssertEqual($0 as? PetPackLoader.Error, .invalidFrames("walk_left"))
+            }
+        }
+    }
+
     func testDecodedBytesPerPixelChargesSixteenBitAsEightBytes() {
         XCTAssertEqual(PetPackLoader.decodedBytesPerPixel(depth: 8, bitsPerPixel: 32), 4)
         XCTAssertEqual(PetPackLoader.decodedBytesPerPixel(depth: 16, bitsPerPixel: 64), 8)
@@ -350,9 +494,9 @@ final class PetPackLoaderTests: XCTestCase {
     }
 
     func testBocchiGuitarPackLoadsEveryLooseStateWhenPresent() throws {
-        let directory = URL(fileURLWithPath: "/Users/fx/Desktop/bocchi-guitar-v2")
+        let directory = try XCTUnwrap(PetPackLoader.bundledDirectory())
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("pet.json").path) else {
-            throw XCTSkip("桌面上没有 bocchi-guitar-v2")
+            throw XCTSkip("内置包缺少 pet.json")
         }
         let pack = try PetPackLoader.load(directory: directory)
         XCTAssertEqual(pack.id, "bocchi-guitar-v2")
@@ -364,7 +508,8 @@ final class PetPackLoaderTests: XCTestCase {
         for name in ["idle", "walk_left", "run_left", "run_right", "waving", "eat", "play_phone",
                      "drag", "play_guitar", "play_game", "strumming_guitar", "strumming_guitar_2"] {
             let clip = try XCTUnwrap(pack.stateClips[name], name)
-            XCTAssertEqual(clip.loop.count, 24, name)
+            XCTAssertEqual(clip.start.count + clip.loop.count + clip.end.count, 24, name)
+            XCTAssertFalse(clip.loop.isEmpty, name)
             XCTAssertEqual(clip.frameDuration, .milliseconds(125), name)
         }
         XCTAssertTrue(pack.clip(.walk, facingRight: true).flipped)
@@ -377,7 +522,7 @@ final class PetPackLoaderTests: XCTestCase {
     }
 
     @MainActor
-    func testImportRemembersFolderAndInvalidReplacementRestoresBuiltInFox() throws {
+    func testImportRemembersFolderAndInvalidReplacementRestoresBuiltInBocchi() throws {
         try inTemporaryDirectory { directory in
             let domain = "PixelPet.Tests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
@@ -408,7 +553,7 @@ final class PetPackLoaderTests: XCTestCase {
         let desktop = PetDesktopController(defaults: defaults)
         desktop.start()
         let expected = PetWindowGeometry.windowSize(frameWidth: 256, frameHeight: 256, anchorY: 0.88)
-        XCTAssertEqual(expected, CGSize(width: 256, height: 256))
+        XCTAssertEqual(expected, CGSize(width: 256, height: 353))
         XCTAssertEqual(desktop.windowSize, expected)
         XCTAssertEqual(desktop.overlayPanel?.frame.size, expected)
     }

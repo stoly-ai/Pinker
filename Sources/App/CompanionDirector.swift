@@ -57,10 +57,37 @@ struct CompanionDirector {
     static let deferral: TimeInterval = 4
     static let activityDwell: TimeInterval = 20
     static let greetingKey = "PixelPet.companion.spokenSlots"
+    static let reviewQuotaKey = "PixelPet.companion.reviewQuota"
+    static let maxDailyReviews = 3
 
     init(defaults: UserDefaults = .standard) {
         store = defaults
         spokenSlots = Set(defaults.stringArray(forKey: Self.greetingKey) ?? [])
+    }
+
+    func reviewCountToday(on now: Date, calendar: Calendar = .current) -> Int {
+        let day = dayStamp(now, calendar: calendar)
+        guard let dict = store.dictionary(forKey: Self.reviewQuotaKey),
+              dict["date"] as? String == day,
+              let count = dict["count"] as? Int else {
+            return 0
+        }
+        return count
+    }
+
+    func canShowReviewBubble(on now: Date, calendar: Calendar = .current) -> Bool {
+        reviewCountToday(on: now, calendar: calendar) < Self.maxDailyReviews
+    }
+
+    func recordReviewBubbleShown(on now: Date, calendar: Calendar = .current) {
+        let day = dayStamp(now, calendar: calendar)
+        let next = reviewCountToday(on: now, calendar: calendar) + 1
+        store.set(["date": day, "count": next], forKey: Self.reviewQuotaKey)
+    }
+
+    private func dayStamp(_ date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
     mutating func tick(_ sample: CompanionSample, calendar: Calendar = .current) -> DialogueScene? {

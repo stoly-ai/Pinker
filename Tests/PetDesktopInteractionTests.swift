@@ -11,6 +11,11 @@ final class PetDesktopInteractionTests: XCTestCase {
         XCTAssertNil(tap.move(to: CGPoint(x: 42, y: 71), at: 1.1))
         XCTAssertEqual(tap.end(at: start, time: 1.12), .tap)
 
+        var hold = PetPointerGesture(start: start, at: 1, head: head)
+        XCTAssertNil(hold.poll(at: start, time: 1.2))
+        XCTAssertEqual(hold.poll(at: start, time: 1.28), .pet)
+        XCTAssertNil(hold.end(at: start, time: 1.4))
+
         var pet = PetPointerGesture(start: start, at: 1, head: head)
         XCTAssertNil(pet.move(to: CGPoint(x: 48, y: 72), at: 1.06))
         XCTAssertNil(pet.move(to: CGPoint(x: 40, y: 72), at: 1.12))
@@ -29,7 +34,7 @@ final class PetDesktopInteractionTests: XCTestCase {
     func testNonactivatingPanelRoutesFirstDragAndClick() throws {
         let panel = PetOverlayPanel()
         let view = try XCTUnwrap(panel.contentView)
-        let local = CGPoint(x: 40, y: 34)
+        let local = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         let target = try XCTUnwrap(view.hitTest(local))
         XCTAssertTrue(target.acceptsFirstMouse(for: nil))
         XCTAssertFalse(panel.canBecomeKey)
@@ -61,45 +66,37 @@ final class PetDesktopInteractionTests: XCTestCase {
         XCTAssertEqual(events, [.tapped])
     }
 
-    func testLargeFramesStayAtNativePixelsWhileTheFoxWindowStaysCompact() {
+    func testLargeFramesStayAtNativePixelsWhileTheCompactWindowStays128() {
         XCTAssertEqual(PetWindowGeometry.spriteSize(frameWidth: 32, frameHeight: 32), CGSize(width: 96, height: 96))
         XCTAssertEqual(PetWindowGeometry.windowSize(frameWidth: 32, frameHeight: 32, anchorY: 0.875),
                        CGSize(width: 128, height: 128))
         XCTAssertEqual(PetWindowGeometry.spriteSize(frameWidth: 256, frameHeight: 256), CGSize(width: 256, height: 256))
         XCTAssertEqual(PetWindowGeometry.windowSize(frameWidth: 256, frameHeight: 256, anchorY: 0.88),
-                       CGSize(width: 256, height: 256))
-        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let peek = PetWindowGeometry.dock(.right, peeking: true, y: 40, in: screen,
-                                          window: CGSize(width: 256, height: 256))
-        XCTAssertEqual(peek.width, 124)
-        XCTAssertEqual(peek.height, 256)
-        XCTAssertEqual(peek.maxX, screen.maxX)
+                       CGSize(width: 256, height: 353))
+        XCTAssertEqual(PetWindowGeometry.bubbleGap, 16)
+        let head = PetWindowGeometry.spriteHeadHeight(frameWidth: 256, frameHeight: 256, anchorY: 0.88)
+        XCTAssertEqual(head, 17 + 256 * 0.88 - 31, accuracy: 0.01)
+        let window = CGRect(origin: .zero, size: CGSize(width: 256, height: 353))
+        let hitbox = PetWindowGeometry.spriteHeadHitbox(in: window, frameWidth: 256, frameHeight: 256, anchorY: 0.88)
+        XCTAssertTrue(hitbox.contains(CGPoint(x: 128, y: head - 20)))
+        XCTAssertFalse(hitbox.contains(CGPoint(x: 128, y: 340)))
+        let pet = CGRect(x: 100, y: 80, width: 256, height: 353)
+        let origin = PetWindowGeometry.bubbleOrigin(
+            size: CGSize(width: 180, height: 40), pet: pet, headHeight: head,
+            in: CGRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertEqual(origin.y, pet.minY + head + 16, accuracy: 0.01)
+        XCTAssertEqual(origin.x, pet.midX - 90, accuracy: 0.01)
     }
 
-    func testDockAndWalkUseVisibleFrameIncludingNegativeDisplayCoordinates() {
+    func testOriginClampsToVisibleFrameIncludingNegativeDisplayCoordinates() {
         let screen = CGRect(x: -1600, y: 52, width: 1600, height: 800)
         let aboveRight = CGPoint(x: 40, y: 950)
         let farLeftLow = CGPoint(x: -1700, y: 0)
         XCTAssertEqual(PetWindowGeometry.origin(aboveRight, in: screen), CGPoint(x: -128, y: 724))
         XCTAssertEqual(PetWindowGeometry.origin(farLeftLow, in: screen), CGPoint(x: -1600, y: 52))
-        XCTAssertEqual(PetWindowGeometry.edge(for: farLeftLow, pointer: CGPoint(x: -1599, y: 300),
-                                              in: screen), .left)
-        XCTAssertEqual(PetWindowGeometry.edge(for: aboveRight, pointer: CGPoint(x: -1, y: 300),
-                                              in: screen), .right)
-        XCTAssertNil(PetWindowGeometry.edge(for: CGPoint(x: -820, y: 200), pointer: .zero, in: screen))
-
-        for edge in [PetScreenEdge.left, .right] {
-            let hidden = PetWindowGeometry.dock(edge, peeking: false, y: 999, in: screen)
-            let peek = PetWindowGeometry.dock(edge, peeking: true, y: 0, in: screen)
-            XCTAssertEqual(hidden.width, 14)
-            XCTAssertEqual(peek.width, 62)
-            XCTAssertTrue(screen.insetBy(dx: 0, dy: 56).contains(hidden))
-            XCTAssertTrue(screen.insetBy(dx: 0, dy: 56).contains(peek))
-            let origin = PetWindowGeometry.returnOrigin(from: hidden, edge: edge, in: screen)
-            XCTAssertTrue(screen.contains(CGRect(origin: origin, size: PetWindowGeometry.desktopSize)))
-            if edge == .left { XCTAssertEqual(hidden.minX, screen.minX) }
-            else { XCTAssertEqual(hidden.maxX, screen.maxX) }
-        }
+        let origin = PetWindowGeometry.origin(CGPoint(x: -820, y: 200), in: screen)
+        XCTAssertTrue(screen.contains(CGRect(origin: origin, size: PetWindowGeometry.desktopSize)))
     }
 
     @MainActor
@@ -148,95 +145,77 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testDesktopSummonDefaultsOnAndPersistsTheSwitch() throws {
-        let domain = "PixelPet.Tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
-        defer { defaults.removePersistentDomain(forName: domain) }
-        let model = PetDesktopController(defaults: defaults)
-        XCTAssertTrue(model.desktopSummonEnabled)
-        XCTAssertTrue(PetDesktopPreferences.isDesktopSummonEnabled(in: defaults))
-        model.setDesktopSummonEnabled(false)
-        XCTAssertFalse(PetDesktopPreferences.isDesktopSummonEnabled(in: defaults))
-        XCTAssertFalse(PetDesktopController(defaults: defaults).desktopSummonEnabled)
-        let live = PetDesktopController(defaults: defaults)
-        live.start()
-        XCTAssertFalse(live.isSummonListening)
-        live.setDesktopSummonEnabled(true)
-        XCTAssertTrue(live.isSummonListening)
-        live.setFocusHidden(true)
-        XCTAssertFalse(live.isSummonListening)
-        live.setFocusHidden(false)
-        XCTAssertTrue(live.isSummonListening)
-        live.setDesktopSummonEnabled(false)
-        XCTAssertFalse(live.isSummonListening)
-    }
-
-    @MainActor
-    func testDisplayChangeCancelsSummonWhileAmbientRefreshDoesNot() throws {
-        let domain = "PixelPet.Tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
-        defer { defaults.removePersistentDomain(forName: domain) }
-        let desktop = PetDesktopController(defaults: defaults)
-        desktop.start()
-        let origin = try XCTUnwrap(desktop.overlayPanel?.frame.origin)
-        desktop.summon(to: CGPoint(x: origin.x + 240, y: origin.y))
-        XCTAssertTrue(desktop.isSummoning)
-        desktop.noteAmbient(idleSeconds: 4, activity: .none)
-        XCTAssertTrue(desktop.isSummoning)
+    func testDisplayChangeCancelsIdleTravel() throws {
+        let desktop = try liveDesktop()
+        defer { desktop.setFocusHidden(true) }
+        desktop.setReduceMotionForTests(false)
+        desktop.beginIdleTravelForTests(right: true, running: true)
+        XCTAssertTrue(desktop.isTravelingForTests)
         desktop.send(.displaysChanged)
-        XCTAssertFalse(desktop.isSummoning)
+        XCTAssertFalse(desktop.isTravelingForTests)
     }
 
     @MainActor
-    func testConsecutiveSummonsRetargetsInFlightTravel() async throws {
+    func testChattingCancelsIdleWalkAndKeepsThePetStationary() async throws {
         let desktop = try liveDesktop()
         defer { desktop.setFocusHidden(true) }
         desktop.setReduceMotionForTests(false)
         let overlay = try XCTUnwrap(desktop.overlayPanel)
         let start = overlay.frame.origin
-        let size = overlay.frame.size
-        let bounds = try XCTUnwrap((overlay.screen ?? NSScreen.main)?.visibleFrame)
-        let first = click(forOrigin: CGPoint(x: start.x - 220, y: start.y), window: size)
-        let second = click(forOrigin: CGPoint(x: start.x - 100, y: start.y), window: size)
-        let firstStop = PetWindowGeometry.origin(
-            CGPoint(x: first.x - size.width / 2, y: first.y - 12), for: size, in: bounds)
-        let secondStop = PetWindowGeometry.origin(
-            CGPoint(x: second.x - size.width / 2, y: second.y - 12), for: size, in: bounds)
-        XCTAssertNotEqual(firstStop.x, secondStop.x, accuracy: 1)
-
-        desktop.summon(to: first)
-        desktop.summon(to: second)
-        XCTAssertTrue(desktop.isSummoning)
-        desktop.noteAmbient(idleSeconds: 4, activity: .none)
-        XCTAssertTrue(desktop.isSummoning)
-        try await waitUntil(originOf: desktop, equals: secondStop)
-        XCTAssertEqual(overlay.frame.origin.x, secondStop.x, accuracy: 1)
-        XCTAssertNotEqual(overlay.frame.origin.x, firstStop.x, accuracy: 1)
-        XCTAssertEqual(desktop.heldPoseNameForTests, "waving")
-        XCTAssertEqual(desktop.summonWaveCountForTests, 1)
+        desktop.beginIdleTravelForTests(right: true, running: true)
+        try await waitUntil(originOf: desktop) { $0.x > start.x + 8 }
+        desktop.setChatting(true)
+        XCTAssertTrue(desktop.isChattingForTests)
+        XCTAssertFalse(desktop.isTravelingForTests)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "waiting")
+        let paused = overlay.frame.origin
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(overlay.frame.origin.x, paused.x, accuracy: 1)
+        XCTAssertEqual(overlay.frame.origin.y, paused.y, accuracy: 1)
+        desktop.beginIdleTravelForTests(right: true, running: true)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(desktop.isTravelingForTests)
+        XCTAssertEqual(overlay.frame.origin.x, paused.x, accuracy: 1)
+        desktop.setChatting(false)
+        XCTAssertFalse(desktop.isChattingForTests)
     }
 
     @MainActor
-    func testSummonInterruptsIdleWalkAndRunsToTheClick() async throws {
+    func testPosePreviewLocksNamedClipAndWalkStartsTravel() throws {
         let desktop = try liveDesktop()
         defer { desktop.setFocusHidden(true) }
         desktop.setReduceMotionForTests(false)
-        let overlay = try XCTUnwrap(desktop.overlayPanel)
-        let start = overlay.frame.origin
-        let size = overlay.frame.size
-        let bounds = try XCTUnwrap((overlay.screen ?? NSScreen.main)?.visibleFrame)
-        desktop.beginIdleTravelForTests(right: false, running: true)
-        try await waitUntil(originOf: desktop) { $0.x < start.x - 16 }
-        let click = click(forOrigin: start, window: size)
-        let stop = PetWindowGeometry.origin(
-            CGPoint(x: click.x - size.width / 2, y: click.y - 12), for: size, in: bounds)
-        desktop.summon(to: click)
-        XCTAssertTrue(desktop.isSummoning)
-        try await waitUntil(originOf: desktop, equals: stop)
-        XCTAssertEqual(overlay.frame.origin.x, stop.x, accuracy: 1)
-        XCTAssertGreaterThan(overlay.frame.origin.x, start.x - 16)
-        XCTAssertEqual(desktop.heldPoseNameForTests, "waving")
-        XCTAssertEqual(desktop.summonWaveCountForTests, 1)
+        XCTAssertTrue(desktop.previewablePoses.contains(where: { $0.id == "watch_tv" && $0.title == "看电视" }))
+        XCTAssertTrue(desktop.previewablePoses.contains(where: { $0.id == "walk_left" && $0.title == "向左走" }))
+        desktop.previewPose("watch_tv")
+        XCTAssertEqual(desktop.previewingPoseId, "watch_tv")
+        XCTAssertEqual(desktop.heldPoseNameForTests, "watch_tv")
+        XCTAssertFalse(desktop.isTravelingForTests)
+        desktop.previewPose("walk_left")
+        XCTAssertEqual(desktop.previewingPoseId, "walk_left")
+        XCTAssertTrue(desktop.isTravelingForTests)
+        let walkBudget = try XCTUnwrap(desktop.gaitBudgetForTests)
+        XCTAssertTrue(
+            NSScreen.screens.contains {
+                abs(BocchiLoopTable.travelBudget(running: false, screenWidth: $0.visibleFrame.width) - walkBudget) < 0.5
+            },
+            "walk budget should be one third of the visible screen width"
+        )
+        desktop.previewPose("run_left")
+        let runBudget = try XCTUnwrap(desktop.gaitBudgetForTests)
+        XCTAssertTrue(
+            NSScreen.screens.contains {
+                abs(BocchiLoopTable.travelBudget(running: true, screenWidth: $0.visibleFrame.width) - runBudget) < 0.5
+            },
+            "run budget should be two thirds of the visible screen width"
+        )
+        desktop.previewPose("watch_tv")
+        XCTAssertEqual(desktop.previewingPoseId, "watch_tv")
+        XCTAssertFalse(desktop.isTravelingForTests)
+        desktop.stopPosePreview()
+        XCTAssertNil(desktop.previewingPoseId)
+        XCTAssertNil(desktop.heldPoseNameForTests)
+        XCTAssertFalse(desktop.isTravelingForTests)
     }
 
     @MainActor
@@ -254,25 +233,93 @@ final class PetDesktopInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserAndDesktopActivityIgnoreStaleWorkSignal() {
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .browsing)
+        XCTAssertEqual(PetDesktopController.activity(signal: .watchingVideo, bundleID: "com.apple.Safari"), .video)
+        XCTAssertEqual(PetDesktopController.activity(signal: nil, bundleID: "com.apple.Safari"), .browsing)
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.electron.lark"), .working)
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.finder"), .none)
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: nil), .none)
+    }
+
+    @MainActor
+    func testBrowserToFinderDropsPhoneEvenWithStaleIdleSeconds() throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+        let noon = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 15))!
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.Safari", signal: nil,
+                                                    idleSeconds: 90, now: noon,
+                                                    idleBehavior: .walking(right: true)),
+            "play_phone"
+        )
+        XCTAssertEqual(desktop.lastActivityForTests, .browsing)
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.finder", signal: nil,
+                                                    idleSeconds: 90, now: noon,
+                                                    idleBehavior: .walking(right: true)),
+            "idle"
+        )
+        XCTAssertEqual(desktop.lastActivityForTests, .none)
+        if case .idle(.breathing) = desktop.arbiterStateForTests {} else {
+            XCTFail("Finder should reset walking to breathing, got \(desktop.arbiterStateForTests)")
+        }
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: nil, signal: nil,
+                                                    idleSeconds: 90, now: noon),
+            "idle"
+        )
+    }
+
+    @MainActor
+    func testDaydreamOnlyLocksFiniteClipsAndClearsOnDrag() throws {
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+
+        desktop.lockFidgetForTests(name: "waiting")
+        XCTAssertFalse(desktop.holdingFidgetForTests)
+        XCTAssertNil(desktop.heldPoseNameForTests)
+
+        desktop.lockFidgetForTests(name: "eat")
+        XCTAssertTrue(desktop.holdingFidgetForTests)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "eat")
+        XCTAssertTrue(desktop.heldPoseIsDistantForTests)
+
+        desktop.send(.dragBegan)
+        XCTAssertFalse(desktop.holdingFidgetForTests)
+        XCTAssertNil(desktop.heldPoseNameForTests)
+
+        desktop.setReduceMotionForTests(true)
+        desktop.lockFidgetForTests(name: "play_phone")
+        XCTAssertTrue(desktop.holdingFidgetForTests)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "play_phone")
+        XCTAssertFalse(desktop.heldPoseIsDistantForTests)
+        desktop.send(.dragBegan)
+        desktop.setReduceMotionForTests(false)
+
+        desktop.lockFidgetForTests(name: "play_phone")
+        XCTAssertTrue(desktop.holdingFidgetForTests)
+        XCTAssertTrue(desktop.heldPoseIsDistantForTests)
+        desktop.setReduceMotionForTests(true)
+        XCTAssertTrue(desktop.holdingFidgetForTests)
+        XCTAssertEqual(desktop.heldPoseNameForTests, "play_phone")
+        XCTAssertFalse(desktop.heldPoseIsDistantForTests)
+        desktop.expireFidgetHoldForTests()
+        XCTAssertFalse(desktop.holdingFidgetForTests)
+        XCTAssertNil(desktop.heldPoseNameForTests)
+    }
+
+    @MainActor
     private func liveDesktop() throws -> PetDesktopController {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         let desktop = PetDesktopController(defaults: defaults)
         desktop.start()
-        desktop.setDesktopSummonEnabled(false)
         return desktop
-    }
-
-    private func click(forOrigin origin: CGPoint, window: CGSize) -> CGPoint {
-        CGPoint(x: origin.x + window.width / 2, y: origin.y + 12)
-    }
-
-    @MainActor
-    private func waitUntil(originOf desktop: PetDesktopController, equals expected: CGPoint,
-                           file: StaticString = #filePath, line: UInt = #line) async throws {
-        try await waitUntil(originOf: desktop, file: file, line: line) {
-            abs($0.x - expected.x) < 1 && abs($0.y - expected.y) < 1
-        }
     }
 
     @MainActor
@@ -286,5 +333,24 @@ final class PetDesktopInteractionTests: XCTestCase {
         }
         XCTFail("pet origin \(String(describing: desktop.overlayPanel?.frame.origin)) did not match in time",
                 file: file, line: line)
+    }
+
+    @MainActor
+    func testTransparentPaddingPassesThroughHitTest() {
+        let panel = PetOverlayPanel()
+        panel.play(.idle, immediate: true)
+        guard let view = panel.contentView else {
+            return XCTFail("missing contentView")
+        }
+        // Top corners of the 256x256 frame are transparent padding around Bocchi
+        XCTAssertNil(view.hitTest(NSPoint(x: 4, y: view.bounds.height - 4)))
+        XCTAssertNil(view.hitTest(NSPoint(x: view.bounds.width - 4, y: view.bounds.height - 4)))
+        // Center body area should hit the character
+        XCTAssertNotNil(view.hitTest(NSPoint(x: view.bounds.midX, y: view.bounds.midY)))
+
+        // Flipped facingRight should still pass through corners and hit body
+        panel.play(.walk, facingRight: true, immediate: true)
+        XCTAssertNil(view.hitTest(NSPoint(x: 4, y: view.bounds.height - 4)))
+        XCTAssertNotNil(view.hitTest(NSPoint(x: view.bounds.midX, y: view.bounds.midY)))
     }
 }

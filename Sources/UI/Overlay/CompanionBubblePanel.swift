@@ -3,6 +3,8 @@ import AppKit
 /// A short line above the pet. It never takes keyboard focus, fades after a few seconds, and pauses while hovered.
 final class CompanionBubblePanel: NSPanel {
     var onActivate: ((String) -> Void)?
+    private let chrome: NSView
+    private let hover = HoverView(frame: .zero)
     private let label = NSTextField(wrappingLabelWithString: "")
     private var text = ""
     private var hideAt: Date?
@@ -13,23 +15,21 @@ final class CompanionBubblePanel: NSPanel {
     private var timer: Timer?
 
     init() {
+        chrome = PetGlassChrome.make(cornerRadius: 18)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 240, height: 48),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .statusBar
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        hasShadow = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let view = HoverView(frame: NSRect(x: 0, y: 0, width: 240, height: 48))
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
-        view.layer?.cornerRadius = 12
-        view.onHover = { [weak self] inside in self?.setHovering(inside) }
-        view.onClick = { [weak self] in self?.activate() }
-        contentView = view
+        contentView = chrome
+        PetGlassChrome.embed(hover, in: chrome)
+        hover.onHover = { [weak self] inside in self?.setHovering(inside) }
+        hover.onClick = { [weak self] in self?.activate() }
         label.isEditable = false
         label.isSelectable = false
         label.isBezeled = false
@@ -38,25 +38,29 @@ final class CompanionBubblePanel: NSPanel {
         label.maximumNumberOfLines = 3
         label.font = .systemFont(ofSize: 13)
         label.textColor = .labelColor
-        view.addSubview(label)
+        hover.addSubview(label)
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func present(_ text: String, above pet: CGRect, in bounds: CGRect, seconds: TimeInterval) {
+    func present(_ text: String, above pet: CGRect, in bounds: CGRect, seconds: TimeInterval,
+                 headHeight: CGFloat? = nil) {
         generation += 1
         clearState()
         self.text = text
         remaining = seconds
         label.stringValue = text
-        let width = min(280, max(140, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 260, height: 80)).width ?? 180) + 24)
-        let height = min(84, max(40, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 20, height: 90)).height ?? 20) + 16)
-        var frame = NSRect(x: pet.midX - width / 2, y: pet.maxY + 6, width: width, height: height)
-        frame.origin.x = min(max(frame.minX, bounds.minX + 4), bounds.maxX - width - 4)
-        if frame.maxY > bounds.maxY { frame.origin.y = pet.minY - height - 6 }
-        setFrame(frame, display: true)
-        label.frame = NSRect(x: 10, y: 8, width: width - 20, height: height - 16)
+        let width = min(280, max(140, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 260, height: 80)).width ?? 180) + 28)
+        let height = min(84, max(40, label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 24, height: 90)).height ?? 20) + 20)
+        let size = CGSize(width: width, height: height)
+        let origin = PetWindowGeometry.bubbleOrigin(
+            size: size, pet: pet, headHeight: headHeight ?? pet.height, in: bounds
+        )
+        setFrame(NSRect(origin: origin, size: size), display: true)
+        chrome.frame = NSRect(origin: .zero, size: size)
+        hover.frame = chrome.bounds
+        label.frame = NSRect(x: 12, y: 10, width: width - 24, height: height - 20)
         alphaValue = 1
         orderFrontRegardless()
         hideAt = Date().addingTimeInterval(seconds)
@@ -74,6 +78,7 @@ final class CompanionBubblePanel: NSPanel {
     func setHoveringForTests(_ inside: Bool) { setHovering(inside) }
     var displayedLine: String? { isVisible ? text : nil }
     var isFadingForTests: Bool { fading }
+    var usesSystemGlassForTests: Bool { PetGlassChrome.isSystemGlass(chrome) }
 
     func beginFadeForTests() {
         hideAt = Date().addingTimeInterval(-1)

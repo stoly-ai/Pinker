@@ -5,9 +5,13 @@ final class PetPoseDirectorTests: XCTestCase {
     private let calendar = Calendar(identifier: .gregorian)
 
     func testSeventeenTriggersMapOntoNamedClips() {
-        let director = PetPoseDirector(random: { 0.9 }, firstSoloAfter: 3)
+        var director = PetPoseDirector(random: { 0.9 }, firstSoloAfter: 3)
         XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .none, now: day(15)).stateName, "idle")
         XCTAssertEqual(director.pose(state: .idle(.walking(right: true)), idleSeconds: 0, activity: .none, now: day(15)).action, .walk)
+        XCTAssertEqual(director.pose(state: .idle(.walking(right: true)), idleSeconds: 0, activity: .working, now: day(15)).stateName, "review")
+        XCTAssertEqual(director.pose(state: .idle(.running(right: false)), idleSeconds: 0, activity: .video, now: day(15)).stateName, "watch_tv")
+        XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .working, now: day(15)).stateName, "review")
+        XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .browsing, now: day(15)).stateName, "play_phone")
         XCTAssertTrue(director.pose(state: .idle(.walking(right: true)), idleSeconds: 0, activity: .none, now: day(15)).facingRight)
         XCTAssertEqual(director.pose(state: .idle(.running(right: false)), idleSeconds: 0, activity: .none, now: day(15)).stateName, "run_left")
         XCTAssertEqual(director.pose(state: .idle(.running(right: true)), idleSeconds: 0, activity: .none, now: day(15)).stateName, "run_right")
@@ -23,13 +27,14 @@ final class PetPoseDirectorTests: XCTestCase {
         XCTAssertEqual(director.pose(state: .dragging, idleSeconds: 0, activity: .none, now: day(15)).stateName, "drag")
         XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .working, now: day(15)).action, .work)
         XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .working, now: day(15)).stateName, "review")
+        XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .none, now: day(15)).stateName, "idle")
+        XCTAssertEqual(director.pose(state: .context(.working), idleSeconds: 0, activity: .browsing, now: day(15)).stateName, "play_phone")
         XCTAssertEqual(director.pose(state: .ai(.speaking), idleSeconds: 0, activity: .none, now: day(15)).action, .talk)
         XCTAssertEqual(director.pose(state: .idle(.running(right: true)), idleSeconds: 0, activity: .none, now: day(15)).action, .walk)
         XCTAssertEqual(director.pose(state: .ai(.thinking), idleSeconds: 0, activity: .none, now: day(15)).stateName, "review")
         XCTAssertEqual(director.pose(state: .ai(.runningTool), idleSeconds: 0, activity: .none, now: day(15)).stateName, "review")
         XCTAssertEqual(director.pose(state: .context(.watchingVideo), idleSeconds: 0, activity: .video, now: day(15)).stateName, "watch_tv")
         XCTAssertEqual(director.pose(state: .reaction(.surprised), idleSeconds: 0, activity: .none, now: day(15)).stateName, "failed")
-        XCTAssertEqual(director.pose(state: .sideHide(.left), idleSeconds: 0, activity: .none, now: day(15)).stateName, "idle")
         XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .none, now: day(23, minute: 40)).stateName, "waiting")
     }
 
@@ -86,69 +91,27 @@ final class PetPoseDirectorTests: XCTestCase {
     }
 
     func testDaydreamFidgetCanEatOrStrum() {
-        let eat = PetPoseDirector(random: { 0.01 })
-        XCTAssertEqual(eat.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "eat")
-        let guitar = PetPoseDirector(random: { 0.10 })
-        XCTAssertEqual(guitar.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "play_guitar")
-        let strum = PetPoseDirector(random: { 0.4 })
-        XCTAssertEqual(strum.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "strumming_guitar")
-    }
-
-    func testSummonHitRequiresFinderDesktopAndRejectsWindowsOrIcons() {
-        let finder = DesktopSummonProbe.finderBundle
-        let windows: [[String: Any]] = [[
-            kCGWindowLayer as String: 0,
-            kCGWindowOwnerPID as String: pid_t(9),
-            kCGWindowBounds as String: ["X": 0.0, "Y": 0.0, "Width": 200.0, "Height": 200.0]
-        ]]
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 10, y: 10),
-            windows: windows, axRole: "AXList"))
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: "AXIcon"))
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: true, frontmostBundle: "com.apple.Safari", ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: "AXList"))
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: false, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: "AXList"))
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: false, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: "AXList"))
-        XCTAssertFalse(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: nil))
-        XCTAssertTrue(DesktopSummonProbe.allowsSummon(
-            enabled: true, petVisible: true, frontmostBundle: finder, ownPID: 1, quartzPoint: CGPoint(x: 400, y: 400),
-            windows: windows, axRole: "AXList"))
-        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let upper = CGRect(x: 0, y: 900, width: 1440, height: 800)
-        XCTAssertEqual(DesktopSummonProbe.quartzPoint(from: CGPoint(x: 10, y: 20), primary: primary),
-                       CGPoint(x: 10, y: 880))
-        XCTAssertEqual(DesktopSummonProbe.quartzPoint(from: CGPoint(x: 100, y: 1000), primary: primary),
-                       CGPoint(x: 100, y: -100))
-        XCTAssertEqual(DesktopSummonProbe.screen(containing: CGPoint(x: 100, y: 1000), screens: [primary, upper]), upper)
-        XCTAssertNil(DesktopSummonProbe.screen(containing: CGPoint(x: -50, y: 10), screens: [primary, upper]))
-    }
-
-    @MainActor
-    func testSummonMonitorOnlyFiresOnSafeDesktopDoubleClick() {
-        var points: [CGPoint] = []
-        let monitor = DesktopSummonMonitor(
-            enabled: { true },
-            petVisible: { true },
-            frontmostBundle: { DesktopSummonProbe.finderBundle },
-            windows: { [] },
-            axRole: { _ in "AXList" },
-            screens: { [CGRect(x: 0, y: 0, width: 1440, height: 900)] },
-            ownPID: 1,
-            onSummon: { points.append($0) }
-        )
-        monitor.handle(clickCount: 1, cocoaPoint: CGPoint(x: 80, y: 40))
-        XCTAssertTrue(points.isEmpty)
-        monitor.handle(clickCount: 2, cocoaPoint: CGPoint(x: 80, y: 40))
-        XCTAssertEqual(points, [CGPoint(x: 80, y: 40)])
+        func pose(_ roll: Double) -> String? {
+            var director = PetPoseDirector(random: { roll })
+            return director.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName
+        }
+        XCTAssertEqual(pose(0.01), "jumping")
+        XCTAssertEqual(pose(0.10), "eat")
+        XCTAssertEqual(pose(0.20), "play_guitar")
+        XCTAssertEqual(pose(0.30), "watch_tv")
+        XCTAssertEqual(pose(0.40), "play_game")
+        XCTAssertEqual(pose(0.50), "play_phone")
+        XCTAssertEqual(pose(0.70), "strumming_guitar")
+        var rolls = [0.40, 0.50].makeIterator()
+        var sticky = PetPoseDirector(random: { rolls.next() ?? 0.9 })
+        XCTAssertEqual(sticky.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "play_game")
+        XCTAssertEqual(sticky.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(15)).stateName, "play_game")
+        XCTAssertEqual(sticky.pose(state: .idle(.breathing), idleSeconds: 0, activity: .working, now: day(15)).stateName, "review")
+        XCTAssertTrue(PetPoseDirector.shouldCheerJump(after: "play_game", roll: 0.34))
+        XCTAssertFalse(PetPoseDirector.shouldCheerJump(after: "play_game", roll: 0.35))
+        XCTAssertTrue(PetPoseDirector.shouldCheerJump(after: "play_phone", roll: 0.0))
+        XCTAssertTrue(PetPoseDirector.shouldCheerJump(after: "play_guitar", roll: 0.2))
+        XCTAssertFalse(PetPoseDirector.shouldCheerJump(after: "eat", roll: 0.0))
     }
 
     @MainActor

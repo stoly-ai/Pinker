@@ -89,7 +89,10 @@ struct KeychainAPIKeyStore: APIKeyStoreProtocol {
                 }
             },
             remove: { account in
-                SecItemDelete(PixelPetKeychain.query(account: account) as CFDictionary)
+                let status = SecItemDelete(PixelPetKeychain.query(account: account) as CFDictionary)
+                if status != errSecSuccess && status != errSecItemNotFound {
+                    throw APIKeyStoreError.saveFailed
+                }
             }
         ))
     }

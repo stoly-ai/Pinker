@@ -8,7 +8,6 @@ final class ChatSurface {
     private(set) var focusHidden = false
     private(set) var bubbleText: String?
     var onEnterStealth: () -> Void = {}
-    var onTextInput: () -> Void = {}
 
     func setFocusHidden(_ hidden: Bool) {
         let entered = hidden && !focusHidden
@@ -25,22 +24,23 @@ final class ChatSurface {
         bubbleText = text
         return true
     }
-
-    func handle(_ shortcut: HotkeyManager.Shortcut, _ edge: HotkeyManager.Edge) {
-        guard !focusHidden else { return }
-        if shortcut == .textInput, edge == .pressed { onTextInput() }
-    }
 }
 
 @MainActor
 final class ChatExperience {
     let desktop: PetDesktopController
-    let hotkeys: HotkeyHub
     private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
     private var companion: CompanionScheduler?
     private var openingLine = ""
+    private var systemPaused = false
+    private var idleSleepTask: Task<Void, Never>?
+    private var activeIdleSleepTask: Task<SleepConsolidationResult, Error>?
+    private var idleConsolidating = false
+    private var cachedDueTodo: (id: String, title: String)?
+    private var cachedDueReview: (id: String, topic: String)?
+    var autoConsolidateForTests: (@Sendable () async throws -> SleepConsolidationResult)?
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
     private var settingsModel: SettingsModel?
@@ -48,23 +48,35 @@ final class ChatExperience {
     private var hud: BubbleHUDPanel?
     private var startupNote = ""
 
-    init(desktop: PetDesktopController, hotkeys: HotkeyHub) {
+    init(desktop: PetDesktopController) {
         self.desktop = desktop
-        self.hotkeys = hotkeys
     }
 
     func start() {
         guard chat == nil else { return }
-        do {
-            container = try AppContainer.live()
-        } catch {
-            startupNote = "记忆目录还不能用"
+        if container == nil {
+            do {
+                container = try AppContainer.live()
+            } catch {
+                startupNote = "记忆目录还不能用"
+            }
         }
         let turn = ChatTurnController { [weak self] text, incognito in
             guard let self, let container = self.container else {
                 return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
             }
-            return container.reply(to: text, incognito: incognito)
+            return container.reply(to: text, incognito: incognito) { notice in
+                Task { @MainActor [weak self] in
+                    let canUndo = (notice.kind == .todo || notice.kind == .reviewCard || notice.kind == .aboutMe)
+                    let undo: (() -> Void)? = canUndo ? {
+                        Task { @MainActor [weak self] in
+                            await self?.container?.deleteCapturedMemory(notice)
+                            await self?.memoryBook?.loadAll()
+                        }
+                    } : nil
+                    self?.showCaptureNotice("已顺手记下：\(notice.summary)", onUndo: undo)
+                }
+            }
         }
         turn.incognito = { [weak self] in self?.desktop.incognito ?? false }
         turn.needsOnboarding = { [weak self] in self?.container?.settings.hasUsableModel != true }
@@ -75,12 +87,15 @@ final class ChatExperience {
         chat = turn
         hud = BubbleHUDPanel { [weak self] text in self?.submitFromHUD(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
+        hud?.onDismiss = { [weak self] in self?.desktop.setChatting(false) }
         desktop.onDoubleClick = { [weak self] in self?.openTextInput() }
         desktop.onFocusHidden = { [weak self] hidden in
             self?.surface.setFocusHidden(hidden)
         }
+        desktop.onPause = { [weak self] paused in
+            self?.setSystemPaused(paused)
+        }
         surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
-        surface.onTextInput = { [weak self] in self?.openTextInput() }
         let companion = CompanionScheduler(
             desktop: desktop,
             defaults: container?.defaults ?? .standard
@@ -90,12 +105,36 @@ final class ChatExperience {
             return CompanionPace(rawValue: raw) ?? .quiet
         }
         companion.onOpenChat = { [weak self] line in self?.openTextInput(preface: line) }
+        companion.nextDueTodo = { [weak self] now in
+            guard let self else { return nil }
+            Task { @MainActor [weak self] in await self?.refreshDueReminders(at: now) }
+            return self.cachedDueTodo
+        }
+        companion.onTodoReminded = { [weak self] id, now in
+            self?.cachedDueTodo = nil
+            Task { @MainActor [weak self] in
+                try? await self?.container?.memory.markReminded(id: id, at: now)
+            }
+        }
+        companion.nextDueReviewCard = { [weak self] now in
+            guard let self else { return nil }
+            Task { @MainActor [weak self] in await self?.refreshDueReminders(at: now) }
+            return self.cachedDueReview
+        }
+        companion.onReviewPrompted = { [weak self] id, now in
+            self?.cachedDueReview = nil
+            Task { @MainActor [weak self] in
+                try? await self?.container?.memory.recordReviewed(id: id, at: now)
+            }
+        }
         companion.start()
         self.companion = companion
-        hotkeys.registerForLaunch()
-        hotkeys.addListener { [weak self] shortcut, edge in
-            self?.surface.handle(shortcut, edge)
-        }
+        startIdleSleepScheduler()
+    }
+
+    deinit {
+        idleSleepTask?.cancel()
+        activeIdleSleepTask?.cancel()
     }
 
     static func prompt(opening: String, typed: String) -> String {
@@ -108,15 +147,106 @@ final class ChatExperience {
         chat?.submit(Self.prompt(opening: line, typed: text))
     }
 
+    func setSystemPaused(_ paused: Bool) {
+        systemPaused = paused
+        if paused {
+            silenceForStealth()
+        }
+    }
+
+    func showCaptureNotice(_ summary: String, onUndo: (() -> Void)?) {
+        hud?.showCaptureNotice(summary, onUndo: onUndo)
+    }
+
+    func startIdleSleepScheduler(interval: Duration = .seconds(300)) {
+        idleSleepTask?.cancel()
+        idleSleepTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                await self.runIdleSleepTick()
+            }
+        }
+    }
+
+    func stopIdleSleepScheduler() {
+        idleSleepTask?.cancel()
+        idleSleepTask = nil
+        cancelIdleSleepRun()
+    }
+
+    func cancelIdleSleepRun() {
+        activeIdleSleepTask?.cancel()
+        activeIdleSleepTask = nil
+        idleConsolidating = false
+        settingsModel?.consolidating = false
+    }
+
+    private func resolvedSleepConfig() -> (enabled: Bool, localOnly: Bool, journal: Bool)? {
+        if let settings = settingsModel {
+            return (settings.sleepEnabled, settings.localOllamaOnly, settings.writeDailyJournal)
+        }
+        guard let defaults = container?.defaults else { return nil }
+        let enabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
+        let localOnly = defaults.object(forKey: ModelPreferenceKey.sleepLocalOnly) as? Bool ?? true
+        let journal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
+        return (enabled, localOnly, journal)
+    }
+
+    func runIdleSleepTick() async {
+        guard !systemPaused, !desktop.focusHidden, !idleConsolidating,
+              let config = resolvedSleepConfig(), config.enabled else { return }
+        if settingsModel?.consolidating == true { return }
+        if autoConsolidateForTests == nil, container == nil { return }
+
+        idleConsolidating = true
+        settingsModel?.consolidating = true
+        defer {
+            idleConsolidating = false
+            settingsModel?.consolidating = false
+            activeIdleSleepTask = nil
+        }
+
+        let task = Task { [weak self] () throws -> SleepConsolidationResult in
+            if let override = self?.autoConsolidateForTests {
+                return try await override()
+            }
+            guard let container = self?.container else { return .disabled }
+            return try await container.consolidateAutomatically(
+                enabled: config.enabled,
+                localOnly: config.localOnly,
+                journal: config.journal,
+                shouldContinue: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.systemPaused && !self.desktop.focusHidden && self.resolvedSleepConfig()?.enabled == true
+                    }
+                }
+            )
+        }
+        activeIdleSleepTask = task
+        let result = try? await task.value
+        guard !Task.isCancelled, !task.isCancelled,
+              !systemPaused, !desktop.focusHidden,
+              resolvedSleepConfig()?.enabled == true else { return }
+        if let result, case .completed = result {
+            await memoryBook?.loadAll()
+        }
+    }
+
     private func silenceForStealth() {
         chat?.cancel()
+        cancelIdleSleepRun()
         hud?.dismiss()
         desktop.dismissCompanion()
+        desktop.setChatting(false)
     }
 
     func openTextInput(preface: String = "") {
-        guard !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
         openingLine = preface
+        desktop.setChatting(true)
+        desktop.dismissCompanion()
         hud.present(above: overlay, preface: preface)
     }
 
@@ -138,6 +268,24 @@ final class ChatExperience {
     }
 
     @discardableResult
+    func setContainer(_ container: AppContainer) {
+        self.container = container
+    }
+
+    private func refreshDueReminders(at now: Date) async {
+        guard let memory = container?.memory else { return }
+        if let todo = (try? await memory.dueItems(at: now))?.first {
+            cachedDueTodo = (todo.id, todo.title)
+        } else {
+            cachedDueTodo = nil
+        }
+        if let card = (try? await memory.dueCards(at: now, limit: 1))?.first {
+            cachedDueReview = (card.id, card.topic)
+        } else {
+            cachedDueReview = nil
+        }
+    }
+
     func connect(_ container: AppContainer) -> (memory: MemoryBookModel, settings: SettingsModel) {
         self.container = container
         if let memoryBook, let settingsModel {
@@ -153,17 +301,21 @@ final class ChatExperience {
             setLoginEnabled: { [weak self] in self?.desktop.setLoginEnabled($0) },
             importPack: { [weak self] in self?.desktop.choosePack() },
             useBuiltInPack: { [weak self] in self?.desktop.useBuiltIn() },
-            summonEnabled: { [weak self] in self?.desktop.desktopSummonEnabled ?? true },
-            setSummonEnabled: { [weak self] in self?.desktop.setDesktopSummonEnabled($0) },
             runSleepNow: { [weak self] in await self?.consolidateNow() },
             loadDiagnostics: { [weak self] in
                 guard let self else {
-                    return DiagnosticReport.make(accessibilityTrusted: false, hotkeys: "尚未注册", baseURL: nil)
+                    return DiagnosticReport.make(
+                        accessibilityTrusted: false,
+                        baseURL: nil
+                    )
                 }
                 return await self.liveDiagnostics()
             }
         )
         memoryBook = memory
+        settings.onSleepEnabledChanged = { [weak self] enabled in
+            if !enabled { self?.cancelIdleSleepRun() }
+        }
         settingsModel = settings
         return (memory, settings)
     }
@@ -203,13 +355,12 @@ final class ChatExperience {
                 localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
-            await memoryBook?.reloadProposals()
-            await memoryBook?.reloadChanges()
+            await memoryBook?.loadAll()
             let text = Self.sleepMessage(result)
             settingsModel.sleepHint = text
             showReply(text)
         } catch {
-            let text = "整理没有完成，没有写入。"
+            let text = "整理中途出错：\(error.localizedDescription)（已完成部分已保留，可稍后重试）。"
             settingsModel.sleepHint = text
             showReply(text)
         }
@@ -228,7 +379,10 @@ final class ChatExperience {
         case .rejectedRemoteEndpoint:
             return "已开启仅本地整理，当前地址不是本机，没有发送。"
         case .completed(let report):
-            var text = "整理完成：写入 \(report.cardsWritten) 张记忆卡，\(report.proposalsFiled) 条待确认。"
+            var text = "整理完成：更新了 \(report.aboutEntriesWritten) 条「关于我」。"
+            if report.partialFailure != nil {
+                text = "整理部分完成：已更新 \(report.aboutEntriesWritten) 条「关于我」，但进度保存遇到异常，可稍后重试。"
+            }
             if report.summarized { text += "核心印象的摘要已更新。" }
             if report.journalWritten { text += "写了一篇短日记。" }
             return text
@@ -241,7 +395,7 @@ final class ChatExperience {
     }
 
     private func showReply(_ text: String) {
-        guard surface.showReply(text), let hud, let overlay = desktop.overlayPanel else { return }
+        guard !systemPaused, surface.showReply(text), let hud, let overlay = desktop.overlayPanel else { return }
         hud.setReply(text)
         hud.presentReply(above: overlay)
     }
@@ -264,7 +418,8 @@ final class ChatExperience {
     private func liveDiagnostics() async -> DiagnosticReport {
         let base = container.flatMap { URL(string: $0.settings.baseURL) }
         return DiagnosticReport.make(
-            accessibilityTrusted: AXIsProcessTrusted(), hotkeys: hotkeys.statusText, baseURL: base
+            accessibilityTrusted: AXIsProcessTrusted(),
+            baseURL: base
         )
     }
 }

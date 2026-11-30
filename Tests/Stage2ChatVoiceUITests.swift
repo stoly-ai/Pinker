@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 import Foundation
 import Security
 import XCTest
@@ -18,7 +17,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         }
         chat.speakingHold = .zero
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
-        arbiter.handle(.sideHide(edge: .left))
         chat.send = { arbiter.handle($0) }
         var asked = false
         chat.needsOnboarding = { true }
@@ -27,7 +25,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         chat.submit("记住我只喝热茶")
         XCTAssertTrue(asked)
         XCTAssertTrue(llm.requests.isEmpty)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
 
         chat.needsOnboarding = { false }
         incognito.value = true
@@ -35,7 +33,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await chat.waitUntilIdle()
         let hidden = try await fixture.store.search("热茶", limit: 5)
         XCTAssertTrue(hidden.isEmpty)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
 
         incognito.value = false
         var sawThinking = false
@@ -51,7 +49,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(visible.isEmpty)
         XCTAssertTrue(sawThinking)
         XCTAssertTrue(sawSpeaking)
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
         XCTAssertFalse(llm.requests.isEmpty)
     }
 
@@ -145,63 +143,41 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testMemoryBookEditsProposalsRollbackAndConfirmedClear() async throws {
+    func testMemoryBookThreeTabsAndConfirmedClear() async throws {
         let fixture = try MemoryFixture()
         defer { fixture.close() }
-        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory)
-        var revealed: URL?
-        book.reveal = { revealed = $0 }
-        let noteID = try await fixture.store.saveNote(MemoryNote(title: "门禁", body: "门禁号码 5566", tags: ["家"]))
-        book.query = "5566"
-        await book.search()
-        let hit = try XCTUnwrap(book.hits.first)
-        XCTAssertEqual(hit.documentID, noteID)
-        XCTAssertTrue(hit.relativePath.contains("notes/"))
-        await book.open(hit)
-        book.noteText += "\n备用"
-        await book.save()
-        let saved = try await fixture.store.documentMarkdown(id: noteID)
-        XCTAssertTrue(saved.contains("备用"))
-
-        await book.openCore()
-        book.pinnedText = "我钉住了热茶"
-        let summaryBefore = book.summaryText
-        await book.save()
-        let core = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertTrue(core.contains("我钉住了热茶"))
-        XCTAssertTrue(core.contains(MarkdownMemoryStore.pinnedStart))
-        XCTAssertTrue(core.contains(summaryBefore) || core.contains(MarkdownMemoryStore.summaryStart))
-
-        let proposal = try await fixture.store.submitProposal(
-            action: .delete(targetDocumentID: noteID), reason: "这条笔记可以删"
+        let provider = MemoryBookDataProvider.inMemory(
+            aboutMe: [AboutMeEntryView(id: "a1", text: "喜欢喝冰美式", category: "preference", updatedAt: Date())],
+            todos: [TodoItemView(id: "t1", title: "周五前交周报", dueAt: Date(), isCompleted: false)],
+            reviewCards: [ReviewCardView(id: "r1", topic: "Swift Actor", prompt: "隔离可变状态", nextReviewAt: Date(), mastered: false)]
         )
-        await book.reloadProposals()
-        XCTAssertEqual(book.proposals.map(\.id), [proposal.id])
-        await book.decide(proposal.id, .reject)
-        XCTAssertTrue(book.proposals.isEmpty)
-        XCTAssertEqual(book.status, "已拒绝")
+        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory, provider: provider)
+        await book.loadAll()
+        XCTAssertEqual(book.aboutMeEntries.count, 1)
+        XCTAssertEqual(book.todos.count, 1)
+        XCTAssertEqual(book.reviewCards.count, 1)
 
-        try await fixture.store.updateCoreMemorySummaryByAI("喜欢喝茶")
-        let changes = try await fixture.store.recentAIChanges(limit: 1)
-        let change = try XCTUnwrap(changes.first)
-        try await fixture.store.updateCoreMemoryByUser(CoreMemorySections.join(pinned: "后来又改了", summary: "另一段摘要"))
-        await book.rollback(change.changeID)
-        XCTAssertTrue(book.status.contains("不能静默覆盖"))
+        book.newAboutMeText = "解释要通俗"
+        await book.addAboutMe()
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
+
+        await book.toggleTodo("t1")
+        XCTAssertTrue(book.todos.first?.isCompleted == true)
+
+        await book.markReviewMastered("r1")
+        XCTAssertTrue(book.reviewCards.first?.mastered == true)
+
+        book.query = "周报"
+        XCTAssertEqual(book.filteredTodos.count, 1)
+        XCTAssertEqual(book.filteredAboutMe.count, 0)
 
         await book.confirmClearAll()
-        let stillThere = try await fixture.store.search("后来又改了", limit: 5)
-        XCTAssertFalse(stillThere.isEmpty)
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
         book.requestClear()
-        XCTAssertTrue(book.status.contains("再确认"))
         await book.confirmClearAll()
-        let cleared = try await fixture.store.search("后来又改了", limit: 5)
-        XCTAssertTrue(cleared.isEmpty)
-        await book.rebuild()
-        XCTAssertEqual(book.status, "索引已重建")
-        book.revealInFinder()
-        XCTAssertEqual(revealed, fixture.memory)
-        XCTAssertTrue(book.uninstallNote.contains("Memory"))
-        XCTAssertTrue(book.uninstallNote.contains("Runtime"))
+        XCTAssertTrue(book.aboutMeEntries.isEmpty)
+        XCTAssertTrue(book.todos.isEmpty)
+        XCTAssertTrue(book.reviewCards.isEmpty)
     }
 
     @MainActor
@@ -227,7 +203,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await settings.runSleepNow()
         XCTAssertEqual(ran, 1)
         let report = DiagnosticReport.make(
-            accessibilityTrusted: false, hotkeys: "⌃⌥K 已被占用",
+            accessibilityTrusted: false,
             baseURL: URL(string: "http://192.168.1.8:11434/v1")
         )
         settings.loadDiagnostics = { report }
@@ -251,7 +227,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testDoubleClickOpensChatAndCancelButtonTakesFirstMouse() throws {
+    func testDoubleClickOpensChatAndOutsideClickDismissesWithoutChromeHints() throws {
         let panel = PetOverlayPanel()
         var clicks = 0
         panel.onDoubleClick = { clicks += 1 }
@@ -271,31 +247,35 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertEqual(clicks, 1)
 
         var cancelled = false
+        var dismissed = false
+        let overlay = PetOverlayPanel()
+        overlay.orderFrontRegardless()
+        defer { overlay.orderOut(nil) }
         let hud = BubbleHUDPanel { _ in }
         hud.onCancel = { cancelled = true }
+        hud.onDismiss = { dismissed = true }
+        hud.present(above: overlay, preface: "怎么了呢？")
         hud.setReply("正在说")
-        let button = try XCTUnwrap(hud.contentView?.subviews.compactMap { $0 as? NSButton }.first)
-        XCTAssertTrue(button.acceptsFirstMouse(for: nil))
-        button.performClick(nil)
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.usesSystemGlassForTests)
+        XCTAssertFalse(hud.hasCloseButtonForTests)
+        XCTAssertFalse(hud.chromeLabelsForTests.contains(where: {
+            $0.contains("回车发送") || $0.contains("点别处关闭")
+        }))
+        hud.handleOutsideClickForTests()
         XCTAssertTrue(cancelled)
-    }
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
 
-    @MainActor
-    func testLaunchHotkeyConflictIsReportedWithoutThrowing() throws {
-        let target = GetApplicationEventTarget()
-        var blocker: EventHotKeyRef?
-        XCTAssertEqual(RegisterEventHotKey(
-            UInt32(kVK_ANSI_K), UInt32(controlKey | optionKey),
-            EventHotKeyID(signature: 0x53544732, id: 9), target, UInt32(kEventHotKeyExclusive), &blocker
-        ), noErr)
-        let registered = try XCTUnwrap(blocker)
-        defer { UnregisterEventHotKey(registered) }
-        let hub = HotkeyHub()
-        hub.registerForLaunch()
-        XCTAssertFalse(hub.registered)
-        XCTAssertTrue(hub.statusText.contains("⌃⌥K"))
-        hub.registerForLaunch()
-        XCTAssertFalse(hub.manager.isRegistered)
+        cancelled = false
+        dismissed = false
+        hud.present(above: overlay)
+        hud.setReply("还在说")
+        hud.presentReply(above: overlay)
+        XCTAssertTrue(hud.textView(hud.inputForTests, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(dismissed)
+        XCTAssertFalse(hud.isVisible)
     }
 
     @MainActor
@@ -331,13 +311,12 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         chat.speakingHold = .zero
         chat.needsOnboarding = { false }
         var arbiter = PetStateArbiter(now: { 1_000 }, random: { 0 })
-        arbiter.handle(.sideHide(edge: .left))
         chat.send = { arbiter.handle($0) }
         chat.submit("你好")
         await chat.waitUntilIdle()
-        XCTAssertEqual(arbiter.state, .sideHide(.left))
+        XCTAssertEqual(arbiter.state, .idle(.breathing))
         arbiter.handle(.tapped)
-        XCTAssertEqual(arbiter.state, .reaction(.returned))
+        XCTAssertEqual(arbiter.state, .reaction(.wave))
         arbiter.handle(.dragBegan)
         XCTAssertEqual(arbiter.state, .dragging)
     }
@@ -376,46 +355,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(blob.contains("sk-leak"))
         XCTAssertFalse(blob.contains("user:"))
         XCTAssertEqual(stored[ModelPreferenceKey.baseURL] as? String, LLMProviderPreset.openAI.baseURL.absoluteString)
-    }
-
-    @MainActor
-    func testSummaryEditKeepsPinnedBytesAndRefusesCorruptOrExternalChanges() async throws {
-        let fixture = try MemoryFixture()
-        defer { fixture.close() }
-        let pinnedBlock = "<!-- USER_PINNED_START -->\n  锁定  \n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinnedBlock)\n中间\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n尾巴\n"
-        try await fixture.store.updateCoreMemoryByUser(original)
-        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory)
-        await book.openCore()
-        book.summaryText = "新摘要"
-        await book.save()
-        let saved = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertTrue(saved.contains(pinnedBlock))
-        XCTAssertTrue(saved.hasPrefix("前言\n"))
-        XCTAssertTrue(saved.contains("\n中间\n"))
-        XCTAssertTrue(saved.hasSuffix("尾巴\n"))
-        XCTAssertTrue(saved.contains("新摘要"))
-        XCTAssertFalse(saved.contains("旧摘要"))
-
-        let broken = "没有标记的正文\n"
-        try await fixture.store.updateCoreMemoryByUser(broken)
-        await book.openCore()
-        XCTAssertFalse(book.editingCore)
-        XCTAssertTrue(book.status.contains("标记"))
-        book.summaryText = "不该写上"
-        await book.save()
-        let afterBroken = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(afterBroken, broken)
-
-        try await fixture.store.updateCoreMemoryByUser(original)
-        await book.openCore()
-        book.summaryText = "外部冲突"
-        let external = original + "外部\n"
-        try await fixture.store.updateCoreMemoryByUser(external)
-        await book.save()
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let afterConflict = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(afterConflict, external)
     }
 
     @MainActor
@@ -458,35 +397,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testCoreSaveConflictsWhenTheFileChangesDuringTheWrite() async throws {
-        let fixture = try MemoryFixture()
-        defer { fixture.close() }
-        let pinnedBlock = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinnedBlock)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
-        try await fixture.store.updateCoreMemoryByUser(original)
-        let pauser = PausingCoreStore(inner: fixture.store)
-        let book = MemoryBookModel(store: pauser, memoryDirectory: fixture.memory)
-        await book.openCore()
-        book.summaryText = "不该覆盖"
-        pauser.pauseAfterSnapshot = true
-        let saving = Task { await book.save() }
-        var spins = 0
-        while !pauser.paused && spins < 100 {
-            try await Task.sleep(for: .milliseconds(10))
-            spins += 1
-        }
-        XCTAssertTrue(pauser.paused)
-        let external = original + "外部\n"
-        try await fixture.store.updateCoreMemoryByUser(external)
-        pauser.resume()
-        await saving.value
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let kept = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(kept, external)
-        XCTAssertFalse(kept.contains("不该覆盖"))
-    }
-
-    @MainActor
     func testManualConsolidationUsesTheConfiguredLocalModelAndThenFindsNothingNew() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-wire-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -512,7 +422,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             user: ConversationMessage(id: "u-wire", text: spoken, timestamp: when),
             assistant: ConversationMessage(id: "a-wire", text: "好", timestamp: when.addingTimeInterval(1))
         ))
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         await experience.refreshSleepHint()
         XCTAssertTrue(wired.settings.sleepHint.contains("1 轮"))
@@ -542,16 +452,14 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
         XCTAssertTrue(posted.contains("pixel-pet-local"))
         XCTAssertFalse(posted.contains("sk-"))
-        XCTAssertTrue(wired.settings.sleepHint.contains("写入 1 张记忆卡"))
-        XCTAssertTrue(wired.settings.sleepHint.contains("0 条待确认"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理完成"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("关于我"))
         XCTAssertFalse(wired.settings.sleepHint.contains("写了一篇短日记"))
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
         let found = try await container.memory.search("周末散步", limit: 5)
         XCTAssertEqual(found.filter { $0.kind == .memory }.count, 1)
         let about = try await container.memory.listAboutMe()
         XCTAssertEqual(about.map(\.text), ["喜欢周末散步"])
-        XCTAssertTrue(wired.memory.changes.isEmpty)
-        XCTAssertTrue(wired.memory.proposals.isEmpty)
 
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 1)
@@ -584,7 +492,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
             user: ConversationMessage(id: "u-busy", text: "先等一下", timestamp: when),
             assistant: ConversationMessage(id: "a-busy", text: "好", timestamp: when.addingTimeInterval(1))
         ))
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
+        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
         let wired = experience.connect(container)
         wired.settings.acknowledgePrivacyAndEnable()
         wired.settings.models.apply(preset: .ollama)
@@ -607,37 +515,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await first.value
         XCTAssertEqual(traffic.calls, 1)
         XCTAssertFalse(wired.settings.consolidating)
-    }
-
-    @MainActor
-    func testWiredCoreSaveConflictsInsideTheStoreLock() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-core-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let suite = "PixelPet.Tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let container = try AppContainer(
-            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
-            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
-            keys: InMemoryAPIKeyStore(),
-            defaults: defaults,
-            startWatcher: false
-        )
-        let pinned = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinned)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
-        try await container.memory.updateCoreMemoryByUser(original)
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults), hotkeys: HotkeyHub())
-        let book = experience.connect(container).memory
-        await book.openCore()
-        book.summaryText = "不该覆盖"
-        let external = original + "外部\n"
-        try await container.memory.updateCoreMemoryByUser(external)
-        await book.save()
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let kept = try await container.memory.coreMemoryMarkdown()
-        XCTAssertEqual(kept, external)
-        XCTAssertFalse(kept.contains("不该覆盖"))
     }
 
     private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {

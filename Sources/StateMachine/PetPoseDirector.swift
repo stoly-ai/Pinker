@@ -50,11 +50,14 @@ struct PetPoseDirector {
     private var musicLightRounds = 0
     private var musicUntilSolo: Int
     private var onSolo = false
+    private var fidgetPose: PetPose?
     private let random: () -> Double
 
     static let waitingAfter: TimeInterval = 150
     static let awayAfter: TimeInterval = 5 * 60
     static let browsingAfter: TimeInterval = 60
+    static let cheerJumpChance = 0.35
+    static let cheerJumpAfter: Set<String> = ["play_game", "play_phone", "play_guitar"]
 
     init(random: @escaping () -> Double = { Double.random(in: 0..<1) }, firstSoloAfter: Int = 4) {
         self.random = random
@@ -86,15 +89,16 @@ struct PetPoseDirector {
         return musicPose
     }
 
-    func pose(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
+    mutating func pose(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
               now: Date, calendar: Calendar = .current) -> PetPose {
+        if scenePose(activity) != nil || state != .idle(.daydreaming) {
+            fidgetPose = nil
+        }
         switch state {
         case .hidden:
             return PetPose.named("idle")
         case .dragging:
             return PetPose.semantic("drag", immediate: true)
-        case .sideHide, .sidePeek:
-            return PetPose.named("idle")
         case .reaction(.wave):
             return PetPose.named("waving")
         case .reaction(.happy):
@@ -109,31 +113,38 @@ struct PetPoseDirector {
             return PetPose.named("review")
         case .ai(.speaking):
             return PetPose.named("waving")
-        case .context(.working):
-            return PetPose.named("review")
-        case .context(.watchingVideo):
-            return PetPose.named("watch_tv")
-        case .context(.listeningToMusic):
-            return musicPose
+        case .context:
+            return ambient(state: .idle(.breathing), idleSeconds: idleSeconds, activity: activity,
+                           now: now, calendar: calendar)
         case .idle(.walking(let right)):
+            if let scene = scenePose(activity) { return scene }
             return PetPose(action: .walk, facingRight: right)
         case .idle(.running(let right)):
+            if let scene = scenePose(activity) { return scene }
             return PetPose.semantic(right ? "run_right" : "run_left")
         case .idle(.breathing), .idle(.daydreaming):
             return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar)
         }
     }
 
-    private func ambient(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
-                         now: Date, calendar: Calendar) -> PetPose {
+    mutating func clearFidget() {
+        fidgetPose = nil
+    }
+
+    private func scenePose(_ activity: CompanionActivity) -> PetPose? {
         switch activity {
-        case .working: return PetPose.named("review")
-        case .video: return PetPose.named("watch_tv")
-        case .music: return musicPose
-        case .browsing: return PetPose.named("play_phone")
-        case .gaming: return PetPose.named("play_game")
-        case .none: break
+        case .working: PetPose.named("review")
+        case .video: PetPose.named("watch_tv")
+        case .music: musicPose
+        case .browsing: PetPose.named("play_phone")
+        case .gaming: PetPose.named("play_game")
+        case .none: nil
         }
+    }
+
+    private mutating func ambient(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
+                         now: Date, calendar: Calendar) -> PetPose {
+        if let scene = scenePose(activity) { return scene }
         if Self.isLateNight(now, calendar: calendar) { return PetPose.named("waiting") }
         if idleSeconds >= Self.awayAfter { return PetPose.named("play_game") }
         if idleSeconds >= Self.waitingAfter { return PetPose.named("waiting") }
@@ -142,12 +153,25 @@ struct PetPoseDirector {
         return PetPose.named("idle")
     }
 
-    private func fidget() -> PetPose {
+    static func shouldCheerJump(after name: String?, roll: Double) -> Bool {
+        guard let name, cheerJumpAfter.contains(name) else { return false }
+        return roll < cheerJumpChance
+    }
+
+    private mutating func fidget() -> PetPose {
+        if let fidgetPose { return fidgetPose }
         let roll = random()
-        if roll < 0.08 { return PetPose.named("eat") }
-        if roll < 0.12 { return PetPose.named("play_guitar") }
-        if roll < 0.56 { return PetPose.named("strumming_guitar") }
-        return PetPose.named("strumming_guitar_2")
+        let pose: PetPose
+        if roll < 0.08 { pose = PetPose.named("jumping") }
+        else if roll < 0.18 { pose = PetPose.named("eat") }
+        else if roll < 0.28 { pose = PetPose.named("play_guitar") }
+        else if roll < 0.38 { pose = PetPose.named("watch_tv") }
+        else if roll < 0.48 { pose = PetPose.named("play_game") }
+        else if roll < 0.58 { pose = PetPose.named("play_phone") }
+        else if roll < 0.79 { pose = PetPose.named("strumming_guitar") }
+        else { pose = PetPose.named("strumming_guitar_2") }
+        fidgetPose = pose
+        return pose
     }
 
     private func nextSoloGap() -> Int {

@@ -55,8 +55,6 @@ enum PetClipLoopMode: Equatable {
 
 enum PetClipPolicy {
     static let timedLoopSeconds: TimeInterval = 8
-    /// 五大情境伴随期：情境动作只循环中段，不受 8 秒截断。
-    nonisolated(unsafe) static var sustainCompanionLoop = false
 
     static let sustainedScenePoses: Set<String> = [
         "watch_tv", "play_game", "review", "play_phone",
@@ -64,9 +62,6 @@ enum PetClipPolicy {
     ]
 
     static func mode(for stateName: String?) -> PetClipLoopMode {
-        if sustainCompanionLoop, let stateName, sustainedScenePoses.contains(stateName) {
-            return .forever
-        }
         switch stateName {
         case "walk", "walk_left", "run_left", "run_right": return .untilTold
         case "waving", "jumping": return .once
@@ -78,15 +73,31 @@ enum PetClipPolicy {
     }
 
     static func timedLoopSeconds(for stateName: String?) -> TimeInterval? {
-        if sustainCompanionLoop, let stateName, sustainedScenePoses.contains(stateName) {
-            return nil
-        }
         switch stateName {
         case "watch_tv", "play_game", "play_guitar", "strumming_guitar",
              "strumming_guitar_2", "play_phone", "eat":
             return timedLoopSeconds
         default: return nil
         }
+    }
+}
+
+/// 单次播放的循环策略，避免全局开关串扰桌面发呆与并行测试。
+struct PetClipPlaybackOptions: Equatable {
+    var loopMode: PetClipLoopMode
+    var timedLoopSeconds: TimeInterval?
+
+    static func forState(_ stateName: String?, companionSustain: Bool, restPeriod: Bool,
+                         companionExiting: Bool = false) -> PetClipPlaybackOptions {
+        if (companionSustain || companionExiting),
+           let stateName, PetClipPolicy.sustainedScenePoses.contains(stateName) {
+            return PetClipPlaybackOptions(loopMode: .untilTold, timedLoopSeconds: nil)
+        }
+        let mode = PetClipPolicy.mode(for: stateName)
+        if restPeriod {
+            return PetClipPlaybackOptions(loopMode: mode, timedLoopSeconds: nil)
+        }
+        return PetClipPlaybackOptions(loopMode: mode, timedLoopSeconds: PetClipPolicy.timedLoopSeconds(for: stateName))
     }
 }
 

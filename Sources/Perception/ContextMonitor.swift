@@ -138,10 +138,17 @@ final class ContextMonitor: NSObject {
             return
         }
         guard sources.isTrusted() else {
-            deliver(backgroundMusicSignal(), foreground: foreground)
+            let fallback = browserAudioFallback(foreground) ?? backgroundMusicSignal()
+            deliver(fallback, foreground: foreground)
             return
         }
         sampleBrowser(foreground)
+    }
+
+    private func browserAudioFallback(_ foreground: Foreground) -> PetContextSignal? {
+        guard !audioSuppressed, !sources.isMeeting() else { return nil }
+        guard sources.outputActiveForApp(foreground.pid, foreground.bundleID) else { return nil }
+        return .watchingVideo
     }
 
     @objc nonisolated private func frontmostDidChange(_ notification: Notification) {

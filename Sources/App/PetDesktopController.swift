@@ -55,6 +55,7 @@ final class PetDesktopController {
     @ObservationIgnored private var fidgetReleaseTask: Task<Void, Never>?
     @ObservationIgnored private var activityCadence = CompanionActivityCadence()
     @ObservationIgnored private var lastRenderedCadencePose: String?
+    @ObservationIgnored private var exitingFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var panicUntil: Date?
     @ObservationIgnored private var musicTask: Task<Void, Never>?
     @ObservationIgnored private var music = MusicRotation()
@@ -468,11 +469,15 @@ final class PetDesktopController {
     private func adoptActivity(_ activity: CompanionActivity) -> Bool {
         let changed = activity != lastActivity
         guard changed else { return false }
+        exitingFallbackTask?.cancel()
+        exitingFallbackTask = nil
         if activity == .none {
             activityCadence.resetAll()
         } else {
             activityCadence.adopt(contextActivity: activity)
         }
+        clearFidgetHold()
+        lastRenderedCadencePose = nil
         if activity == .none {
             lastIdleSeconds = 0
             desktopIdleStarted = Date()
@@ -507,20 +512,6 @@ final class PetDesktopController {
             return Date().addingTimeInterval(PetClipPolicy.timedLoopSeconds(for: name) ?? 4)
         }
         return .distantFuture
-    }
-
-    private func applyRestPoseHold(forcedRest: String?, now: Date) {
-        guard activityCadence.phase == .rest, let forcedRest,
-              let until = activityCadence.restHoldDeadline(at: now) else { return }
-        let name = resolvedPose(forcedRest)
-        guard !holdingFidget || heldPose?.name != name else {
-            if heldPose?.until != until { heldPose = (name, until) }
-            scheduleFidgetRelease()
-            return
-        }
-        holdingFidget = true
-        heldPose = (name, until)
-        scheduleFidgetRelease()
     }
 
     private func lockFiniteFidget(ifNeeded pose: PetPose, state: PetState) {
@@ -617,9 +608,26 @@ final class PetDesktopController {
     private func applyCadenceTransition(_ transition: CompanionRhythmTransition) {
         switch transition {
         case .requestSceneOutro:
-            overlay?.finishLooping()
+            let scene = CompanionActivityCadence.scenePoseName(for: lastActivity)
+            if reduceMotion {
+                activityCadence.forceEnterRestIfExitingStuck(sceneName: scene)
+            } else {
+                overlay?.finishLooping()
+            }
+            scheduleExitingFallback(sceneName: scene)
         case .resumeAccompany, .restPoseChanged:
             break
+        }
+    }
+
+    private func scheduleExitingFallback(sceneName: String?) {
+        exitingFallbackTask?.cancel()
+        exitingFallbackTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return }
+            guard let self, self.activityCadence.phase == .exiting else { return }
+            self.activityCadence.forceEnterRestIfExitingStuck(sceneName: sceneName)
+            self.synchronize(force: true)
         }
     }
 
@@ -704,14 +712,12 @@ final class PetDesktopController {
         }
         let now = Date()
         let activityForPose = activityCadence.activityForPose(contextActivity: lastActivity)
-        PetClipPolicy.sustainCompanionLoop = activityCadence.sustainSceneLoop(now: now)
-        let forcedRest = activityCadence.forcedPoseName(at: now)
-        lastRenderedCadencePose = forcedRest
+        let ambientRest = activityCadence.phase == .rest ? activityCadence.forcedPoseName(at: now) : nil
+        lastRenderedCadencePose = ambientRest
         let pose = poseDirector.pose(state: state, idleSeconds: effectiveIdleSeconds(), activity: activityForPose, now: now,
-                                     forcedStateName: forcedRest)
+                                     ambientRestPose: ambientRest)
         lockFiniteFidget(ifNeeded: pose, state: state)
-        play(pose)
-        applyRestPoseHold(forcedRest: forcedRest, now: now)
+        play(pose, now: now)
         if let travel = Self.travelIntent(state: state, pose: pose, blocksTravel: blocksTravel) {
             startTravel(right: travel.right, running: travel.running)
         }
@@ -804,13 +810,17 @@ final class PetDesktopController {
         if activityCadence.shouldSuppressClipFinish(for: name) { return }
         if activityCadence.phase == .exiting,
            let name, CompanionActivityCadence.scenePoseNames.contains(name) {
+            exitingFallbackTask?.cancel()
+            exitingFallbackTask = nil
             activityCadence.sceneOutroFinished(sceneName: name)
             if started { synchronize(force: true) }
             return
         }
         if activityCadence.phase == .rest {
-            activityCadence.notifyRestClipFinished(name)
-            if started { synchronize(force: true) }
+            if let name, CompanionRestTiming.isOncePose(name) {
+                activityCadence.notifyRestClipFinished(name)
+                if started { synchronize(force: true) }
+            }
             return
         }
         if previewingPoseId != nil {
@@ -852,9 +862,14 @@ final class PetDesktopController {
         gaitBudget = nil
     }
 
-    private func play(_ pose: PetPose) {
+    private func play(_ pose: PetPose, now: Date = Date()) {
+        let sustain = activityCadence.sustainSceneLoop(now: now)
+        let rest = activityCadence.phase == .rest
+        let exiting = activityCadence.phase == .exiting
+        let playback = PetClipPlaybackOptions.forState(pose.stateName, companionSustain: sustain, restPeriod: rest,
+                                                       companionExiting: exiting)
         overlay?.play(pose.action, facingRight: pose.facingRight, reaction: pose.reaction,
-                      stateName: pose.stateName, immediate: pose.immediate)
+                      stateName: pose.stateName, immediate: pose.immediate, playback: playback)
     }
 
     private func pullBackIfOffscreen(in bounds: CGRect) {
@@ -885,7 +900,7 @@ final class PetDesktopController {
                 guard self.music.isListening else { return }
                 if self.lastActivity == .music {
                     if self.activityCadence.consumeMusicSwitch(at: Date()) {
-                        _ = self.poseDirector.tickMusic()
+                        _ = self.poseDirector.advanceCompanionMusic()
                         self.synchronize(force: true)
                     }
                 } else if self.music.advance(now: self.musicClock()) {

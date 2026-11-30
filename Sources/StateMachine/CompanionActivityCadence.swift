@@ -93,12 +93,30 @@ struct CompanionActivityCadence {
                 scheduleMusicSwitch()
                 return .resumeAccompany
             }
-            if needsRestPoseRefresh(at: current) {
+            if let until = restCooldownUntil, current >= until {
+                _ = pickRestPose(at: current)
+                return .restPoseChanged
+            }
+            if let until = restPoseUntil, current >= until {
+                if restPose == "idle" || restPose == "waiting" {
+                    _ = pickRestPose(at: current)
+                } else {
+                    restPose = "idle"
+                    restPoseUntil = current.addingTimeInterval(restIdleGap())
+                }
+                return .restPoseChanged
+            }
+            if restPose == nil {
                 _ = pickRestPose(at: current)
                 return .restPoseChanged
             }
         }
         return nil
+    }
+
+    mutating func forceEnterRestIfExitingStuck(sceneName: String?) {
+        guard phase == .exiting else { return }
+        sceneOutroFinished(sceneName: sceneName ?? "watch_tv")
     }
 
     mutating func sceneOutroFinished(sceneName: String?) {
@@ -122,6 +140,7 @@ struct CompanionActivityCadence {
             restPose = "idle"
             restPoseUntil = now().addingTimeInterval(restIdleGap())
             restCooldownUntil = nil
+            pendingAfterOnce = false
         }
     }
 
@@ -205,6 +224,17 @@ struct CompanionActivityCadence {
         "strumming_guitar", "strumming_guitar_2", "play_guitar",
     ]
 
+    static func scenePoseName(for activity: CompanionActivity) -> String? {
+        switch activity {
+        case .video: "watch_tv"
+        case .gaming: "play_game"
+        case .working: "review"
+        case .browsing: "play_phone"
+        case .music: "strumming_guitar"
+        case .none: nil
+        }
+    }
+
     static func avoidedPoses(for activity: CompanionActivity) -> Set<String> {
         switch activity {
         case .video: ["watch_tv"]
@@ -252,16 +282,6 @@ struct CompanionActivityCadence {
         restPoseUntil = nil
         restCooldownUntil = nil
         pendingAfterOnce = false
-    }
-
-    private func needsRestPoseRefresh(at current: Date) -> Bool {
-        if restPose == nil { return true }
-        if pendingAfterOnce, let until = restCooldownUntil, current >= until {
-            return true
-        }
-        if let until = restPoseUntil, current >= until { return true }
-        if restPoseUntil == nil, restCooldownUntil == nil, restPose != nil { return false }
-        return false
     }
 
   @discardableResult

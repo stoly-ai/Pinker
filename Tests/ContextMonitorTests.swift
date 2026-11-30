@@ -189,6 +189,68 @@ final class ContextMonitorTests: XCTestCase {
     }
 
     @MainActor
+    func testUntrustedBrowserForegroundAudioSignalsVideo() {
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.apple.Safari", pid: 88) },
+            isTrusted: { false },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in true },
+            isMeeting: { false }
+        )) { _ in }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(monitor.lastSnapshot.signal, .watchingVideo)
+    }
+
+    @MainActor
+    func testUntrustedBrowserMutedDoesNotSignalVideo() {
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.apple.Safari", pid: 88) },
+            isTrusted: { false },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in false },
+            activeOutputBundleIDs: { [] },
+            isMeeting: { false }
+        )) { _ in }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertNil(monitor.lastSnapshot.signal)
+    }
+
+    @MainActor
+    func testUntrustedBrowserAudioSuppressedDoesNotSignalVideo() {
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.apple.Safari", pid: 88) },
+            isTrusted: { false },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in true },
+            isMeeting: { false }
+        )) { _ in }
+        monitor.start()
+        monitor.suppressAudio(true)
+        defer { monitor.stop() }
+        XCTAssertNil(monitor.lastSnapshot.signal)
+    }
+
+    @MainActor
+    func testUntrustedBrowserMeetingBlocksAudioFallback() {
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { .init(bundleID: "com.apple.Safari", pid: 88) },
+            isTrusted: { false },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in true },
+            isMeeting: { true }
+        )) { _ in }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertNil(monitor.lastSnapshot.signal)
+    }
+
+    @MainActor
     func testBrowserOutputWithoutReadableTitleSignalsVideo() {
         let monitor = ContextMonitor(sources: .init(
             foreground: { .init(bundleID: "com.citrolabs.ego.lite", pid: 77) },

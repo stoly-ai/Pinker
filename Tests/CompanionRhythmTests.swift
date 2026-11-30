@@ -2,10 +2,6 @@ import XCTest
 @testable import PixelPet
 
 final class CompanionRhythmTests: XCTestCase {
-    override func tearDown() {
-        PetClipPolicy.sustainCompanionLoop = false
-        super.tearDown()
-    }
 
     func testRestWeightsSumToOneHundred() {
         XCTAssertEqual(CompanionActivityCadence.totalWeight(CompanionActivityCadence.restBaseWeights), 100)
@@ -86,20 +82,67 @@ final class CompanionRhythmTests: XCTestCase {
         XCTAssertFalse(cadence.sustainSceneLoop())
     }
 
-    func testSustainCompanionLoopDisablesTimedSceneClips() {
-        PetClipPolicy.sustainCompanionLoop = true
-        defer { PetClipPolicy.sustainCompanionLoop = false }
+    func testCompanionPlaybackOptionsUseUntilToldWithoutTimedCap() {
         for pose in CompanionActivityCadence.scenePoseNames {
-            XCTAssertNil(PetClipPolicy.timedLoopSeconds(for: pose))
-            XCTAssertEqual(PetClipPolicy.mode(for: pose), .forever)
+            let opts = PetClipPlaybackOptions.forState(pose, companionSustain: true, restPeriod: false)
+            XCTAssertEqual(opts.loopMode, .untilTold)
+            XCTAssertNil(opts.timedLoopSeconds)
         }
-        XCTAssertEqual(PetClipPolicy.timedLoopSeconds(for: "eat"), 8)
+        XCTAssertEqual(PetClipPlaybackOptions.forState("eat", companionSustain: false, restPeriod: false).timedLoopSeconds, 8)
+        XCTAssertEqual(PetClipPlaybackOptions.forState("eat", companionSustain: false, restPeriod: true).timedLoopSeconds, nil)
     }
 
-    func testDesktopCheerJumpUnaffectedWhenCompanionSustainOff() {
-        PetClipPolicy.sustainCompanionLoop = false
+    func testDesktopCheerJumpUnaffectedByCompanionOptions() {
         XCTAssertTrue(PetPoseDirector.shouldCheerJump(after: "play_game", roll: 0))
         XCTAssertFalse(PetPoseDirector.shouldCheerJump(after: "play_game", roll: 0.9))
+    }
+
+    func testCompanionUntilToldFinishesOutroAfterRequestFinish() throws {
+        let pack = try PetPackLoader.bundled()
+        let tv = try XCTUnwrap(pack.stateClips["watch_tv"])
+        var seq = PetClipSequencer(from: nil, to: tv, immediate: false, mode: .untilTold)
+        var guardCount = 0
+        while !seq.looping, guardCount < 50 { _ = seq.advance(); guardCount += 1 }
+        for _ in 0..<tv.loop.count * 2 { _ = seq.advance() }
+        XCTAssertFalse(seq.isFinished)
+        seq.requestFinish()
+        guardCount = 0
+        while !seq.isFinished, guardCount < 5000 {
+            _ = seq.advance()
+            guardCount += 1
+        }
+        XCTAssertTrue(seq.isFinished)
+        XCTAssertFalse(tv.end.isEmpty)
+    }
+
+    func testRestMiniActionReturnsToIdleBeforeNextPick() {
+        let clock = FixedDateClock(start: Date(timeIntervalSince1970: 5_000_000))
+        var cadence = CompanionActivityCadence(random: { 0 }, now: { clock.now })
+        cadence.adopt(contextActivity: .video)
+        clock.advance(by: CompanionActivityCadence.accompanyDuration)
+        XCTAssertEqual(cadence.tick(contextActivity: .video), .requestSceneOutro)
+        cadence.sceneOutroFinished(sceneName: "watch_tv")
+        let first = cadence.forcedPoseName(at: clock.now)
+        XCTAssertNotEqual(first, "idle")
+        clock.advance(by: 11)
+        XCTAssertEqual(cadence.tick(contextActivity: .video), .restPoseChanged)
+        XCTAssertEqual(cadence.forcedPoseName(at: clock.now), "idle")
+    }
+
+    func testCompanionMusicSwitchChangesVariant() {
+        var director = PetPoseDirector()
+        director.resetMusic()
+        XCTAssertEqual(director.musicPose.stateName, "strumming_guitar")
+        let next = director.advanceCompanionMusic()
+        XCTAssertNotEqual(next.stateName, "strumming_guitar")
+    }
+
+    func testAmbientRestDoesNotOverrideDraggingOrAI() {
+        var director = PetPoseDirector()
+        let drag = director.pose(state: .dragging, idleSeconds: 0, activity: .none, now: Date(), ambientRestPose: "eat")
+        XCTAssertEqual(drag.stateName, "drag")
+        let ai = director.pose(state: .ai(.speaking), idleSeconds: 0, activity: .video, now: Date(), ambientRestPose: "eat")
+        XCTAssertEqual(ai.stateName, "waving")
     }
 
     func testRestTimingBuckets() {

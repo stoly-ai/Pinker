@@ -89,9 +89,26 @@ struct PetPoseDirector {
         return musicPose
     }
 
+    mutating func advanceCompanionMusic() -> PetPose {
+        let current = musicPose.stateName ?? "strumming_guitar"
+        let roll = random()
+        let next: String
+        switch current {
+        case "strumming_guitar":
+            next = roll < 0.85 ? "strumming_guitar_2" : "play_guitar"
+        case "strumming_guitar_2":
+            next = roll < 0.85 ? "strumming_guitar" : "play_guitar"
+        case "play_guitar":
+            next = roll < 0.5 ? "strumming_guitar" : "strumming_guitar_2"
+        default:
+            next = "strumming_guitar_2"
+        }
+        musicPose = PetPose.named(next)
+        return musicPose
+    }
+
     mutating func pose(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
-              now: Date, calendar: Calendar = .current, forcedStateName: String? = nil) -> PetPose {
-        if let forcedStateName { return PetPose.named(forcedStateName) }
+              now: Date, calendar: Calendar = .current, ambientRestPose: String? = nil) -> PetPose {
         if scenePose(activity) != nil || state != .idle(.daydreaming) {
             fidgetPose = nil
         }
@@ -116,7 +133,7 @@ struct PetPoseDirector {
             return PetPose.named("waving")
         case .context:
             return ambient(state: .idle(.breathing), idleSeconds: idleSeconds, activity: activity,
-                           now: now, calendar: calendar)
+                           now: now, calendar: calendar, ambientRestPose: ambientRestPose)
         case .idle(.walking(let right)):
             if let scene = scenePose(activity) { return scene }
             if Self.isLateNight(now, calendar: calendar), idleSeconds >= Self.awayAfter {
@@ -130,7 +147,8 @@ struct PetPoseDirector {
             }
             return PetPose.semantic(right ? "run_right" : "run_left")
         case .idle(.breathing), .idle(.daydreaming):
-            return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar)
+            return ambient(state: state, idleSeconds: idleSeconds, activity: activity, now: now, calendar: calendar,
+                           ambientRestPose: ambientRestPose)
         }
     }
 
@@ -150,7 +168,8 @@ struct PetPoseDirector {
     }
 
     private mutating func ambient(state: PetState, idleSeconds: TimeInterval, activity: CompanionActivity,
-                         now: Date, calendar: Calendar) -> PetPose {
+                         now: Date, calendar: Calendar, ambientRestPose: String?) -> PetPose {
+        if let ambientRestPose { return PetPose.named(ambientRestPose) }
         if let scene = scenePose(activity) { return scene }
         if Self.isLateNight(now, calendar: calendar) {
             if idleSeconds >= Self.awayAfter { return PetPose.named("waiting") }

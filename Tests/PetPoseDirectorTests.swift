@@ -35,7 +35,39 @@ final class PetPoseDirectorTests: XCTestCase {
         XCTAssertEqual(director.pose(state: .ai(.runningTool), idleSeconds: 0, activity: .none, now: day(15)).stateName, "review")
         XCTAssertEqual(director.pose(state: .context(.watchingVideo), idleSeconds: 0, activity: .video, now: day(15)).stateName, "watch_tv")
         XCTAssertEqual(director.pose(state: .reaction(.surprised), idleSeconds: 0, activity: .none, now: day(15)).stateName, "failed")
-        XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .none, now: day(23, minute: 40)).stateName, "waiting")
+        XCTAssertEqual(director.pose(state: .idle(.breathing), idleSeconds: 0, activity: .none, now: day(23, minute: 40)).stateName, "idle")
+    }
+
+    func testLateNightWaitingOnlyAfterFiveMinutesIdle() {
+        var director = PetPoseDirector(random: { 0.9 }, firstSoloAfter: 3)
+        XCTAssertEqual(
+            director.pose(state: .idle(.breathing), idleSeconds: 299, activity: .none, now: day(23, minute: 40)).stateName,
+            "idle"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.walking(right: true)), idleSeconds: 0, activity: .none, now: day(23, minute: 40)).action,
+            .walk
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.daydreaming), idleSeconds: 10, activity: .none, now: day(1)).stateName,
+            "strumming_guitar_2"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.breathing), idleSeconds: 300, activity: .none, now: day(23, minute: 40)).stateName,
+            "waiting"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.breathing), idleSeconds: 300, activity: .none, now: day(2, minute: 59)).stateName,
+            "waiting"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.breathing), idleSeconds: 300, activity: .none, now: day(15)).stateName,
+            "play_game"
+        )
+        XCTAssertEqual(
+            director.pose(state: .idle(.breathing), idleSeconds: 400, activity: .working, now: day(23, minute: 50)).stateName,
+            "review"
+        )
     }
 
     func testMusicRotatesLightStrumThenInsertsOneGuitarSolo() {

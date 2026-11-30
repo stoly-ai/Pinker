@@ -234,12 +234,41 @@ final class PetDesktopInteractionTests: XCTestCase {
 
     @MainActor
     func testBrowserAndDesktopActivityIgnoreStaleWorkSignal() {
-        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .browsing)
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .working)
         XCTAssertEqual(PetDesktopController.activity(signal: .watchingVideo, bundleID: "com.apple.Safari"), .video)
         XCTAssertEqual(PetDesktopController.activity(signal: nil, bundleID: "com.apple.Safari"), .browsing)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.electron.lark"), .working)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.finder"), .none)
         XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: nil), .none)
+    }
+
+    @MainActor
+    func testCodingAppsAndBrowserWorkMapToReviewNotPhone() throws {
+        let noon = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 15))!
+        let domain = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let desktop = PetDesktopController(defaults: defaults)
+
+        for id in ["com.google.antigravity", "com.anysphere.sand", "com.electron.lark", "com.jetbrains.intellij"] {
+            XCTAssertEqual(PetDesktopController.activity(signal: nil, bundleID: id), .working, id)
+            XCTAssertEqual(
+                desktop.poseNameAfterForegroundForTests(bundleID: id, signal: nil, idleSeconds: 0, now: noon),
+                "review",
+                id
+            )
+        }
+        XCTAssertEqual(PetDesktopController.activity(signal: .working, bundleID: "com.apple.Safari"), .working)
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.Safari", signal: .working,
+                                                    idleSeconds: 0, now: noon),
+            "review"
+        )
+        XCTAssertEqual(
+            desktop.poseNameAfterForegroundForTests(bundleID: "com.apple.Safari", signal: nil,
+                                                    idleSeconds: 0, now: noon),
+            "play_phone"
+        )
     }
 
     @MainActor

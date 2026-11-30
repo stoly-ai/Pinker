@@ -30,6 +30,24 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertTrue(rules.isGame(bundleID: "com.valvesoftware.steam"))
         XCTAssertTrue(rules.isGame(bundleID: "studio.example.game", category: "public.app-category.games"))
         XCTAssertFalse(rules.isGame(bundleID: "com.apple.Safari", category: "public.app-category.productivity"))
+        XCTAssertEqual(rules.appSignal(bundleID: "com.google.antigravity"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.anysphere.sand"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.electron.lark"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.jetbrains.intellij"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.cursor.cursor"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "dev.zed.zed"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.exafunction.windsurf"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.trae.app"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.bytedance.trae"), .working)
+        XCTAssertEqual(rules.appSignal(bundleID: "com.microsoft.vscodeinsiders"), .working)
+        XCTAssertEqual(
+            rules.appSignal(bundleID: "dev.example.unknownide",
+                            category: "public.app-category.developer-tools"),
+            .working
+        )
+        XCTAssertTrue(rules.isOwnApp("ai.stoly.PixelPet"))
+        XCTAssertTrue(rules.isDesktopShell("com.apple.finder"))
+        XCTAssertTrue(rules.isDesktopShell("com.apple.dock"))
     }
 
     @MainActor
@@ -141,5 +159,33 @@ final class ContextMonitorTests: XCTestCase {
 
         monitor.suppressAudio(true)
         XCTAssertEqual(signals, [.listeningToMusic, .working, nil, .listeningToMusic, nil])
+    }
+
+    @MainActor
+    func testOwnAppKeepsForegroundAndDesktopShellClearsToIdle() {
+        var frontmost = ContextMonitor.Foreground(bundleID: "com.apple.dt.Xcode", pid: 20)
+        var signals: [PetContextSignal?] = []
+        let monitor = ContextMonitor(sources: .init(
+            foreground: { frontmost },
+            isTrusted: { true },
+            windowTitle: { _ in nil },
+            idleSeconds: { 0 },
+            outputActiveForApp: { _, _ in false },
+            activeOutputBundleIDs: { [] }
+        )) { signals.append($0) }
+        monitor.start()
+        defer { monitor.stop() }
+        XCTAssertEqual(signals, [.working])
+        XCTAssertEqual(monitor.lastSnapshot.bundleID, "com.apple.dt.Xcode")
+
+        frontmost = ContextMonitor.Foreground(bundleID: "ai.stoly.PixelPet", pid: 1)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.working])
+        XCTAssertEqual(monitor.lastSnapshot.bundleID, "com.apple.dt.Xcode")
+
+        frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.working, nil])
+        XCTAssertNil(monitor.lastSnapshot.bundleID)
     }
 }

@@ -73,19 +73,86 @@ final class ManagementWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+enum ManagementSection: String, CaseIterable, Identifiable {
+    case memory = "记忆本"
+    case tools = "情境与工具"
+    case model = "模型与外观"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .memory: return "book.closed"
+        case .tools: return "slider.horizontal.3"
+        case .model: return "cpu"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .memory: return "关于我、待办与复习卡"
+        case .tools: return "宠物、开机与睡眠整理"
+        case .model: return "云端模型与权限诊断"
+        }
+    }
+}
+
 struct ManagementRootView: View {
     @Bindable var memory: MemoryBookModel
     @Bindable var settings: SettingsModel
+    @State private var section: ManagementSection = .memory
 
     var body: some View {
-        TabView {
-            MemoryBookView(model: memory)
-                .tabItem { Label("记忆本", systemImage: "book") }
-            SettingsToolsView(model: settings)
-                .tabItem { Label("情境与工具", systemImage: "slider.horizontal.3") }
-            SettingsModelView(model: settings)
-                .tabItem { Label("模型与外观", systemImage: "cpu") }
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            Group {
+                switch section {
+                case .memory:
+                    MemoryBookView(model: memory)
+                case .tools:
+                    SettingsToolsView(model: settings)
+                case .model:
+                    SettingsModelView(model: settings)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 560, minHeight: 460)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(ManagementSection.allCases) { item in
+                Button {
+                    section = item
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 18)
+                        Text(item.rawValue)
+                            .font(.system(size: 13, weight: section == item ? .semibold : .regular))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(section == item ? Color.accentColor.opacity(0.16) : .clear)
+                    )
+                    .foregroundStyle(section == item ? Color.accentColor : Color.primary)
+                }
+                .buttonStyle(.plain)
+                .help(item.detail)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 16)
+        .frame(width: 152)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 }

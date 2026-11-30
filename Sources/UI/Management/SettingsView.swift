@@ -20,7 +20,6 @@ final class SettingsModel {
     var runSleepNow: () async -> Void
     var loadDiagnostics: () async -> DiagnosticReport
     private let defaults: UserDefaults
-    private var privacyAcknowledged: Bool
 
     init(models: ModelSettingsModel, defaults: UserDefaults = .standard,
          petName: @escaping () -> String = { "后藤一里" },
@@ -35,7 +34,6 @@ final class SettingsModel {
         self.defaults = defaults
         sleepEnabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
         writeDailyJournal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
-        privacyAcknowledged = defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy)
         self.petName = petName
         self.loginEnabled = loginEnabled
         self.setLoginEnabled = setLoginEnabled
@@ -57,7 +55,7 @@ final class SettingsModel {
 
     func setSleepEnabled(_ enabled: Bool) {
         guard enabled != sleepEnabled else { return }
-        if enabled && !privacyAcknowledged {
+        if enabled && !defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy) {
             showPrivacyNotice = true
             return
         }
@@ -67,7 +65,6 @@ final class SettingsModel {
     }
 
     func acknowledgePrivacyAndEnable() {
-        privacyAcknowledged = true
         showPrivacyNotice = false
         defaults.set(true, forKey: ModelPreferenceKey.sleepPrivacy)
         setSleepEnabled(true)

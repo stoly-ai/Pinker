@@ -486,6 +486,56 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertEqual(cards.first?.stage, 1)
     }
 
+    func testHighConfidenceCannotMergeDefinitionAndComparison() async throws {
+        let store = try makeStore()
+        let definition = try await store.addReviewCard(topic: "RAG", question: "RAG 的定义是什么？", answer: "先检索后生成", at: date)
+        let comparison = try await store.addReviewCard(topic: "RAG", question: "RAG 与微调的区别？", answer: "先检索后生成", at: date)
+        try await store.recordTurn(makeTurn(id: "different-questions", text: "学习 RAG 和微调"))
+        let body = """
+        {"upserts":[],"removeIDs":[],"reviewMerges":[{"firstID":"\(definition.id)","secondID":"\(comparison.id)","confidence":"high"}]}
+        """
+        let engine = makeEngine(store: store, mock: MockLLM { _ in Self.stream([body]) })
+        guard case .completed(let report) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertEqual(report.reviewCardsMerged, 0)
+        let cards = try await store.listReviewCards()
+        XCTAssertEqual(cards, [definition, comparison])
+    }
+
+    func testUndoRestoresFirstSnapshotAfterRetryOfSameBatch() async throws {
+        let store = try makeStore()
+        try await store.recordTurn(makeTurn(id: "retry-study", text: "学习 RAG 和智能体"))
+        let first = MockLLM { _ in Self.stream([
+            #"{"upserts":[{"text":"喜欢学新概念","category":"preference"}],"removeIDs":[],"reviewAdditions":[{"topic":"RAG","question":"先做什么？","answer":"检索资料","sourceTurnIDs":["retry-study"]}]}"#,
+        ]) }
+        let engine = makeEngine(store: store, mock: first)
+        let injected = FailOnSecondCall()
+        engine.onBeforeMutation = { try await injected.fire() }
+        guard case .completed(let interrupted) = try await engine.runNow() else { return XCTFail() }
+        XCTAssertNotNil(interrupted.partialFailure)
+        XCTAssertEqual(interrupted.aboutEntriesWritten, 1)
+        XCTAssertEqual(interrupted.reviewCardsAdded, 1)
+        let beforeRetry = try await store.distillationWatermark()
+        XCTAssertNil(beforeRetry)
+
+        let reopened = try makeStore()
+        let second = MockLLM { _ in Self.stream([
+            #"{"upserts":[],"removeIDs":[],"reviewAdditions":[{"topic":"智能体","question":"能做什么？","answer":"调用工具","sourceTurnIDs":["retry-study"]}]}"#,
+        ]) }
+        guard case .completed(let retried) = try await makeEngine(store: reopened, mock: second).runNow() else {
+            return XCTFail()
+        }
+        XCTAssertEqual(retried.reviewCardsAdded, 1)
+        let cards = try await reopened.listReviewCards()
+        XCTAssertEqual(cards.map(\.topic), ["RAG", "智能体"])
+        let watermark = try await reopened.distillationWatermark()
+        XCTAssertEqual(watermark?.messageID, "retry-study")
+        let undone = try await reopened.undoLastConsolidation()
+        XCTAssertTrue(undone)
+        let restored = try await reopened.listReviewCards()
+        let about = try await reopened.listAboutMe()
+        XCTAssertTrue(restored.isEmpty && about.isEmpty)
+    }
+
     func testLightweightConsolidationDeduplicatesAdvancesWatermarkAndUndoPreservesLaterAdditions() async throws {
         let store = try makeStore()
         let outdated = try await store.upsertAboutMe(AboutMeEntry(text: "在赶周报", category: .status, updatedAt: date))

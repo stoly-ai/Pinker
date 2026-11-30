@@ -337,6 +337,11 @@ final class ChatExperience {
 
     private func consolidateNow() async {
         guard let container, let settingsModel else { return }
+        guard container.hasCloudSleepConsent() else {
+            settingsModel.setSleepEnabled(false)
+            settingsModel.showPrivacyNotice = true
+            return
+        }
         if settingsModel.consolidating {
             let text = Self.sleepMessage(.busy)
             settingsModel.sleepHint = text

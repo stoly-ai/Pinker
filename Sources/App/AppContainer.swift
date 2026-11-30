@@ -168,6 +168,7 @@ final class AppContainer {
     }
 
     func consolidateNow(enabled: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+        guard enabled, hasCloudSleepConsent() else { return .disabled }
         if consolidating { return .busy }
         consolidating = true
         defer { consolidating = false }
@@ -179,13 +180,27 @@ final class AppContainer {
         journal: Bool,
         shouldContinue: (@Sendable () async -> Bool)? = nil
     ) async throws -> SleepConsolidationResult {
+        guard enabled, hasCloudSleepConsent() else { return .disabled }
         if consolidating { return .busy }
         consolidating = true
         defer { consolidating = false }
         return try await makeConsolidator(
             enabled: enabled,
             journal: journal
-        ).runAutomatically(shouldContinue: shouldContinue)
+        ).runAutomatically(shouldContinue: { [weak self] in
+            guard await self?.hasCloudSleepConsent() == true else { return false }
+            return await shouldContinue?() ?? true
+        })
+    }
+
+    func hasCloudSleepConsent() -> Bool {
+        guard defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy) else {
+            if defaults.bool(forKey: ModelPreferenceKey.sleepEnabled) {
+                defaults.set(false, forKey: ModelPreferenceKey.sleepEnabled)
+            }
+            return false
+        }
+        return true
     }
 
     private func makeConsolidator(
@@ -199,9 +214,14 @@ final class AppContainer {
             highConfidenceThreshold: 0.8,
             idleThreshold: 10 * 60
         )
+        let transport = customTransport ?? .urlSession()
+        let authorizedTransport = LLMTransport { [weak self] request in
+            guard await self?.hasCloudSleepConsent() == true else { throw CancellationError() }
+            return try await transport.fetch(request)
+        }
         return SleepConsolidator(
             store: memory,
-            client: LLMClient(configuration: configuration, transport: customTransport ?? .urlSession()),
+            client: LLMClient(configuration: configuration, transport: authorizedTransport),
             policy: policy
         )
     }

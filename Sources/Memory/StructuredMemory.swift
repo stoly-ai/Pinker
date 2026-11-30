@@ -69,6 +69,36 @@ private extension ReviewCard {
         return Set(names.map(normalized).filter { $0.count >= 2 })
     }
 
+    private var canonicalQuestion: (text: String, mentionsTopic: Bool) {
+        let punctuation = CharacterSet(charactersIn: "?？。.!！")
+        var text = normalized(question).trimmingCharacters(in: punctuation)
+        var mentionsTopic = false
+        for key in topicKeys.sorted(by: { ($0.count, $0) > ($1.count, $1) }) {
+            let literal = NSRegularExpression.escapedPattern(for: key)
+            let pattern = key.utf8.allSatisfy { $0 < 128 }
+                ? "(?<![a-z0-9_])" + literal + "(?![a-z0-9_])" : literal
+            let replaced = text.replacingOccurrences(of: pattern, with: "§", options: .regularExpression)
+            if replaced != text { mentionsTopic = true }
+            text = replaced
+        }
+        text = text.filter { !$0.isWhitespace }
+        if ["§是什么", "什么是§", "§做什么", "§的定义", "§的定义是什么", "§定义是什么"].contains(text) {
+            text = "§的定义"
+        }
+        return (text, mentionsTopic)
+    }
+
+    func eligibleForAutomaticMerge(with other: ReviewCard) -> Bool {
+        let first = canonicalQuestion
+        let second = other.canonicalQuestion
+        guard first.text.count >= 3, first.text == second.text else { return false }
+        if !topicKeys.isDisjoint(with: other.topicKeys) { return true }
+        let firstAnswer = normalized(answer)
+        // A matching definition and substantive answer support two names for the same concept.
+        return first.text == "§的定义" && first.mentionsTopic && second.mentionsTopic &&
+            firstAnswer.count >= 6 && firstAnswer == normalized(other.answer)
+    }
+
     func duplicates(_ other: ReviewCard) -> Bool {
         let punctuation = CharacterSet(charactersIn: "?？。.!！")
         let first = normalized(question).trimmingCharacters(in: punctuation)
@@ -106,6 +136,7 @@ private struct AboutMemory: Codable {
     struct Snapshot: Codable {
         var before: [AboutMeEntry]
         var after: [AboutMeEntry]
+        var batchID: String? = nil
         var reviewsBefore: [ReviewCard]? = nil
         var reviewsAfter: [ReviewCard]? = nil
     }
@@ -385,7 +416,7 @@ extension MarkdownMemoryStore {
 
     func applyStructuredConsolidation(
         _ entries: [AboutMeEntry], baseline: [AboutMeEntry], reviewBaseline: [ReviewCard],
-        additions: [ReviewCardDraft], merges: [ReviewCardMerge], at date: Date, expectedClearGeneration: Int
+        additions: [ReviewCardDraft], merges: [ReviewCardMerge], at date: Date, batchID: String, expectedClearGeneration: Int
     ) async throws -> (about: Int, added: Int, merged: Int) {
         try withStructuredMemory(generation: expectedClearGeneration) {
             let original = try aboutMemory()
@@ -404,7 +435,8 @@ extension MarkdownMemoryStore {
                 for merge in merges where merge.confidence == "high" && merge.firstID != merge.secondID {
                     guard let first = after.first(where: { $0.id == merge.firstID }),
                           let second = after.first(where: { $0.id == merge.secondID }),
-                          versions[first.id] == first, versions[second.id] == second else { continue }
+                          versions[first.id] == first, versions[second.id] == second,
+                          first.eligibleForAutomaticMerge(with: second) else { continue }
                     let firstProgress = (first.mastered ? 1 : 0, first.stage)
                     let secondProgress = (second.mastered ? 1 : 0, second.stage)
                     let keepFirst = firstProgress > secondProgress ||
@@ -425,9 +457,21 @@ extension MarkdownMemoryStore {
             }
             guard about > 0 || added > 0 || merged > 0 else { return (0, 0, 0) }
             let reviewChanged = before != after
-            value.snapshot = AboutMemory.Snapshot(before: baseline, after: entries,
-                                                  reviewsBefore: reviewChanged ? before : nil,
-                                                  reviewsAfter: reviewChanged ? after : nil)
+            let previous = original.snapshot.flatMap { $0.batchID == batchID ? $0 : nil }
+            let aboutBefore = try previous.map { try restoring($0.before, after: $0.after, current: baseline) }
+                ?? baseline
+            var reviewsBefore = previous?.reviewsBefore
+            var reviewsAfter = previous?.reviewsAfter
+            if reviewChanged {
+                if let oldBefore = reviewsBefore, let oldAfter = reviewsAfter {
+                    reviewsBefore = try restoring(oldBefore, after: oldAfter, current: before)
+                } else {
+                    reviewsBefore = before
+                }
+                reviewsAfter = after
+            }
+            value.snapshot = AboutMemory.Snapshot(before: aboutBefore, after: entries, batchID: batchID,
+                                                  reviewsBefore: reviewsBefore, reviewsAfter: reviewsAfter)
             value.entries = entries
             try saveConsolidation(value, original: original, reviews: reviewChanged ? after : nil)
             return (about, added, merged)

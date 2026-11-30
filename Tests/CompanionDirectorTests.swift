@@ -461,6 +461,7 @@ final class CompanionDirectorTests: XCTestCase {
         let suite = "PixelPet.Tests.RestartIdleSleep.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepPrivacy)
         defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -497,6 +498,7 @@ final class CompanionDirectorTests: XCTestCase {
         let suite = "PixelPet.Tests.CancelIdleSleep.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepPrivacy)
         defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

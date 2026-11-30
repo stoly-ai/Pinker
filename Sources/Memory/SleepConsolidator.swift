@@ -290,10 +290,12 @@ final class SleepConsolidator: @unchecked Sendable {
         let additions = (plan.reviewAdditions ?? []).prefix(12).filter {
             !$0.sourceTurnIDs.isEmpty && $0.sourceTurnIDs.allSatisfy(sourceIDs.contains)
         }.map { ReviewCardDraft(topic: $0.topic, question: $0.question, answer: $0.answer, aliases: $0.aliases) }
+        let batchData = try JSONEncoder().encode(batch.map { [$0.turn.user.id, $0.contentHash] })
+        let batchID = SHA256.hash(data: batchData).map { String(format: "%02x", $0) }.joined()
         try await checkpoint(automaticCheck)
         let result = try await store.applyStructuredConsolidation(
             entries, baseline: baseline, reviewBaseline: reviewBaseline, additions: additions,
-            merges: Array((plan.reviewMerges ?? []).prefix(12)), at: last.turn.user.timestamp,
+            merges: Array((plan.reviewMerges ?? []).prefix(12)), at: last.turn.user.timestamp, batchID: batchID,
             expectedClearGeneration: generation
         )
         let written = result.about

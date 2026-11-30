@@ -79,14 +79,14 @@ final class ModelSettingsModel {
         self.transport = transport
         let oldLocalOnlyKey = "PixelPet.sleep.localOllamaOnly"
         let oldPrivacyKey = "PixelPet.sleep.privacyAcknowledged"
-        if let previousConsent = defaults.object(forKey: oldPrivacyKey) as? Bool {
-            if defaults.object(forKey: oldLocalOnlyKey) as? Bool ?? true {
+        let wasLocalOnly = defaults.bool(forKey: oldLocalOnlyKey)
+        if wasLocalOnly || !defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy) {
+            if defaults.bool(forKey: ModelPreferenceKey.sleepEnabled) {
                 defaults.set(false, forKey: ModelPreferenceKey.sleepEnabled)
-            } else {
-                defaults.set(previousConsent, forKey: ModelPreferenceKey.sleepPrivacy)
             }
-            defaults.removeObject(forKey: oldPrivacyKey)
+            defaults.removeObject(forKey: ModelPreferenceKey.sleepPrivacy)
         }
+        defaults.removeObject(forKey: oldPrivacyKey)
         defaults.removeObject(forKey: oldLocalOnlyKey)
         let rawPreset = defaults.string(forKey: ModelPreferenceKey.preset)
         let retiredPreset = rawPreset == "ollama"

@@ -124,6 +124,44 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyLocalSleepWithoutConsentDisablesMigrationAndBlocksBothRequests() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "PixelPet.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        defaults.set(true, forKey: "PixelPet.sleep.localOllamaOnly")
+        let keys = InMemoryAPIKeyStore()
+        try keys.save("test-only", for: "https://api.openai.com")
+        let container = try AppContainer(
+            memoryDirectory: root.appendingPathComponent("Memory"), runtimeDirectory: root.appendingPathComponent("Runtime"),
+            keys: keys, defaults: defaults, transport: LLMTransport { _ in
+                XCTFail("没有云端同意时不能发送请求")
+                throw URLError(.unsupportedURL)
+            }, startWatcher: false
+        )
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
+        XCTAssertNil(defaults.object(forKey: "PixelPet.sleep.localOllamaOnly"))
+        let now = Date(timeIntervalSince1970: 1_796_000_000)
+        try await container.memory.recordTurn(ConversationTurn(
+            sessionID: "migration", user: ConversationMessage(id: "u-migration", text: "合成数据", timestamp: now),
+            assistant: ConversationMessage(id: "a-migration", text: "回复", timestamp: now)
+        ))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let automatic = try await container.consolidateAutomatically(enabled: true, journal: false)
+        XCTAssertEqual(automatic, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+        let manual = try await container.consolidateNow(enabled: true, journal: false)
+        XCTAssertEqual(manual, .disabled)
+        XCTAssertFalse(defaults.bool(forKey: ModelPreferenceKey.sleepEnabled))
+        let watermark = try await container.memory.distillationWatermark()
+        XCTAssertNil(watermark)
+    }
+
+    @MainActor
     func testStoredOllamaPresetMigratesToCloudPreset() async throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

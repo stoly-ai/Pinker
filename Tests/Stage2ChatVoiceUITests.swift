@@ -248,6 +248,16 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertTrue(report.network.contains("ATS"))
         XCTAssertTrue(report.accessibility.contains("未授权"))
         XCTAssertEqual(settings.diagnostics, report)
+        let https = DiagnosticReport.make(
+            accessibilityTrusted: true,
+            baseURL: URL(string: "https://api.example.com/v1")
+        )
+        XCTAssertEqual(https.network, "当前地址走 HTTPS")
+        XCTAssertEqual(https.accessibility, "辅助功能已授权")
+        XCTAssertEqual(
+            DiagnosticReport.make(accessibilityTrusted: false, baseURL: nil).network,
+            "还没有模型地址"
+        )
     }
 
     @MainActor

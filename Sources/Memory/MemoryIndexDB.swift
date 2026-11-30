@@ -277,6 +277,15 @@ final class MemoryIndexDB: Sendable {
         }
     }
 
+    func replaceDocuments(path: String, documents: [MemoryDocument]) throws {
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM documents WHERE path = ?", arguments: [path])
+            for document in documents {
+                try DocumentRow(document: document, tokens: Self.tokens(for: document)).insert(db)
+            }
+        }
+    }
+
     func removeDocuments(path: String) throws {
         try queue.write { db in
             try db.execute(sql: "DELETE FROM documents WHERE path = ?", arguments: [path])

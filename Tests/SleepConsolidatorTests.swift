@@ -51,7 +51,8 @@ final class SleepConsolidatorTests: XCTestCase {
                 endpoint: URL(string: raw)!,
                 policy: policy(enabled: true, journal: false, localOnly: true),
                 conditions: FixedConsolidationCondition(ready: true),
-                localTransport: SSETransport(body: Self.quietPlan()).transport
+                localTransport: SSETransport(body: Self.quietPlan()).transport,
+                legacyMode: true
             )
             let rejected = try await engine.runNow()
             XCTAssertEqual(rejected, .rejectedRemoteEndpoint)
@@ -67,7 +68,8 @@ final class SleepConsolidatorTests: XCTestCase {
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: false, localOnly: true),
             conditions: FixedConsolidationCondition(ready: true),
-            localTransport: SSETransport(body: Self.quietPlan(), seen: seen).transport
+            localTransport: SSETransport(body: Self.quietPlan(), seen: seen).transport,
+            legacyMode: true
         )
         let done = try await local.runNow()
         guard case .completed = done else {
@@ -219,7 +221,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: broken,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         do {
             _ = try await engine.runNow()
@@ -238,7 +241,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: failing,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         do {
             _ = try await failedEngine.runNow()
@@ -260,7 +264,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: ok,
             endpoint: URL(string: "http://localhost:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         _ = try await wrote.runNow()
         let files = try journalFiles()
@@ -532,7 +537,8 @@ final class SleepConsolidatorTests: XCTestCase {
                 localModelName: "pet-local"
             ),
             conditions: FixedConsolidationCondition(ready: true),
-            localTransport: SSETransport(body: Self.quietPlan(), seen: seen, captured: captured).transport
+            localTransport: SSETransport(body: Self.quietPlan(), seen: seen, captured: captured).transport,
+            legacyMode: true
         )
         let done = try await engine.runNow()
         guard case .completed = done else {
@@ -819,7 +825,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: ScriptedLLM { _ in oldPlan },
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         older.onBeforeMutation = { await hold.wait() }
         let paused = Task { try await older.runNow() }
@@ -1071,7 +1078,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: llm,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         let gate = FailGate(failAt: 1)
         engine.onBeforeMutation = { try gate.check() }
@@ -1102,7 +1110,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: ScriptedLLM { _ in plan },
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: true, journal: true, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: true)
+            conditions: FixedConsolidationCondition(ready: true),
+            legacyMode: true
         )
         live.onBeforeMutation = { await hold.wait() }
         let task = Task { try await live.runNow() }
@@ -1235,7 +1244,8 @@ final class SleepConsolidatorTests: XCTestCase {
             client: llm,
             endpoint: URL(string: "http://127.0.0.1:11434/v1")!,
             policy: policy(enabled: enabled, journal: false, localOnly: false),
-            conditions: FixedConsolidationCondition(ready: ready)
+            conditions: FixedConsolidationCondition(ready: ready),
+            legacyMode: true
         )
     }
 

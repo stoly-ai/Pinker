@@ -407,7 +407,7 @@ extension MarkdownMemoryStore {
             var reviews: [ReviewCard]?
             if let before = snapshot.reviewsBefore, let after = snapshot.reviewsAfter {
                 let current: [ReviewCard] = try loadStructured(.review, default: [])
-                reviews = try restoring(before, after: after, current: current)
+                reviews = try restoring(before, after: after, current: current, preservingChanges: true)
             }
             try saveConsolidation(value, original: original, reviews: reviews)
             return true
@@ -428,14 +428,25 @@ extension MarkdownMemoryStore {
             var merged = 0
             var before: [ReviewCard] = []
             var after: [ReviewCard] = []
+            // The index commits the snapshot ID and watermark together.
+            let committedID = try committedStructuredConsolidationID()
+            let previous = original.snapshot.flatMap { snapshot -> AboutMemory.Snapshot? in
+                guard let pendingID = snapshot.pendingID, pendingID != committedID else { return nil }
+                return snapshot
+            }
             if !additions.isEmpty || !merges.isEmpty {
                 before = try loadStructured(.review, default: [])
                 after = before
                 let versions = Dictionary(reviewBaseline.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let previousVersions = Dictionary(
+                    (previous?.reviewsAfter ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+                )
                 for merge in merges where merge.confidence == "high" && merge.firstID != merge.secondID {
                     guard let first = after.first(where: { $0.id == merge.firstID }),
                           let second = after.first(where: { $0.id == merge.secondID }),
                           versions[first.id] == first, versions[second.id] == second,
+                          previousVersions[first.id].map({ $0 == first }) ?? true,
+                          previousVersions[second.id].map({ $0 == second }) ?? true,
                           first.eligibleForAutomaticMerge(with: second) else { continue }
                     let firstProgress = (first.mastered ? 1 : 0, first.stage)
                     let secondProgress = (second.mastered ? 1 : 0, second.stage)
@@ -455,12 +466,6 @@ extension MarkdownMemoryStore {
                     added += 1
                 }
             }
-            // The index commits the snapshot ID and watermark together.
-            let committedID = try committedStructuredConsolidationID()
-            let previous = original.snapshot.flatMap { snapshot -> AboutMemory.Snapshot? in
-                guard let pendingID = snapshot.pendingID, pendingID != committedID else { return nil }
-                return snapshot
-            }
             guard about > 0 || added > 0 || merged > 0 else { return (0, 0, 0, previous?.pendingID) }
             let reviewChanged = before != after
             let pendingID = UUID()
@@ -470,7 +475,7 @@ extension MarkdownMemoryStore {
             var reviewsAfter = previous?.reviewsAfter
             if reviewChanged {
                 if let oldBefore = reviewsBefore, let oldAfter = reviewsAfter {
-                    reviewsBefore = try restoring(oldBefore, after: oldAfter, current: before)
+                    reviewsBefore = try restoring(oldBefore, after: oldAfter, current: before, preservingChanges: true)
                 } else {
                     reviewsBefore = before
                 }
@@ -495,12 +500,17 @@ extension MarkdownMemoryStore {
         }
     }
 
-    private func restoring<E: StructuredEntry & Equatable>(_ before: [E], after: [E], current: [E]) throws -> [E] {
+    private func restoring<E: StructuredEntry & Equatable>(
+        _ before: [E], after: [E], current: [E], preservingChanges: Bool = false
+    ) throws -> [E] {
         let beforeByID = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let afterByID = Dictionary(after.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var currentByID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for id in Set(beforeByID.keys).union(afterByID.keys) where beforeByID[id] != afterByID[id] {
-            guard currentByID[id] == afterByID[id] else { throw MemoryStoreError.versionConflict }
+            guard currentByID[id] == afterByID[id] else {
+                if preservingChanges { continue }
+                throw MemoryStoreError.versionConflict
+            }
             currentByID[id] = beforeByID[id]
         }
         return (before.map(\.id) + current.map(\.id)).compactMap { currentByID.removeValue(forKey: $0) }

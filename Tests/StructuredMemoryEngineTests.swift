@@ -532,7 +532,11 @@ final class StructuredMemoryEngineTests: XCTestCase {
         try await assertUndoRestoresFirstSnapshot(appendTurn: true)
     }
 
-    private func assertUndoRestoresFirstSnapshot(appendTurn: Bool) async throws {
+    func testRetryAndUndoPreserveReviewedCardAfterWatermarkFailure() async throws {
+        try await assertUndoRestoresFirstSnapshot(appendTurn: true, reviewFirstCard: true)
+    }
+
+    private func assertUndoRestoresFirstSnapshot(appendTurn: Bool, reviewFirstCard: Bool = false) async throws {
         let store = try makeStore()
         try await store.recordTurn(makeTurn(id: "retry-study", text: "学习 RAG 和智能体"))
         let first = MockLLM { _ in Self.stream([
@@ -549,6 +553,14 @@ final class StructuredMemoryEngineTests: XCTestCase {
         XCTAssertNil(beforeRetry)
 
         let reopened = try makeStore()
+        var reviewed: ReviewCard?
+        if reviewFirstCard {
+            let cards = try await reopened.listReviewCards()
+            let firstCard = try XCTUnwrap(cards.first)
+            reviewed = try await reopened.recordReviewed(id: firstCard.id, at: firstCard.nextReviewAt)
+            XCTAssertEqual(reviewed?.stage, 1)
+            XCTAssertNotEqual(reviewed?.nextReviewAt, firstCard.nextReviewAt)
+        }
         let retryID = appendTurn ? "new-study" : "retry-study"
         if appendTurn {
             try await reopened.recordTurn(makeTurn(id: retryID, text: "继续学习智能体", at: date.addingTimeInterval(1)))
@@ -561,15 +573,18 @@ final class StructuredMemoryEngineTests: XCTestCase {
             return XCTFail()
         }
         XCTAssertEqual(retried.reviewCardsAdded, 1)
+        XCTAssertNil(retried.partialFailure)
         let cards = try await reopened.listReviewCards()
         XCTAssertEqual(cards.map(\.topic), ["RAG", "智能体"])
+        if let reviewed { XCTAssertEqual(cards.first, reviewed) }
         let watermark = try await reopened.distillationWatermark()
         XCTAssertEqual(watermark?.messageID, retryID)
         let undone = try await reopened.undoLastConsolidation()
         XCTAssertTrue(undone)
         let restored = try await reopened.listReviewCards()
         let about = try await reopened.listAboutMe()
-        XCTAssertTrue(restored.isEmpty && about.isEmpty)
+        XCTAssertEqual(restored, reviewed.map { [$0] } ?? [])
+        XCTAssertTrue(about.isEmpty)
     }
 
     func testLightweightConsolidationDeduplicatesAdvancesWatermarkAndUndoPreservesLaterAdditions() async throws {

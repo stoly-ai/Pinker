@@ -163,7 +163,7 @@ struct SettingsModelView: View {
                 Text(model.models.status)
             }
             Section("诊断") {
-                Text(model.diagnostics.accessibility)
+                Text(accessibility.isTrusted ? "辅助功能权限：已授权（可读取浏览器窗口标题）" : "辅助功能权限：未授权（仅按应用判断）")
                 Text(model.diagnostics.hotkeys)
                 Text(model.diagnostics.network)
                 HStack {

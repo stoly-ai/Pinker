@@ -64,21 +64,24 @@ struct AppContextRules {
         func matches(_ text: String, keyword: String) -> Bool {
             !keyword.isEmpty && text.contains(keyword.lowercased())
         }
-        func classify(_ text: String, allowVideo: Bool) -> PetContextSignal? {
-            if musicKeywords.contains(where: { matches(text, keyword: $0) }) { return .listeningToMusic }
-            if workKeywords.contains(where: { matches(text, keyword: $0) }) { return .working }
-            if allowVideo, videoKeywords.contains(where: { matches(text, keyword: $0) }) {
-                return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
+        func classifyTail(_ text: String, allowVideo: Bool) -> (matched: Bool, signal: PetContextSignal?) {
+            if musicKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .listeningToMusic) }
+            if workKeywords.contains(where: { matches(text, keyword: $0) }) { return (true, .working) }
+            if videoKeywords.contains(where: { matches(text, keyword: $0) }) {
+                guard allowVideo else { return (true, nil) }
+                return (true, (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil)
             }
-            return nil
+            return (false, nil)
         }
 
         let allowVideo = !isMeeting
         let separators = [" - ", " — ", " | ", " · "]
         if let tail = separators.compactMap({ normalized.components(separatedBy: $0).last }).min(by: { $0.count < $1.count }),
-           tail != normalized,
-           let tailSignal = classify(tail, allowVideo: allowVideo) {
-            return tailSignal
+           tail != normalized {
+            let tailResult = classifyTail(tail, allowVideo: allowVideo)
+            if tailResult.matched {
+                return tailResult.signal
+            }
         }
 
         if workKeywords.contains(where: { matches(normalized, keyword: $0) }) { return .working }

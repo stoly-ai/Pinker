@@ -21,6 +21,7 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(rules.browserSignal(title: "stoly-ai/PixelPet - GitHub", idleSeconds: 0, audioActive: false), .working)
         XCTAssertEqual(rules.browserSignal(title: "Fix YouTube embed · Issue #1 · GitHub", idleSeconds: 30, audioActive: false), .working)
         XCTAssertEqual(rules.browserSignal(title: "Xcode Tutorial - YouTube", idleSeconds: 0, audioActive: true), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "Xcode Tutorial - YouTube", idleSeconds: 0, audioActive: false))
         XCTAssertEqual(rules.browserSignal(title: "GitHub - Spotify API · Issue #42", idleSeconds: 0, audioActive: false), .working)
         XCTAssertEqual(rules.browserSignal(title: "某小众网课站点", idleSeconds: 0, audioActive: true, isMeeting: false), .watchingVideo)
         XCTAssertNil(rules.browserSignal(title: "Meet - abc-defg-hij", idleSeconds: 0, audioActive: true, isMeeting: true))

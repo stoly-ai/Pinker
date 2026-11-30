@@ -80,6 +80,65 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertEqual(llm.calls, 1, "恢复已保存的计划不应请求模型")
     }
 
+    func testLegacyResumeDoesNotRepeatWritesWhenConditionsChangeAfterAStep() async throws {
+        let store = try makeStore()
+        let cardID = try await store.createQuickMemoryCard(from: "原来喜欢绿茶")
+        try await store.recordTurn(turn(session: "legacy", id: "resume-turn", text: "现在更喜欢红茶", at: stamp()))
+        let llm = ScriptedLLM { _ in
+            """
+            {
+              "summary": "喜欢在下午喝茶",
+              "cards": [{"documentID": "\(cardID)", "category": "thoughts",
+                         "title": "茶饮", "body": "现在喜欢红茶", "confidence": 0.99}],
+              "proposals": [], "journal": null
+            }
+            """
+        }
+
+        // Stop immediately after each completed write, first before the next step, then
+        // before advancing the watermark. Each check reads the actual on-disk result.
+        for stopAfterSummary in [true, false] {
+            let reopened = try makeStore()
+            let engine = consolidator(store: reopened, llm: llm, enabled: true, ready: true)
+            do {
+                _ = try await engine.runAutomatically(shouldContinue: {
+                    if stopAfterSummary {
+                        let core = try? await reopened.coreMemoryMarkdown()
+                        return core?.contains("喜欢在下午喝茶") != true
+                    }
+                    let card = try? await reopened.documentMarkdown(id: cardID)
+                    return card?.contains("现在喜欢红茶") != true
+                })
+                XCTFail("条件失效后应中止")
+            } catch is CancellationError {}
+
+            let changes = try await reopened.recentAIChanges(limit: 10)
+            let card = try await reopened.documentMarkdown(id: cardID)
+            let watermark = try await reopened.distillationWatermark()
+            let pending = try await reopened.pendingConsolidationData()
+            XCTAssertEqual(changes.filter { $0.documentID == MarkdownMemoryStore.coreDocumentID }.count, 1)
+            XCTAssertEqual(changes.filter { $0.documentID == cardID }.count, stopAfterSummary ? 0 : 1)
+            XCTAssertEqual(card.contains("现在喜欢红茶"), !stopAfterSummary)
+            XCTAssertNil(watermark)
+            XCTAssertNotNil(pending)
+        }
+
+        let reopened = try makeStore()
+        let engine = consolidator(store: reopened, llm: llm, enabled: true, ready: true)
+        guard case .completed(let report) = try await engine.runAutomatically() else {
+            return XCTFail("应恢复同一计划并完成")
+        }
+        let changes = try await reopened.recentAIChanges(limit: 10)
+        let watermark = try await reopened.distillationWatermark()
+        let pending = try await reopened.pendingConsolidationData()
+        XCTAssertEqual(changes.count, 2)
+        XCTAssertEqual(Set(changes.map(\.documentID)), [MarkdownMemoryStore.coreDocumentID, cardID])
+        XCTAssertEqual(report.watermarkMessageID, "resume-turn")
+        XCTAssertEqual(watermark?.messageID, "resume-turn")
+        XCTAssertNil(pending)
+        XCTAssertEqual(llm.calls, 1)
+    }
+
     private func verifyInterruptedAutomaticModelRun(localOnly: Bool) async throws {
         let store = try makeStore()
         try await store.recordTurn(turn(session: "auto", id: "automatic-turn", text: "我爱喝茶", at: stamp()))

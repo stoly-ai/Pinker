@@ -425,9 +425,10 @@ final class SleepConsolidator: @unchecked Sendable {
         for index in job.steps.indices where !job.steps[index].completed {
             try await checkpoint(automaticCheck)
             try await perform(job.steps[index], generation: generation, automaticCheck: automaticCheck)
+            // Save the receipt for the step we just wrote before checking whether another
+            // write may start. The store still rejects progress from a cleared generation.
             job.steps[index].completed = true
             let data = try JSONEncoder().encode(job)
-            try await checkBeforeWrite(automaticCheck)
             try await store.savePendingConsolidation(data, expectedClearGeneration: generation)
         }
         try await checkpoint(automaticCheck)

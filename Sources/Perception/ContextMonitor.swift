@@ -1,13 +1,22 @@
 import AppKit
 import ApplicationServices
 
-enum AccessibilityPermission {
-    static func requestAndOpenSettings() {
+@MainActor
+final class AccessibilityStatus: ObservableObject {
+    static let shared = AccessibilityStatus()
+    @Published private(set) var isTrusted: Bool = AXIsProcessTrusted()
+
+    func refresh() {
+        isTrusted = AXIsProcessTrusted()
+    }
+
+    func requestAndOpenSettings() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+        refresh()
     }
 }
 
@@ -41,6 +50,7 @@ final class ContextMonitor: NSObject {
             guard #available(macOS 14.2, *), let sample = try? AudioProcessProbe.snapshot() else { return [] }
             return sample.activeOutputBundleIDs
         }
+        var isMeeting: () -> Bool = { MeetingOccupancy.live.isMeeting() }
     }
 
     private let rules: AppContextRules
@@ -66,6 +76,14 @@ final class ContextMonitor: NSObject {
             object: nil
         )
         refreshForeground()
+        browserSampling = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) }
+                catch { return }
+                guard let self, self.running else { return }
+                self.refreshForeground()
+            }
+        }
     }
 
     func stop() {
@@ -77,13 +95,13 @@ final class ContextMonitor: NSObject {
     }
 
     func suppressAudio(_ suppressed: Bool) {
+        guard audioSuppressed != suppressed else { return }
         audioSuppressed = suppressed
+        refreshForeground()
     }
 
     func refreshForeground() {
         guard running else { return }
-        browserSampling?.cancel()
-        browserSampling = nil
         let frontmost = sources.foreground()
         guard let foreground = frontmost, rules.isSupportedBrowser(foreground.bundleID) else {
             let signal = rules.appSignal(bundleID: frontmost?.bundleID) ?? backgroundMusicSignal()
@@ -95,20 +113,6 @@ final class ContextMonitor: NSObject {
             return
         }
         sampleBrowser(foreground)
-        let browserPID = foreground.pid
-        browserSampling = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3)) }
-                catch { return }
-                guard let self, self.running, let current = self.sources.foreground(),
-                      current.pid == browserPID, self.rules.isSupportedBrowser(current.bundleID) else { return }
-                guard self.sources.isTrusted() else {
-                    self.deliver(nil)
-                    return
-                }
-                self.sampleBrowser(current)
-            }
-        }
     }
 
     @objc nonisolated private func frontmostDidChange(_ notification: Notification) {
@@ -124,7 +128,8 @@ final class ContextMonitor: NSObject {
         let browserSignal = rules.browserSignal(
             title: title,
             idleSeconds: sources.idleSeconds(),
-            audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID)
+            audioActive: !audioSuppressed && sources.outputActiveForApp(foreground.pid, foreground.bundleID),
+            isMeeting: sources.isMeeting()
         )
         deliver(browserSignal ?? backgroundMusicSignal())
     }

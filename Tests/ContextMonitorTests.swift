@@ -19,7 +19,9 @@ final class ContextMonitorTests: XCTestCase {
         XCTAssertEqual(rules.browserSignal(title: "哔哩哔哩", idleSeconds: 0, audioActive: true), .watchingVideo)
         XCTAssertEqual(rules.browserSignal(title: "Spotify", idleSeconds: 0, audioActive: false), .listeningToMusic)
         XCTAssertEqual(rules.browserSignal(title: "stoly-ai/PixelPet - GitHub", idleSeconds: 0, audioActive: false), .working)
-        XCTAssertEqual(rules.browserSignal(title: "某小众网课站点", idleSeconds: 0, audioActive: true), .watchingVideo)
+        XCTAssertEqual(rules.browserSignal(title: "Fix YouTube embed · Issue #1 · GitHub", idleSeconds: 30, audioActive: false), .working)
+        XCTAssertEqual(rules.browserSignal(title: "某小众网课站点", idleSeconds: 0, audioActive: true, isMeeting: false), .watchingVideo)
+        XCTAssertNil(rules.browserSignal(title: "Meet - abc-defg-hij", idleSeconds: 0, audioActive: true, isMeeting: true))
         XCTAssertNil(rules.browserSignal(title: "Untitled", idleSeconds: 90, audioActive: false))
         XCTAssertTrue(rules.isGame(bundleID: "com.valvesoftware.steam"))
         XCTAssertTrue(rules.isGame(bundleID: "studio.example.game", category: "public.app-category.games"))
@@ -127,5 +129,12 @@ final class ContextMonitorTests: XCTestCase {
         frontmost = ContextMonitor.Foreground(bundleID: "com.apple.finder", pid: 10)
         monitor.refreshForeground()
         XCTAssertEqual(signals, [.listeningToMusic, .working, nil])
+
+        activeBundles = ["com.netease.163music"]
+        monitor.refreshForeground()
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil, .listeningToMusic])
+
+        monitor.suppressAudio(true)
+        XCTAssertEqual(signals, [.listeningToMusic, .working, nil, .listeningToMusic, nil])
     }
 }

@@ -139,6 +139,7 @@ struct SettingsToolsView: View {
 
 struct SettingsModelView: View {
     @Bindable var model: SettingsModel
+    @ObservedObject private var accessibility = AccessibilityStatus.shared
 
     var body: some View {
         Form {
@@ -166,20 +167,30 @@ struct SettingsModelView: View {
                 Text(model.diagnostics.hotkeys)
                 Text(model.diagnostics.network)
                 HStack {
-                    if !AXIsProcessTrusted() {
+                    if !accessibility.isTrusted {
                         Button("开启辅助功能权限…") {
-                            AccessibilityPermission.requestAndOpenSettings()
+                            accessibility.requestAndOpenSettings()
                             Task { await model.refreshDiagnostics() }
                         }
                     } else {
                         Button("辅助功能权限已开启") {}
                             .disabled(true)
                     }
-                    Button("刷新诊断") { Task { await model.refreshDiagnostics() } }
+                    Button("刷新诊断") {
+                        accessibility.refresh()
+                        Task { await model.refreshDiagnostics() }
+                    }
                 }
             }
         }
             .padding(8)
-        .task { await model.refreshDiagnostics() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            accessibility.refresh()
+            Task { await model.refreshDiagnostics() }
+        }
+        .task {
+            accessibility.refresh()
+            await model.refreshDiagnostics()
+        }
     }
 }

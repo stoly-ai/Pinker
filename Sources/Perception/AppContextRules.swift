@@ -57,18 +57,19 @@ struct AppContextRules {
     }
 
     func browserSignal(title: String?, idleSeconds: TimeInterval,
-                       audioActive: @autoclosure () -> Bool) -> PetContextSignal? {
+                       audioActive: @autoclosure () -> Bool,
+                       isMeeting: Bool = false) -> PetContextSignal? {
         guard let title else { return nil }
         let normalized = title.lowercased()
         func matches(_ keyword: String) -> Bool {
             !keyword.isEmpty && normalized.contains(keyword.lowercased())
         }
         if musicKeywords.contains(where: matches) { return .listeningToMusic }
+        if workKeywords.contains(where: matches) { return .working }
         if videoKeywords.contains(where: matches) {
             return (idleSeconds >= 10 || audioActive()) ? .watchingVideo : nil
         }
-        if workKeywords.contains(where: matches) { return .working }
-        if audioActive() { return .watchingVideo }
+        if !isMeeting && audioActive() { return .watchingVideo }
         return nil
     }
 }

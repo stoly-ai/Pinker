@@ -37,6 +37,103 @@ final class SleepConsolidatorTests: XCTestCase {
         XCTAssertEqual(estimate.estimatedTokens, 0)
     }
 
+    func testCloudAutomaticRunRechecksPowerAndContinueAfterModelReturns() async throws {
+        try await verifyInterruptedAutomaticModelRun(localOnly: false)
+    }
+
+    func testOllamaAutomaticRunRechecksPowerAndContinueAfterModelReturns() async throws {
+        try await verifyInterruptedAutomaticModelRun(localOnly: true)
+    }
+
+    func testAutomaticLegacyResumeRechecksPowerAndContinueBeforeWriting() async throws {
+        let store = try makeStore()
+        let llm = ScriptedLLM { _ in Self.cardPlan(title: "旧计划", body: "待恢复的卡片", confidence: 0.99) }
+        let seed = consolidator(store: store, llm: llm, enabled: true, ready: true)
+        try await store.recordTurn(turn(session: "legacy", id: "legacy-turn", text: "记下这个", at: stamp()))
+        seed.onBeforeMutation = { throw TransientWriteFailure() }
+        do {
+            _ = try await seed.runNow()
+            XCTFail("应在保存待执行计划后暂停")
+        } catch is TransientWriteFailure {}
+        let pending = try await store.pendingConsolidationData()
+        XCTAssertNotNil(pending)
+
+        for losePower in [true, false] {
+            let state = AutomaticRunState()
+            let hold = Hold()
+            let resumed = SleepConsolidator(
+                store: store, client: llm, endpoint: URL(string: "https://example.invalid/v1")!,
+                policy: policy(enabled: true, journal: false, localOnly: false),
+                conditions: state, legacyMode: true
+            )
+            resumed.onBeforeMutation = { await hold.wait() }
+            try await interruptAutomaticRun(resumed, hold: hold, state: state, losePower: losePower)
+            let unchanged = try await store.pendingConsolidationData()
+            let watermark = try await store.distillationWatermark()
+            let changes = try await store.recentAIChanges(limit: 10)
+            let hits = try await store.search("待恢复的卡片", limit: 10)
+            XCTAssertEqual(unchanged, pending)
+            XCTAssertNil(watermark)
+            XCTAssertTrue(changes.isEmpty && hits.isEmpty)
+            XCTAssertTrue(try memoryFiles(under: "memories").isEmpty)
+        }
+        XCTAssertEqual(llm.calls, 1, "恢复已保存的计划不应请求模型")
+    }
+
+    private func verifyInterruptedAutomaticModelRun(localOnly: Bool) async throws {
+        let store = try makeStore()
+        try await store.recordTurn(turn(session: "auto", id: "automatic-turn", text: "我爱喝茶", at: stamp()))
+        let plan = #"{"upserts":[{"text":"喜欢喝茶","category":"preference"}],"removeIDs":[]}"#
+        for losePower in [true, false] {
+            let state = AutomaticRunState()
+            let hold = Hold()
+            let llm = ScriptedLLM { _ in
+                if localOnly {
+                    XCTFail("本机整理不得调用常规模型")
+                } else {
+                    await hold.wait()
+                }
+                return plan
+            }
+            let transport = SSETransport(body: plan).transport
+            let local = LLMTransport { request in
+                XCTAssertEqual(request.url?.host, "127.0.0.1")
+                await hold.wait()
+                return try await transport.fetch(request)
+            }
+            let endpoint = localOnly ? "http://127.0.0.1:11434/v1" : "https://example.invalid/v1"
+            let engine = SleepConsolidator(
+                store: store, client: llm, endpoint: URL(string: endpoint)!,
+                policy: policy(enabled: true, journal: false, localOnly: localOnly),
+                conditions: state, localTransport: local
+            )
+            try await interruptAutomaticRun(engine, hold: hold, state: state, losePower: losePower)
+            let entries = try await store.listAboutMe()
+            let watermark = try await store.distillationWatermark()
+            let pending = try await store.pendingConsolidationData()
+            XCTAssertTrue(entries.isEmpty)
+            XCTAssertNil(watermark)
+            XCTAssertNil(pending)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: memoryURL().appendingPathComponent("about-me.json").path))
+        }
+    }
+
+    private func interruptAutomaticRun(
+        _ engine: SleepConsolidator, hold: Hold, state: AutomaticRunState, losePower: Bool
+    ) async throws {
+        let run = Task { try await engine.runAutomatically(shouldContinue: { await state.enabled }) }
+        for _ in 0..<100 where !hold.started {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(hold.started)
+        await state.interrupt(losePower: losePower)
+        hold.open()
+        do {
+            let result = try await run.value
+            XCTFail("在途条件失效后应停止整理，得到 \(result)")
+        } catch is CancellationError {}
+    }
+
     func testLocalOllamaOnlyRejectsRemoteAndAllowsLoopback() async throws {
         let store = try makeStore()
         let decoy = ScriptedLLM { _ in
@@ -1337,6 +1434,21 @@ final class SleepConsolidatorTests: XCTestCase {
             rows.append(hits.map { "\($0.documentID)|\($0.kind.rawValue)|\($0.title)|\($0.excerpt)" })
         }
         return rows
+    }
+}
+
+private actor AutomaticRunState: SystemConsolidationConditionProvider {
+    private var pluggedIn = true
+    private(set) var enabled = true
+
+    func allowsAutomaticRun(idleThreshold: TimeInterval) async -> Bool { pluggedIn }
+
+    func interrupt(losePower: Bool) {
+        if losePower {
+            pluggedIn = false
+        } else {
+            enabled = false
+        }
     }
 }
 

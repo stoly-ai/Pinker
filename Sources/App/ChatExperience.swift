@@ -36,6 +36,9 @@ final class ChatExperience {
     private var openingLine = ""
     private var systemPaused = false
     private var idleSleepTask: Task<Void, Never>?
+    private var activeIdleSleepTask: Task<SleepConsolidationResult, Error>?
+    private var idleConsolidating = false
+    var autoConsolidateForTests: (@Sendable () async throws -> SleepConsolidationResult)?
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
     private var settingsModel: SettingsModel?
@@ -94,6 +97,7 @@ final class ChatExperience {
 
     deinit {
         idleSleepTask?.cancel()
+        activeIdleSleepTask?.cancel()
     }
 
     static func prompt(opening: String, typed: String) -> String {
@@ -131,20 +135,54 @@ final class ChatExperience {
     func stopIdleSleepScheduler() {
         idleSleepTask?.cancel()
         idleSleepTask = nil
+        cancelIdleSleepRun()
+    }
+
+    func cancelIdleSleepRun() {
+        activeIdleSleepTask?.cancel()
+        activeIdleSleepTask = nil
+        idleConsolidating = false
+        settingsModel?.consolidating = false
+    }
+
+    private func resolvedSleepConfig() -> (enabled: Bool, localOnly: Bool, journal: Bool)? {
+        if let settings = settingsModel {
+            return (settings.sleepEnabled, settings.localOllamaOnly, settings.writeDailyJournal)
+        }
+        guard let defaults = container?.defaults else { return nil }
+        return (defaults.bool(forKey: ModelPreferenceKey.sleepEnabled), true, false)
     }
 
     func runIdleSleepTick() async {
-        guard !systemPaused, !desktop.focusHidden,
-              let container, let settings = settingsModel,
-              settings.sleepEnabled, !settings.consolidating else { return }
-        settings.consolidating = true
-        defer { settings.consolidating = false }
-        let result = try? await container.consolidateAutomatically(
-            enabled: settings.sleepEnabled,
-            localOnly: settings.localOllamaOnly,
-            journal: settings.writeDailyJournal
-        )
-        guard !Task.isCancelled, !systemPaused, !desktop.focusHidden, settings.sleepEnabled else { return }
+        guard !systemPaused, !desktop.focusHidden, !idleConsolidating,
+              let config = resolvedSleepConfig(), config.enabled else { return }
+        if settingsModel?.consolidating == true { return }
+        if autoConsolidateForTests == nil, container == nil { return }
+
+        idleConsolidating = true
+        settingsModel?.consolidating = true
+        defer {
+            idleConsolidating = false
+            settingsModel?.consolidating = false
+            activeIdleSleepTask = nil
+        }
+
+        let task = Task { [weak self] () throws -> SleepConsolidationResult in
+            if let override = self?.autoConsolidateForTests {
+                return try await override()
+            }
+            guard let container = self?.container else { return .disabled }
+            return try await container.consolidateAutomatically(
+                enabled: config.enabled,
+                localOnly: config.localOnly,
+                journal: config.journal
+            )
+        }
+        activeIdleSleepTask = task
+        let result = try? await task.value
+        guard !Task.isCancelled, !task.isCancelled,
+              !systemPaused, !desktop.focusHidden,
+              resolvedSleepConfig()?.enabled == true else { return }
         if let result, case .completed = result {
             await memoryBook?.loadAll()
         }
@@ -152,6 +190,7 @@ final class ChatExperience {
 
     private func silenceForStealth() {
         chat?.cancel()
+        cancelIdleSleepRun()
         hud?.dismiss()
         desktop.dismissCompanion()
         desktop.setChatting(false)
@@ -183,6 +222,10 @@ final class ChatExperience {
     }
 
     @discardableResult
+    func setContainer(_ container: AppContainer) {
+        self.container = container
+    }
+
     func connect(_ container: AppContainer) -> (memory: MemoryBookModel, settings: SettingsModel) {
         self.container = container
         if let memoryBook, let settingsModel {

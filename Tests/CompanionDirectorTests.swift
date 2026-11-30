@@ -455,4 +455,87 @@ final class CompanionDirectorTests: XCTestCase {
         scheduler2.evaluateTick(now: Date())
         XCTAssertEqual(remindedTodos, ["t1"])
     }
+
+    @MainActor
+    func testIdleSleepTriggersAfterRestartWithoutOpeningManagementWindow() async throws {
+        let suite = "PixelPet.Tests.RestartIdleSleep.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = try AppContainer(
+            memoryDirectory: dir.appendingPathComponent("memory"),
+            runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: KeychainGateway(
+                read: { _ in nil },
+                update: { _, _ in .updated },
+                add: { _, _ in },
+                remove: { _ in }
+            )),
+            defaults: defaults
+        )
+        let desktop = PetDesktopController(defaults: defaults)
+        let experience = ChatExperience(desktop: desktop)
+        experience.start()
+        experience.setContainer(container)
+
+        let triggered = expectation(description: "idle sleep triggered")
+        experience.autoConsolidateForTests = { () -> SleepConsolidationResult in
+            triggered.fulfill()
+            return .nothingToConsolidate
+        }
+        await experience.runIdleSleepTick()
+        await fulfillment(of: [triggered], timeout: 2)
+        experience.stopIdleSleepScheduler()
+    }
+
+    @MainActor
+    func testInFlightIdleSleepIsCancelledOnSystemPauseOrStealth() async throws {
+        let suite = "PixelPet.Tests.CancelIdleSleep.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ModelPreferenceKey.sleepEnabled)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = try AppContainer(
+            memoryDirectory: dir.appendingPathComponent("memory"),
+            runtimeDirectory: dir.appendingPathComponent("runtime"),
+            keys: KeychainAPIKeyStore(gateway: KeychainGateway(
+                read: { _ in nil },
+                update: { _, _ in .updated },
+                add: { _, _ in },
+                remove: { _ in }
+            )),
+            defaults: defaults
+        )
+        let desktop = PetDesktopController(defaults: defaults)
+        let experience = ChatExperience(desktop: desktop)
+        experience.start()
+        experience.setContainer(container)
+
+        let started = expectation(description: "idle sleep started")
+        let cancelled = expectation(description: "idle sleep cancelled")
+        experience.autoConsolidateForTests = { () -> SleepConsolidationResult in
+            started.fulfill()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            cancelled.fulfill()
+            return .disabled
+        }
+
+        let tickTask = Task { @MainActor in
+            await experience.runIdleSleepTick()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        experience.setSystemPaused(true)
+        await tickTask.value
+        await fulfillment(of: [cancelled], timeout: 2)
+        experience.stopIdleSleepScheduler()
+    }
 }

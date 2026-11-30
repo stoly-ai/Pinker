@@ -1,164 +1,320 @@
 import Foundation
 import Observation
 
+enum MemoryBookTab: String, CaseIterable, Identifiable {
+    case aboutMe = "关于我"
+    case todos = "待办备忘"
+    case reviewCards = "复习卡片"
+
+    var id: String { rawValue }
+}
+
+struct AboutMeEntryView: Identifiable, Equatable, Sendable {
+    let id: String
+    var text: String
+    var category: String
+    var updatedAt: Date
+}
+
+struct TodoItemView: Identifiable, Equatable, Sendable {
+    let id: String
+    var title: String
+    var dueAt: Date?
+    var isCompleted: Bool
+}
+
+struct ReviewCardView: Identifiable, Equatable, Sendable {
+    let id: String
+    var topic: String
+    var prompt: String
+    var nextReviewAt: Date
+    var mastered: Bool
+}
+
+struct MemoryBookDataProvider: Sendable {
+    var loadAboutMe: @Sendable () async throws -> [AboutMeEntryView] = { [] }
+    var addAboutMe: @Sendable (String) async throws -> AboutMeEntryView
+    var updateAboutMe: @Sendable (String, String) async throws -> Void = { _, _ in }
+    var deleteAboutMe: @Sendable (String) async throws -> Void = { _ in }
+    var undoLastConsolidation: @Sendable () async throws -> Bool = { false }
+
+    var loadTodos: @Sendable () async throws -> [TodoItemView] = { [] }
+    var addTodo: @Sendable (String, Date?) async throws -> TodoItemView
+    var toggleTodo: @Sendable (String) async throws -> Void = { _ in }
+    var deleteTodo: @Sendable (String) async throws -> Void = { _ in }
+
+    var loadReviewCards: @Sendable () async throws -> [ReviewCardView] = { [] }
+    var markReviewMastered: @Sendable (String) async throws -> Void = { _ in }
+    var deleteReviewCard: @Sendable (String) async throws -> Void = { _ in }
+    var clearAll: @Sendable () async throws -> Void = {}
+
+    static func inMemory(
+        aboutMe: [AboutMeEntryView] = [],
+        todos: [TodoItemView] = [],
+        reviewCards: [ReviewCardView] = []
+    ) -> MemoryBookDataProvider {
+        let box = InMemoryMemoryBookBox(aboutMe: aboutMe, todos: todos, reviewCards: reviewCards)
+        return MemoryBookDataProvider(
+            loadAboutMe: { await box.listAboutMe() },
+            addAboutMe: { text in await box.addAboutMe(text) },
+            updateAboutMe: { id, text in await box.updateAboutMe(id: id, text: text) },
+            deleteAboutMe: { id in await box.deleteAboutMe(id: id) },
+            undoLastConsolidation: { await box.undoLastConsolidation() },
+            loadTodos: { await box.listTodos() },
+            addTodo: { title, dueAt in await box.addTodo(title: title, dueAt: dueAt) },
+            toggleTodo: { id in await box.toggleTodo(id: id) },
+            deleteTodo: { id in await box.deleteTodo(id: id) },
+            loadReviewCards: { await box.listReviewCards() },
+            markReviewMastered: { id in await box.markReviewMastered(id: id) },
+            deleteReviewCard: { id in await box.deleteReviewCard(id: id) },
+            clearAll: { await box.clearAll() }
+        )
+    }
+}
+
+private actor InMemoryMemoryBookBox {
+    var aboutMe: [AboutMeEntryView]
+    var todos: [TodoItemView]
+    var reviewCards: [ReviewCardView]
+    var previousAboutMe: [AboutMeEntryView]?
+
+    init(aboutMe: [AboutMeEntryView], todos: [TodoItemView], reviewCards: [ReviewCardView]) {
+        self.aboutMe = aboutMe
+        self.todos = todos
+        self.reviewCards = reviewCards
+    }
+
+    func listAboutMe() -> [AboutMeEntryView] { aboutMe }
+    func addAboutMe(_ text: String) -> AboutMeEntryView {
+        let item = AboutMeEntryView(id: UUID().uuidString, text: text, category: "preference", updatedAt: Date())
+        aboutMe.insert(item, at: 0)
+        return item
+    }
+    func updateAboutMe(id: String, text: String) {
+        guard let idx = aboutMe.firstIndex(where: { $0.id == id }) else { return }
+        aboutMe[idx].text = text
+        aboutMe[idx].updatedAt = Date()
+    }
+    func deleteAboutMe(id: String) { aboutMe.removeAll { $0.id == id } }
+    func undoLastConsolidation() -> Bool {
+        guard let prev = previousAboutMe else { return false }
+        aboutMe = prev
+        previousAboutMe = nil
+        return true
+    }
+
+    func listTodos() -> [TodoItemView] { todos }
+    func addTodo(title: String, dueAt: Date?) -> TodoItemView {
+        let item = TodoItemView(id: UUID().uuidString, title: title, dueAt: dueAt, isCompleted: false)
+        todos.insert(item, at: 0)
+        return item
+    }
+    func toggleTodo(id: String) {
+        guard let idx = todos.firstIndex(where: { $0.id == id }) else { return }
+        todos[idx].isCompleted.toggle()
+    }
+    func deleteTodo(id: String) { todos.removeAll { $0.id == id } }
+
+    func listReviewCards() -> [ReviewCardView] { reviewCards }
+    func markReviewMastered(id: String) {
+        guard let idx = reviewCards.firstIndex(where: { $0.id == id }) else { return }
+        reviewCards[idx].mastered = true
+    }
+    func deleteReviewCard(id: String) { reviewCards.removeAll { $0.id == id } }
+
+    func clearAll() {
+        aboutMe.removeAll()
+        todos.removeAll()
+        reviewCards.removeAll()
+        previousAboutMe = nil
+    }
+}
+
 @MainActor
 @Observable
 final class MemoryBookModel {
+    var selectedTab: MemoryBookTab = .aboutMe
     var query = ""
-    var hits: [MemorySearchHit] = []
-    var pinnedText = ""
-    var summaryText = ""
-    var noteText = ""
-    var editingCore = false
-    var editingDocumentID: String?
-    var proposals: [MemoryChangeProposal] = []
-    var changes: [MemoryRollbackSnapshot] = []
+    var aboutMeEntries: [AboutMeEntryView] = []
+    var todos: [TodoItemView] = []
+    var reviewCards: [ReviewCardView] = []
+    var newAboutMeText = ""
+    var newTodoTitle = ""
+    var editingAboutMeID: String?
+    var editingAboutMeText = ""
     var status = ""
     var confirmClear = false
     private var clearArmed = false
-    private var coreOriginalHash: String?
-    private var openedPinned = ""
-    private var openedSummary = ""
-    private var searchGeneration = 0
-    private var openGeneration = 0
-    let uninstallNote = MemoryMaintenanceCopy.uninstall
+
     private let store: any MemoryStoreProtocol
-    private let commitCoreMemory: (@Sendable (String, String) async throws -> Void)?
-    private let coreSaver = CoreMemorySaveCoordinator()
+    private let provider: MemoryBookDataProvider
     let memoryDirectory: URL
     var reveal: (URL) -> Void = { _ in }
 
     init(store: any MemoryStoreProtocol, memoryDirectory: URL,
-         commitCoreMemory: (@Sendable (String, String) async throws -> Void)? = nil) {
+         commitCoreMemory: (@Sendable (String, String) async throws -> Void)? = nil,
+         provider: MemoryBookDataProvider? = nil) {
         self.store = store
         self.memoryDirectory = memoryDirectory
-        self.commitCoreMemory = commitCoreMemory
+        self.provider = provider ?? .inMemory()
     }
 
-    func search() async {
-        searchGeneration += 1
-        let token = searchGeneration
-        do {
-            let next = try await store.search(query, limit: 20)
-            guard token == searchGeneration else { return }
-            hits = next
-            status = hits.isEmpty ? "没有找到相关记忆" : "找到 \(hits.count) 条"
-        } catch {
-            guard token == searchGeneration else { return }
-            status = error.localizedDescription
+    var filteredAboutMe: [AboutMeEntryView] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return aboutMeEntries }
+        return aboutMeEntries.filter { $0.text.localizedCaseInsensitiveContains(q) }
+    }
+
+    var filteredTodos: [TodoItemView] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return todos }
+        return todos.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    var filteredReviewCards: [ReviewCardView] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return reviewCards }
+        return reviewCards.filter {
+            $0.topic.localizedCaseInsensitiveContains(q) || $0.prompt.localizedCaseInsensitiveContains(q)
         }
     }
 
-    func openCore() async {
+    func loadAll() async {
         do {
-            let markdown = try await store.coreMemoryMarkdown()
-            let parts = try CoreMemoryDocument.parse(markdown)
-            pinnedText = parts.pinned
-            summaryText = parts.summary
-            openedPinned = parts.pinned
-            openedSummary = parts.summary
-            coreOriginalHash = CoreMemoryDigest.sha256(markdown)
-            editingCore = true
-            editingDocumentID = MarkdownMemoryStore.coreDocumentID
-            status = "上面是你钉住的内容，下面是 AI 摘要。保存时只改动你编辑过的那一段。"
-        } catch is CoreMemoryEditError {
-            editingCore = false
-            editingDocumentID = nil
-            coreOriginalHash = nil
-            status = "MEMORY.md 的标记损坏或缺失，没有保存。"
+            async let a = provider.loadAboutMe()
+            async let t = provider.loadTodos()
+            async let r = provider.loadReviewCards()
+            aboutMeEntries = try await a
+            todos = try await t
+            reviewCards = try await r
         } catch {
             status = error.localizedDescription
         }
     }
 
-    func open(_ hit: MemorySearchHit) async {
-        if hit.documentID == MarkdownMemoryStore.coreDocumentID || hit.relativePath == MarkdownMemoryStore.coreDocumentID {
-            await openCore()
-            return
-        }
-        openGeneration += 1
-        let token = openGeneration
+    func addAboutMe() async {
+        let text = newAboutMeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         do {
-            let markdown = try await store.documentMarkdown(id: hit.documentID)
-            guard token == openGeneration else { return }
-            noteText = markdown
-            editingCore = false
-            editingDocumentID = hit.documentID
-            status = "\(hit.kind.rawValue) · \(hit.relativePath)"
+            let item = try await provider.addAboutMe(text)
+            aboutMeEntries.insert(item, at: 0)
+            newAboutMeText = ""
+            status = "已记下关于你的信息"
         } catch {
-            guard token == openGeneration else { return }
             status = error.localizedDescription
         }
     }
 
-    func save() async {
+    func beginEditAboutMe(_ entry: AboutMeEntryView) {
+        editingAboutMeID = entry.id
+        editingAboutMeText = entry.text
+    }
+
+    func saveEditAboutMe() async {
+        guard let id = editingAboutMeID else { return }
+        let text = editingAboutMeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         do {
-            if editingCore {
-                guard let hash = coreOriginalHash else {
-                    status = "MEMORY.md 的标记损坏或缺失，没有保存。"
-                    return
-                }
-                let merged = try await commitEditedCore(
-                    expectedHash: hash, pinned: pinnedText, summary: summaryText,
-                    openedPinned: self.openedPinned, openedSummary: self.openedSummary
-                )
-                coreOriginalHash = CoreMemoryDigest.sha256(merged)
-                openedPinned = pinnedText
-                openedSummary = summaryText
-                status = "已保存核心印象"
-            } else if let editingDocumentID {
-                try await store.updateDocumentMarkdown(id: editingDocumentID, markdown: noteText)
-                status = "已保存这篇记忆"
+            try await provider.updateAboutMe(id, text)
+            if let idx = aboutMeEntries.firstIndex(where: { $0.id == id }) {
+                aboutMeEntries[idx].text = text
+                aboutMeEntries[idx].updatedAt = Date()
             }
-        } catch CoreMemoryEditError.conflict, MemoryStoreError.rollbackConflict {
-            status = "这篇内容在你打开之后又被修改了，没有覆盖。"
-        } catch is CoreMemoryEditError {
-            status = "MEMORY.md 的标记损坏或缺失，没有保存。"
+            editingAboutMeID = nil
+            editingAboutMeText = ""
+            status = "已更新"
         } catch {
             status = error.localizedDescription
         }
     }
 
-    func reloadProposals() async {
+    func deleteAboutMe(_ id: String) async {
         do {
-            proposals = try await store.proposals(status: .pending, limit: 50)
+            try await provider.deleteAboutMe(id)
+            aboutMeEntries.removeAll { $0.id == id }
+            if editingAboutMeID == id {
+                editingAboutMeID = nil
+                editingAboutMeText = ""
+            }
+            status = "已删除"
         } catch {
             status = error.localizedDescription
         }
     }
 
-    func decide(_ id: String, _ decision: MemoryProposalDecision) async {
+    func undoLastConsolidation() async {
         do {
-            _ = try await store.resolveProposal(id: id, decision: decision)
-            await reloadProposals()
-            status = decision == .approve ? "已批准" : "已拒绝"
+            let ok = try await provider.undoLastConsolidation()
+            if ok {
+                aboutMeEntries = try await provider.loadAboutMe()
+                status = "已撤销上次整理"
+            } else {
+                status = "没有可撤销的整理记录"
+            }
         } catch {
             status = error.localizedDescription
         }
     }
 
-    func reloadChanges() async {
+    func addTodo() async {
+        let title = newTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
         do {
-            changes = try await store.recentAIChanges(limit: 30)
+            let item = try await provider.addTodo(title, nil)
+            todos.insert(item, at: 0)
+            newTodoTitle = ""
+            status = "已添加待办"
         } catch {
             status = error.localizedDescription
         }
     }
 
-    func rollback(_ id: String) async {
+    func toggleTodo(_ id: String) async {
         do {
-            try await store.rollbackAIChange(id: id)
-            await reloadChanges()
-            status = "已回滚"
+            try await provider.toggleTodo(id)
+            if let idx = todos.firstIndex(where: { $0.id == id }) {
+                todos[idx].isCompleted.toggle()
+            }
         } catch {
-            status = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteTodo(_ id: String) async {
+        do {
+            try await provider.deleteTodo(id)
+            todos.removeAll { $0.id == id }
+            status = "已删除待办"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func markReviewMastered(_ id: String) async {
+        do {
+            try await provider.markReviewMastered(id)
+            if let idx = reviewCards.firstIndex(where: { $0.id == id }) {
+                reviewCards[idx].mastered = true
+            }
+            status = "已标记为掌握，后续不再考"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteReviewCard(_ id: String) async {
+        do {
+            try await provider.deleteReviewCard(id)
+            reviewCards.removeAll { $0.id == id }
+            status = "已删除复习卡片"
+        } catch {
+            status = error.localizedDescription
         }
     }
 
     func requestClear() {
         clearArmed = true
         confirmClear = true
-        status = "再确认一次才会清空所有记忆"
     }
 
     func confirmClearAll() async {
@@ -166,23 +322,14 @@ final class MemoryBookModel {
         clearArmed = false
         confirmClear = false
         do {
+            try await provider.clearAll()
             try await store.clearAllMemories()
-            hits = []
-            pinnedText = ""
-            summaryText = ""
-            noteText = ""
-            proposals = []
-            changes = []
+            aboutMeEntries = []
+            todos = []
+            reviewCards = []
+            editingAboutMeID = nil
+            editingAboutMeText = ""
             status = "已清空所有记忆"
-        } catch {
-            status = error.localizedDescription
-        }
-    }
-
-    func rebuild() async {
-        do {
-            try await store.rebuildIndex()
-            status = "索引已重建"
         } catch {
             status = error.localizedDescription
         }
@@ -190,43 +337,5 @@ final class MemoryBookModel {
 
     func revealInFinder() {
         reveal(memoryDirectory)
-    }
-
-    private func commitEditedCore(expectedHash: String, pinned: String, summary: String,
-                                  openedPinned: String, openedSummary: String) async throws -> String {
-        let store = store
-        if let commitCoreMemory {
-            let current = try await store.coreMemoryMarkdown()
-            let merged = try CoreMemoryDocument.merge(
-                original: current, pinned: pinned, summary: summary,
-                openedPinned: openedPinned, openedSummary: openedSummary
-            )
-            try await commitCoreMemory(merged, expectedHash)
-            return merged
-        }
-        return try await coreSaver.commit(expectedHash: expectedHash) {
-            try await store.coreMemoryMarkdown()
-        } write: { merged in
-            try await store.updateCoreMemoryByUser(merged)
-        } build: { current in
-            try CoreMemoryDocument.merge(
-                original: current, pinned: pinned, summary: summary,
-                openedPinned: openedPinned, openedSummary: openedSummary
-            )
-        }
-    }
-}
-
-actor CoreMemorySaveCoordinator {
-    func commit(expectedHash: String, read: @Sendable () async throws -> String,
-                write: @Sendable (String) async throws -> Void,
-                build: @Sendable (String) throws -> String) async throws -> String {
-        let current = try await read()
-        guard CoreMemoryDigest.sha256(current) == expectedHash else { throw CoreMemoryEditError.conflict }
-        let merged = try build(current)
-        let latest = try await read()
-        guard latest == current else { throw CoreMemoryEditError.conflict }
-        try await write(merged)
-        return merged
     }
 }

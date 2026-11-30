@@ -143,63 +143,41 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testMemoryBookEditsProposalsRollbackAndConfirmedClear() async throws {
+    func testMemoryBookThreeTabsAndConfirmedClear() async throws {
         let fixture = try MemoryFixture()
         defer { fixture.close() }
-        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory)
-        var revealed: URL?
-        book.reveal = { revealed = $0 }
-        let noteID = try await fixture.store.saveNote(MemoryNote(title: "门禁", body: "门禁号码 5566", tags: ["家"]))
-        book.query = "5566"
-        await book.search()
-        let hit = try XCTUnwrap(book.hits.first)
-        XCTAssertEqual(hit.documentID, noteID)
-        XCTAssertTrue(hit.relativePath.contains("notes/"))
-        await book.open(hit)
-        book.noteText += "\n备用"
-        await book.save()
-        let saved = try await fixture.store.documentMarkdown(id: noteID)
-        XCTAssertTrue(saved.contains("备用"))
-
-        await book.openCore()
-        book.pinnedText = "我钉住了热茶"
-        let summaryBefore = book.summaryText
-        await book.save()
-        let core = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertTrue(core.contains("我钉住了热茶"))
-        XCTAssertTrue(core.contains(MarkdownMemoryStore.pinnedStart))
-        XCTAssertTrue(core.contains(summaryBefore) || core.contains(MarkdownMemoryStore.summaryStart))
-
-        let proposal = try await fixture.store.submitProposal(
-            action: .delete(targetDocumentID: noteID), reason: "这条笔记可以删"
+        let provider = MemoryBookDataProvider.inMemory(
+            aboutMe: [AboutMeEntryView(id: "a1", text: "喜欢喝冰美式", category: "preference", updatedAt: Date())],
+            todos: [TodoItemView(id: "t1", title: "周五前交周报", dueAt: Date(), isCompleted: false)],
+            reviewCards: [ReviewCardView(id: "r1", topic: "Swift Actor", prompt: "隔离可变状态", nextReviewAt: Date(), mastered: false)]
         )
-        await book.reloadProposals()
-        XCTAssertEqual(book.proposals.map(\.id), [proposal.id])
-        await book.decide(proposal.id, .reject)
-        XCTAssertTrue(book.proposals.isEmpty)
-        XCTAssertEqual(book.status, "已拒绝")
+        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory, provider: provider)
+        await book.loadAll()
+        XCTAssertEqual(book.aboutMeEntries.count, 1)
+        XCTAssertEqual(book.todos.count, 1)
+        XCTAssertEqual(book.reviewCards.count, 1)
 
-        try await fixture.store.updateCoreMemorySummaryByAI("喜欢喝茶")
-        let changes = try await fixture.store.recentAIChanges(limit: 1)
-        let change = try XCTUnwrap(changes.first)
-        try await fixture.store.updateCoreMemoryByUser(CoreMemorySections.join(pinned: "后来又改了", summary: "另一段摘要"))
-        await book.rollback(change.changeID)
-        XCTAssertTrue(book.status.contains("不能静默覆盖"))
+        book.newAboutMeText = "解释要通俗"
+        await book.addAboutMe()
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
+
+        await book.toggleTodo("t1")
+        XCTAssertTrue(book.todos.first?.isCompleted == true)
+
+        await book.markReviewMastered("r1")
+        XCTAssertTrue(book.reviewCards.first?.mastered == true)
+
+        book.query = "周报"
+        XCTAssertEqual(book.filteredTodos.count, 1)
+        XCTAssertEqual(book.filteredAboutMe.count, 0)
 
         await book.confirmClearAll()
-        let stillThere = try await fixture.store.search("后来又改了", limit: 5)
-        XCTAssertFalse(stillThere.isEmpty)
+        XCTAssertEqual(book.aboutMeEntries.count, 2)
         book.requestClear()
-        XCTAssertTrue(book.status.contains("再确认"))
         await book.confirmClearAll()
-        let cleared = try await fixture.store.search("后来又改了", limit: 5)
-        XCTAssertTrue(cleared.isEmpty)
-        await book.rebuild()
-        XCTAssertEqual(book.status, "索引已重建")
-        book.revealInFinder()
-        XCTAssertEqual(revealed, fixture.memory)
-        XCTAssertTrue(book.uninstallNote.contains("Memory"))
-        XCTAssertTrue(book.uninstallNote.contains("Runtime"))
+        XCTAssertTrue(book.aboutMeEntries.isEmpty)
+        XCTAssertTrue(book.todos.isEmpty)
+        XCTAssertTrue(book.reviewCards.isEmpty)
     }
 
     @MainActor
@@ -380,46 +358,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testSummaryEditKeepsPinnedBytesAndRefusesCorruptOrExternalChanges() async throws {
-        let fixture = try MemoryFixture()
-        defer { fixture.close() }
-        let pinnedBlock = "<!-- USER_PINNED_START -->\n  锁定  \n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinnedBlock)\n中间\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n尾巴\n"
-        try await fixture.store.updateCoreMemoryByUser(original)
-        let book = MemoryBookModel(store: fixture.store, memoryDirectory: fixture.memory)
-        await book.openCore()
-        book.summaryText = "新摘要"
-        await book.save()
-        let saved = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertTrue(saved.contains(pinnedBlock))
-        XCTAssertTrue(saved.hasPrefix("前言\n"))
-        XCTAssertTrue(saved.contains("\n中间\n"))
-        XCTAssertTrue(saved.hasSuffix("尾巴\n"))
-        XCTAssertTrue(saved.contains("新摘要"))
-        XCTAssertFalse(saved.contains("旧摘要"))
-
-        let broken = "没有标记的正文\n"
-        try await fixture.store.updateCoreMemoryByUser(broken)
-        await book.openCore()
-        XCTAssertFalse(book.editingCore)
-        XCTAssertTrue(book.status.contains("标记"))
-        book.summaryText = "不该写上"
-        await book.save()
-        let afterBroken = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(afterBroken, broken)
-
-        try await fixture.store.updateCoreMemoryByUser(original)
-        await book.openCore()
-        book.summaryText = "外部冲突"
-        let external = original + "外部\n"
-        try await fixture.store.updateCoreMemoryByUser(external)
-        await book.save()
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let afterConflict = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(afterConflict, external)
-    }
-
-    @MainActor
     func testQueryParametersAreRejectedAndUnsavedKeysStayOnTheirHost() async throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
@@ -456,35 +394,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(model.keyField.contains("handtyped"))
         await model.testConnection()
         XCTAssertTrue(headers.values.allSatisfy { !$0.contains("handtyped") })
-    }
-
-    @MainActor
-    func testCoreSaveConflictsWhenTheFileChangesDuringTheWrite() async throws {
-        let fixture = try MemoryFixture()
-        defer { fixture.close() }
-        let pinnedBlock = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinnedBlock)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
-        try await fixture.store.updateCoreMemoryByUser(original)
-        let pauser = PausingCoreStore(inner: fixture.store)
-        let book = MemoryBookModel(store: pauser, memoryDirectory: fixture.memory)
-        await book.openCore()
-        book.summaryText = "不该覆盖"
-        pauser.pauseAfterSnapshot = true
-        let saving = Task { await book.save() }
-        var spins = 0
-        while !pauser.paused && spins < 100 {
-            try await Task.sleep(for: .milliseconds(10))
-            spins += 1
-        }
-        XCTAssertTrue(pauser.paused)
-        let external = original + "外部\n"
-        try await fixture.store.updateCoreMemoryByUser(external)
-        pauser.resume()
-        await saving.value
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let kept = try await fixture.store.coreMemoryMarkdown()
-        XCTAssertEqual(kept, external)
-        XCTAssertFalse(kept.contains("不该覆盖"))
     }
 
     @MainActor
@@ -549,8 +458,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
         let found = try await container.memory.search("周末出门", limit: 5)
         XCTAssertEqual(found.count, 1)
-        XCTAssertFalse(wired.memory.changes.isEmpty)
-        XCTAssertTrue(wired.memory.proposals.isEmpty)
 
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 1)
@@ -606,37 +513,6 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         await first.value
         XCTAssertEqual(traffic.calls, 1)
         XCTAssertFalse(wired.settings.consolidating)
-    }
-
-    @MainActor
-    func testWiredCoreSaveConflictsInsideTheStoreLock() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-core-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let suite = "PixelPet.Tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let container = try AppContainer(
-            memoryDirectory: root.appendingPathComponent("Memory", isDirectory: true),
-            runtimeDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
-            keys: InMemoryAPIKeyStore(),
-            defaults: defaults,
-            startWatcher: false
-        )
-        let pinned = "<!-- USER_PINNED_START -->\n锁定\n<!-- USER_PINNED_END -->"
-        let original = "前言\n\(pinned)\n<!-- AI_SUMMARY_START -->\n旧摘要\n<!-- AI_SUMMARY_END -->\n"
-        try await container.memory.updateCoreMemoryByUser(original)
-        let experience = ChatExperience(desktop: PetDesktopController(defaults: defaults))
-        let book = experience.connect(container).memory
-        await book.openCore()
-        book.summaryText = "不该覆盖"
-        let external = original + "外部\n"
-        try await container.memory.updateCoreMemoryByUser(external)
-        await book.save()
-        XCTAssertTrue(book.status.contains("没有覆盖"))
-        let kept = try await container.memory.coreMemoryMarkdown()
-        XCTAssertEqual(kept, external)
-        XCTAssertFalse(kept.contains("不该覆盖"))
     }
 
     private static func bytes(_ text: String) -> AsyncThrowingStream<Data, Error> {

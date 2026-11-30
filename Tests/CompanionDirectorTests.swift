@@ -356,4 +356,38 @@ final class CompanionDirectorTests: XCTestCase {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
     }
+
+    func testReviewQuotaCapsAtThreePerDayAcrossRestarts() throws {
+        let suite = "PixelPet.Tests.ReviewQuota.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let director1 = CompanionDirector(defaults: defaults)
+        XCTAssertTrue(director1.canShowReviewBubble(on: now))
+        director1.recordReviewBubbleShown(on: now)
+        director1.recordReviewBubbleShown(on: now)
+
+        let director2 = CompanionDirector(defaults: defaults)
+        XCTAssertEqual(director2.reviewCountToday(on: now), 2)
+        XCTAssertTrue(director2.canShowReviewBubble(on: now))
+        director2.recordReviewBubbleShown(on: now)
+        XCTAssertFalse(director2.canShowReviewBubble(on: now))
+
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now)!
+        XCTAssertTrue(director2.canShowReviewBubble(on: tomorrow))
+    }
+
+    @MainActor
+    func testBubbleHUDCaptureNoticeShowsAndTriggersUndo() {
+        var undone = false
+        let hud = BubbleHUDPanel { _ in }
+        hud.showCaptureNotice("已顺手记下：周五前交周报", autoDismissAfter: 0) {
+            undone = true
+        }
+        XCTAssertTrue(hud.chromeLabelsForTests.contains("已顺手记下：周五前交周报"))
+        hud.performCaptureUndoForTests()
+        XCTAssertTrue(undone)
+        XCTAssertFalse(hud.chromeLabelsForTests.contains("已顺手记下：周五前交周报"))
+    }
 }

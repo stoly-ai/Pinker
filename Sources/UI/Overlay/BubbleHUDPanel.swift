@@ -10,6 +10,12 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     private let input = HUDInputView(frame: .zero)
     private let replyScroll = NSScrollView()
     private let reply = NSTextField(wrappingLabelWithString: "")
+    private let captureNoticeRow = NSView()
+    private let captureNoticeLabel = NSTextField(labelWithString: "")
+    private let captureUndoButton = NSButton(title: "撤销", target: nil, action: nil)
+    private var captureUndoAction: (() -> Void)?
+    private var captureFadeTask: Task<Void, Never>?
+    private weak var lastOverlay: PetOverlayPanel?
     private let onSubmit: (String) -> Void
     private var localMonitor: Any?
     private var globalMonitor: Any?
@@ -69,9 +75,26 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         card.addSubview(inputCard)
         inputCard.addSubview(input)
         card.addSubview(replyScroll)
+
+        captureNoticeLabel.font = .systemFont(ofSize: 12)
+        captureNoticeLabel.textColor = .secondaryLabelColor
+        captureNoticeLabel.lineBreakMode = .byTruncatingTail
+
+        captureUndoButton.bezelStyle = .inline
+        captureUndoButton.isBordered = false
+        captureUndoButton.font = .systemFont(ofSize: 12, weight: .medium)
+        captureUndoButton.contentTintColor = .controlAccentColor
+        captureUndoButton.target = self
+        captureUndoButton.action = #selector(handleCaptureUndo)
+
+        captureNoticeRow.isHidden = true
+        captureNoticeRow.addSubview(captureNoticeLabel)
+        captureNoticeRow.addSubview(captureUndoButton)
+        card.addSubview(captureNoticeRow)
     }
 
     func present(above overlay: PetOverlayPanel, preface: String = "") {
+        lastOverlay = overlay
         input.isHidden = false
         if preface.isEmpty {
             reply.stringValue = ""
@@ -89,6 +112,7 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     }
 
     func presentReply(above overlay: PetOverlayPanel) {
+        lastOverlay = overlay
         input.isHidden = false
         let hidden = reply.stringValue.isEmpty
         reply.isHidden = hidden
@@ -104,6 +128,38 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         let hidden = text.isEmpty
         reply.isHidden = hidden
         replyScroll.isHidden = hidden
+    }
+
+    func showCaptureNotice(_ text: String, autoDismissAfter seconds: TimeInterval = 5, onUndo: @escaping () -> Void) {
+        captureFadeTask?.cancel()
+        captureNoticeLabel.stringValue = text
+        captureUndoAction = onUndo
+        captureNoticeRow.alphaValue = 1
+        captureNoticeRow.isHidden = false
+        layoutContent(above: lastOverlay)
+
+        guard seconds > 0 else { return }
+        captureFadeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, !Task.isCancelled else { return }
+            self.hideCaptureNotice()
+        }
+    }
+
+    func hideCaptureNotice() {
+        captureFadeTask?.cancel()
+        captureFadeTask = nil
+        captureUndoAction = nil
+        guard !captureNoticeRow.isHidden else { return }
+        captureNoticeRow.isHidden = true
+        captureNoticeLabel.stringValue = ""
+        layoutContent(above: lastOverlay)
+    }
+
+    @objc private func handleCaptureUndo() {
+        let action = captureUndoAction
+        hideCaptureNotice()
+        action?()
     }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -131,12 +187,21 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         reply.stringValue = ""
         reply.isHidden = true
         replyScroll.isHidden = true
+        captureFadeTask?.cancel()
+        captureFadeTask = nil
+        captureUndoAction = nil
+        captureNoticeRow.isHidden = true
+        captureNoticeLabel.stringValue = ""
         orderOut(nil)
         onDismiss?()
     }
 
     func handleOutsideClickForTests() {
         dismissFromOutside()
+    }
+
+    func performCaptureUndoForTests() {
+        handleCaptureUndo()
     }
 
     var inputForTests: NSTextView { input }
@@ -208,15 +273,27 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
             replyContentHeight = max(20, reply.cell?.cellSize(forBounds: bounds).height ?? 20)
             replyHeight = min(180, replyContentHeight)
         }
+        let noticeHeight: CGFloat = captureNoticeRow.isHidden ? 0 : 20
+        let noticeGap: CGFloat = noticeHeight > 0 ? 6 : 0
         let gap: CGFloat = replyHeight > 0 ? 10 : 0
-        let height = pad + replyHeight + gap + inputHeight + pad
+        let height = pad + replyHeight + gap + noticeHeight + noticeGap + inputHeight + pad
 
         var y = pad
         inputCard.frame = NSRect(x: pad, y: y, width: contentWidth, height: inputHeight)
         input.frame = NSRect(x: 8, y: 4, width: inputCard.frame.width - 16, height: inputHeight - 8)
+        y += inputHeight
+
+        if !captureNoticeRow.isHidden {
+            y += noticeGap
+            captureNoticeRow.frame = NSRect(x: pad, y: y, width: contentWidth, height: noticeHeight)
+            let undoWidth: CGFloat = 36
+            captureNoticeLabel.frame = NSRect(x: 0, y: 2, width: contentWidth - undoWidth - 6, height: 16)
+            captureUndoButton.frame = NSRect(x: contentWidth - undoWidth, y: 0, width: undoWidth, height: 20)
+            y += noticeHeight
+        }
 
         if !reply.isHidden {
-            y += inputHeight + gap
+            y += gap
             reply.frame = NSRect(x: 0, y: 0, width: contentWidth, height: replyContentHeight)
             replyScroll.frame = NSRect(x: pad, y: y, width: contentWidth, height: replyHeight)
             reply.scrollToVisible(NSRect(x: 0, y: replyContentHeight - 1, width: 1, height: 1))

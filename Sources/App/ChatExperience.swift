@@ -34,6 +34,8 @@ final class ChatExperience {
     private var chat: ChatTurnController?
     private var companion: CompanionScheduler?
     private var openingLine = ""
+    private var systemPaused = false
+    private var idleSleepTask: Task<Void, Never>?
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
     private var settingsModel: SettingsModel?
@@ -72,6 +74,9 @@ final class ChatExperience {
         desktop.onFocusHidden = { [weak self] hidden in
             self?.surface.setFocusHidden(hidden)
         }
+        desktop.onPause = { [weak self] paused in
+            self?.setSystemPaused(paused)
+        }
         surface.onEnterStealth = { [weak self] in self?.silenceForStealth() }
         let companion = CompanionScheduler(
             desktop: desktop,
@@ -96,6 +101,47 @@ final class ChatExperience {
         chat?.submit(Self.prompt(opening: line, typed: text))
     }
 
+    func setSystemPaused(_ paused: Bool) {
+        systemPaused = paused
+        if paused {
+            silenceForStealth()
+        }
+    }
+
+    func showCaptureNotice(_ summary: String, onUndo: @escaping () -> Void) {
+        hud?.showCaptureNotice(summary, onUndo: onUndo)
+    }
+
+    func startIdleSleepScheduler(interval: Duration = .seconds(300)) {
+        idleSleepTask?.cancel()
+        idleSleepTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                await self.runIdleSleepTick()
+            }
+        }
+    }
+
+    func stopIdleSleepScheduler() {
+        idleSleepTask?.cancel()
+        idleSleepTask = nil
+    }
+
+    func runIdleSleepTick() async {
+        guard !systemPaused, !desktop.focusHidden,
+              let container, let settings = settingsModel,
+              settings.sleepEnabled, !settings.consolidating else { return }
+        settings.consolidating = true
+        defer { settings.consolidating = false }
+        _ = try? await container.consolidateNow(
+            enabled: settings.sleepEnabled,
+            localOnly: settings.localOllamaOnly,
+            journal: settings.writeDailyJournal
+        )
+        await memoryBook?.loadAll()
+    }
+
     private func silenceForStealth() {
         chat?.cancel()
         hud?.dismiss()
@@ -104,7 +150,7 @@ final class ChatExperience {
     }
 
     func openTextInput(preface: String = "") {
-        guard !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
         openingLine = preface
         desktop.setChatting(true)
         desktop.dismissCompanion()
@@ -195,13 +241,12 @@ final class ChatExperience {
                 localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
-            await memoryBook?.reloadProposals()
-            await memoryBook?.reloadChanges()
+            await memoryBook?.loadAll()
             let text = Self.sleepMessage(result)
             settingsModel.sleepHint = text
             showReply(text)
         } catch {
-            let text = "整理没有完成，没有写入。"
+            let text = "整理中途出错：\(error.localizedDescription)（已完成部分已保留，可稍后重试）。"
             settingsModel.sleepHint = text
             showReply(text)
         }
@@ -233,7 +278,7 @@ final class ChatExperience {
     }
 
     private func showReply(_ text: String) {
-        guard surface.showReply(text), let hud, let overlay = desktop.overlayPanel else { return }
+        guard !systemPaused, surface.showReply(text), let hud, let overlay = desktop.overlayPanel else { return }
         hud.setReply(text)
         hud.presentReply(above: overlay)
     }

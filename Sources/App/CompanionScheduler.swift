@@ -18,6 +18,10 @@ final class CompanionScheduler {
     private let fullscreen: () -> Bool
     private let pace: () -> CompanionPace
     var onOpenChat: ((String) -> Void)?
+    var nextDueTodo: ((Date) -> (id: String, title: String)?)?
+    var onTodoReminded: ((String, Date) -> Void)?
+    var nextDueReviewCard: ((Date) -> (id: String, topic: String)?)?
+    var onReviewPrompted: ((String, Date) -> Void)?
 
     init(desktop: PetDesktopController,
          defaults: UserDefaults = .standard,
@@ -86,10 +90,14 @@ final class CompanionScheduler {
     }
 
     private func tick() {
+        evaluateTick(now: Date(), calendar: .current)
+    }
+
+    func evaluateTick(now: Date, calendar: Calendar = .current) {
         refreshBookIfNeeded()
         let flags = desktop.companionSampleFlags()
         let sample = CompanionSample(
-            now: Date(), idleSeconds: idleSeconds(), activity: flags.activity,
+            now: now, idleSeconds: idleSeconds(), activity: flags.activity,
             fullscreen: fullscreen(), hidden: flags.hidden, paused: flags.paused,
             meeting: meeting(), pace: pace()
         )
@@ -97,9 +105,25 @@ final class CompanionScheduler {
         let nowSilent = sample.pace == .off || sample.meeting || sample.fullscreen || sample.hidden || sample.paused
         if nowSilent, !silenced { desktop.dismissCompanion() }
         silenced = nowSilent
-        guard let scene = director.tick(sample) else { return }
-        let line = rotator.next(scene, from: book)
-        desktop.showCompanion(line: line, pose: scene.pose)
+
+        if !nowSilent, let todo = nextDueTodo?(now) {
+            desktop.showCompanion(line: "提醒一下：\(todo.title)（点我可以说「做完了」）", pose: "idle")
+            onTodoReminded?(todo.id, now)
+            return
+        }
+        if let scene = director.tick(sample, calendar: calendar) {
+            let line = rotator.next(scene, from: book)
+            desktop.showCompanion(line: line, pose: scene.pose)
+            return
+        }
+        if !nowSilent,
+           sample.idleSeconds >= CompanionDirector.typingGrace,
+           director.canShowReviewBubble(on: now, calendar: calendar),
+           let card = nextDueReviewCard?(now) {
+            director.recordReviewBubbleShown(on: now, calendar: calendar)
+            desktop.showCompanion(line: "前两天聊过「\(card.topic)」，还记得大概是干嘛的吗？", pose: "idle")
+            onReviewPrompted?(card.id, now)
+        }
     }
 }
 

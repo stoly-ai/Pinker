@@ -479,8 +479,8 @@ final class CompanionDirectorTests: XCTestCase {
         )
         let desktop = PetDesktopController(defaults: defaults)
         let experience = ChatExperience(desktop: desktop)
-        experience.start()
         experience.setContainer(container)
+        experience.start()
 
         let triggered = expectation(description: "idle sleep triggered")
         experience.autoConsolidateForTests = { () -> SleepConsolidationResult in
@@ -515,8 +515,8 @@ final class CompanionDirectorTests: XCTestCase {
         )
         let desktop = PetDesktopController(defaults: defaults)
         let experience = ChatExperience(desktop: desktop)
-        experience.start()
         experience.setContainer(container)
+        experience.start()
 
         let started = expectation(description: "idle sleep started")
         let cancelled = expectation(description: "idle sleep cancelled")

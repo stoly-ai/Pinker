@@ -52,10 +52,12 @@ final class ChatExperience {
 
     func start() {
         guard chat == nil else { return }
-        do {
-            container = try AppContainer.live()
-        } catch {
-            startupNote = "记忆目录还不能用"
+        if container == nil {
+            do {
+                container = try AppContainer.live()
+            } catch {
+                startupNote = "记忆目录还不能用"
+            }
         }
         let turn = ChatTurnController { [weak self] text, incognito in
             guard let self, let container = self.container else {
@@ -150,7 +152,10 @@ final class ChatExperience {
             return (settings.sleepEnabled, settings.localOllamaOnly, settings.writeDailyJournal)
         }
         guard let defaults = container?.defaults else { return nil }
-        return (defaults.bool(forKey: ModelPreferenceKey.sleepEnabled), true, false)
+        let enabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
+        let localOnly = defaults.object(forKey: ModelPreferenceKey.sleepLocalOnly) as? Bool ?? true
+        let journal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
+        return (enabled, localOnly, journal)
     }
 
     func runIdleSleepTick() async {
@@ -175,7 +180,13 @@ final class ChatExperience {
             return try await container.consolidateAutomatically(
                 enabled: config.enabled,
                 localOnly: config.localOnly,
-                journal: config.journal
+                journal: config.journal,
+                shouldContinue: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.systemPaused && !self.desktop.focusHidden && self.resolvedSleepConfig()?.enabled == true
+                    }
+                }
             )
         }
         activeIdleSleepTask = task

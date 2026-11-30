@@ -55,6 +55,8 @@ final class SettingsModel {
         defaults.set(pace.rawValue, forKey: ModelPreferenceKey.companionPace)
     }
 
+    var onSleepEnabledChanged: (Bool) -> Void = { _ in }
+
     func setSleepEnabled(_ enabled: Bool) {
         guard enabled != sleepEnabled else { return }
         if enabled && !privacyAcknowledged {
@@ -63,6 +65,7 @@ final class SettingsModel {
         }
         sleepEnabled = enabled
         defaults.set(enabled, forKey: ModelPreferenceKey.sleepEnabled)
+        onSleepEnabledChanged(enabled)
     }
 
     func acknowledgePrivacyAndEnable() {

@@ -6,7 +6,6 @@ enum ModelPreferenceKey {
     static let baseURL = "PixelPet.llm.baseURL"
     static let model = "PixelPet.llm.model"
     static let sleepEnabled = "PixelPet.sleep.enabled"
-    static let sleepLocalOnly = "PixelPet.sleep.localOllamaOnly"
     static let sleepJournal = "PixelPet.sleep.dailyJournal"
     static let sleepPrivacy = "PixelPet.sleep.privacyAcknowledged"
     static let companionPace = "PixelPet.companion.pace"
@@ -78,10 +77,14 @@ final class ModelSettingsModel {
         self.keys = keys
         self.defaults = defaults
         self.transport = transport
-        let storedPreset = defaults.string(forKey: ModelPreferenceKey.preset)
+        let savedPreset = defaults.string(forKey: ModelPreferenceKey.preset)
             .flatMap(LLMProviderPreset.init(rawValue:)) ?? .openAI
+        // 已移除本地 Ollama，旧配置统一回落到云端预设。
+        let storedPreset: LLMProviderPreset = savedPreset == .ollama ? .openAI : savedPreset
         preset = storedPreset
-        let rawURL = defaults.string(forKey: ModelPreferenceKey.baseURL) ?? storedPreset.baseURL.absoluteString
+        let rawURL = savedPreset == storedPreset
+            ? (defaults.string(forKey: ModelPreferenceKey.baseURL) ?? storedPreset.baseURL.absoluteString)
+            : storedPreset.baseURL.absoluteString
         let safeURL = (try? ModelEndpoint.canonicalURL(rawURL))?.absoluteString ?? storedPreset.baseURL.absoluteString
         let resolved = (try? ModelEndpoint.origin(from: safeURL)) ?? ""
         let loaded = resolved.isEmpty ? "" : ((try? keys.load(for: resolved)) ?? "")
@@ -93,8 +96,7 @@ final class ModelSettingsModel {
     }
 
     var hasUsableModel: Bool {
-        if preset == .ollama { return true }
-        return !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func apply(preset: LLMProviderPreset) {
@@ -160,24 +162,6 @@ final class ModelSettingsModel {
             status = scrub("连接成功")
         } catch {
             status = scrub((error as? LocalizedError)?.errorDescription ?? "连接失败")
-        }
-    }
-
-    func detectOllama() async {
-        var probe = (try? configuration()) ?? LLMClientConfiguration(preset: .ollama, apiKey: nil)
-        probe.apiKey = nil
-        let client = LLMClient(configuration: probe, transport: transport)
-        do {
-            if let url = try await client.detectLocalOllama() {
-                apply(preset: .ollama)
-                baseURL = url.absoluteString
-                adoptOrigin(resetField: true)
-                status = "已发现本地 Ollama"
-            } else {
-                status = "没有发现本地 Ollama"
-            }
-        } catch {
-            status = "探测本地 Ollama 失败"
         }
     }
 

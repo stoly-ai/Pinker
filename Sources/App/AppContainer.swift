@@ -163,20 +163,19 @@ final class AppContainer {
         }
     }
 
-    func pendingSleepEstimate(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationEstimate {
-        try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).estimatePendingBatch()
+    func pendingSleepEstimate(enabled: Bool, journal: Bool) async throws -> SleepConsolidationEstimate {
+        try await makeConsolidator(enabled: enabled, journal: journal).estimatePendingBatch()
     }
 
-    func consolidateNow(enabled: Bool, localOnly: Bool, journal: Bool) async throws -> SleepConsolidationResult {
+    func consolidateNow(enabled: Bool, journal: Bool) async throws -> SleepConsolidationResult {
         if consolidating { return .busy }
         consolidating = true
         defer { consolidating = false }
-        return try await makeConsolidator(enabled: enabled, localOnly: localOnly, journal: journal).runNow()
+        return try await makeConsolidator(enabled: enabled, journal: journal).runNow()
     }
 
     func consolidateAutomatically(
         enabled: Bool,
-        localOnly: Bool,
         journal: Bool,
         shouldContinue: (@Sendable () async -> Bool)? = nil
     ) async throws -> SleepConsolidationResult {
@@ -185,20 +184,18 @@ final class AppContainer {
         defer { consolidating = false }
         return try await makeConsolidator(
             enabled: enabled,
-            localOnly: localOnly,
             journal: journal
         ).runAutomatically(shouldContinue: shouldContinue)
     }
 
     private func makeConsolidator(
         enabled: Bool,
-        localOnly: Bool,
         journal: Bool
     ) throws -> SleepConsolidator {
         let configuration = try settings.configuration()
         let policy = SleepConsolidationPolicy(
             isEnabled: enabled,
-            localOllamaOnly: localOnly,
+            localOllamaOnly: false,
             writeDailyJournal: journal,
             highConfidenceThreshold: 0.8,
             idleThreshold: 10 * 60,

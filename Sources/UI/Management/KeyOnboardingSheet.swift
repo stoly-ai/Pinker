@@ -10,7 +10,7 @@ struct KeyOnboardingSheet: View {
             Text("后藤一里已经在桌面上。不填也可以先玩，填好后再开始对话。")
                 .foregroundStyle(.secondary)
             Picker("厂商", selection: $model.preset) {
-                ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
+                ForEach(LLMProviderPreset.allCases.filter { $0 != .ollama }, id: \.self) { preset in
                     Text(preset.displayName).tag(preset)
                 }
             }
@@ -19,7 +19,6 @@ struct KeyOnboardingSheet: View {
             TextField("Model", text: $model.modelName)
             SecureField("API Key", text: $model.keyField)
             HStack {
-                Button("自动探测本地 Ollama") { Task { await model.detectOllama() } }
                 Button("测试连接") { Task { await model.testConnection() } }
             }
             Text(model.status).font(.callout)

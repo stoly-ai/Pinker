@@ -182,15 +182,14 @@ final class ChatExperience {
         settingsModel?.consolidating = false
     }
 
-    private func resolvedSleepConfig() -> (enabled: Bool, localOnly: Bool, journal: Bool)? {
+    private func resolvedSleepConfig() -> (enabled: Bool, journal: Bool)? {
         if let settings = settingsModel {
-            return (settings.sleepEnabled, settings.localOllamaOnly, settings.writeDailyJournal)
+            return (settings.sleepEnabled, settings.writeDailyJournal)
         }
         guard let defaults = container?.defaults else { return nil }
         let enabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
-        let localOnly = defaults.object(forKey: ModelPreferenceKey.sleepLocalOnly) as? Bool ?? true
         let journal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
-        return (enabled, localOnly, journal)
+        return (enabled, journal)
     }
 
     func runIdleSleepTick() async {
@@ -214,7 +213,6 @@ final class ChatExperience {
             guard let container = self?.container else { return .disabled }
             return try await container.consolidateAutomatically(
                 enabled: config.enabled,
-                localOnly: config.localOnly,
                 journal: config.journal,
                 shouldContinue: { [weak self] in
                     await MainActor.run {
@@ -325,7 +323,6 @@ final class ChatExperience {
         do {
             let estimate = try await container.pendingSleepEstimate(
                 enabled: settingsModel.sleepEnabled,
-                localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
             if estimate.turnCount == 0 {
@@ -352,7 +349,6 @@ final class ChatExperience {
         do {
             let result = try await container.consolidateNow(
                 enabled: settingsModel.sleepEnabled,
-                localOnly: settingsModel.localOllamaOnly,
                 journal: settingsModel.writeDailyJournal
             )
             await memoryBook?.loadAll()

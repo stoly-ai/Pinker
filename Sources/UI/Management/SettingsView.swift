@@ -6,7 +6,6 @@ import SwiftUI
 final class SettingsModel {
     var models: ModelSettingsModel
     var sleepEnabled: Bool
-    var localOllamaOnly: Bool
     var writeDailyJournal: Bool
     var showPrivacyNotice = false
     var sleepHint = ""
@@ -35,7 +34,6 @@ final class SettingsModel {
         self.models = models
         self.defaults = defaults
         sleepEnabled = defaults.bool(forKey: ModelPreferenceKey.sleepEnabled)
-        localOllamaOnly = defaults.object(forKey: ModelPreferenceKey.sleepLocalOnly) as? Bool ?? true
         writeDailyJournal = defaults.bool(forKey: ModelPreferenceKey.sleepJournal)
         privacyAcknowledged = defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy)
         self.petName = petName
@@ -76,7 +74,6 @@ final class SettingsModel {
     }
 
     func persistSleepOptions() {
-        defaults.set(localOllamaOnly, forKey: ModelPreferenceKey.sleepLocalOnly)
         defaults.set(writeDailyJournal, forKey: ModelPreferenceKey.sleepJournal)
     }
 
@@ -85,7 +82,7 @@ final class SettingsModel {
     }
 
     var privacyNotice: String {
-        let base = "开启后，空闲时会把尚未整理的本地对话发给所选模型做摘要，并消耗相应 Token。可以只允许本机 Ollama，避免发到云端。"
+        let base = "开启后，空闲时会把尚未整理的本地对话发给所选模型做摘要，并消耗相应 Token。"
         guard !sleepHint.isEmpty else { return base }
         return base + " " + sleepHint
     }
@@ -112,8 +109,6 @@ struct SettingsToolsView: View {
 
             Section {
                 Toggle("空闲时整理记忆", isOn: Binding(get: { model.sleepEnabled }, set: model.setSleepEnabled))
-                Toggle("仅用本地 Ollama 整理", isOn: $model.localOllamaOnly)
-                    .onChange(of: model.localOllamaOnly) { _, _ in model.persistSleepOptions() }
                 Toggle("生成桌宠每日简短日记", isOn: $model.writeDailyJournal)
                     .onChange(of: model.writeDailyJournal) { _, _ in model.persistSleepOptions() }
                 Button("现在整理") { Task { await model.runSleepNow() } }
@@ -142,7 +137,7 @@ struct SettingsModelView: View {
         Form {
             Section {
                 Picker("厂商", selection: $model.models.preset) {
-                    ForEach(LLMProviderPreset.allCases, id: \.self) { preset in
+                    ForEach(LLMProviderPreset.allCases.filter { $0 != .ollama }, id: \.self) { preset in
                         Text(preset.displayName).tag(preset)
                     }
                 }
@@ -153,7 +148,6 @@ struct SettingsModelView: View {
                 TextField("模型", text: $model.models.modelName)
                 SecureField("API Key", text: $model.models.keyField)
                 HStack {
-                    Button("探测本机 Ollama") { Task { await model.models.detectOllama() } }
                     Button("测试连接") { Task { await model.models.testConnection() } }
                     Spacer()
                     Button("保存") { try? model.models.save() }

@@ -124,22 +124,17 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testModelProbeFindsOllamaWithoutEchoingAKey() async throws {
+    func testStoredOllamaPresetMigratesToCloudPreset() async throws {
         let domain = "PixelPet.Tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults, transport: LLMTransport { request in
-            let url = request.url?.absoluteString ?? ""
-            if url.contains("11434") {
-                return LLMTransportResponse(statusCode: 200, body: Self.bytes("{\"models\":[]}"))
-            }
-            return LLMTransportResponse(statusCode: 401, body: Self.bytes(""))
-        })
-        await model.detectOllama()
-        XCTAssertEqual(model.preset, .ollama)
-        XCTAssertTrue(model.baseURL.contains("127.0.0.1:11434"))
-        XCTAssertTrue(model.status.contains("已发现"))
-        XCTAssertTrue(model.hasUsableModel)
+        defaults.set(LLMProviderPreset.ollama.rawValue, forKey: ModelPreferenceKey.preset)
+        defaults.set("http://127.0.0.1:11434/v1", forKey: ModelPreferenceKey.baseURL)
+
+        let model = ModelSettingsModel(keys: InMemoryAPIKeyStore(), defaults: defaults)
+        XCTAssertEqual(model.preset, .openAI)
+        XCTAssertEqual(model.baseURL, LLMProviderPreset.openAI.baseURL.absoluteString)
+        XCTAssertFalse(model.hasUsableModel)
     }
 
     @MainActor
@@ -195,10 +190,8 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         settings.acknowledgePrivacyAndEnable()
         XCTAssertTrue(settings.sleepEnabled)
         XCTAssertTrue(defaults.bool(forKey: ModelPreferenceKey.sleepPrivacy))
-        settings.localOllamaOnly = true
         settings.writeDailyJournal = true
         settings.persistSleepOptions()
-        XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepLocalOnly), true)
         XCTAssertEqual(defaults.bool(forKey: ModelPreferenceKey.sleepJournal), true)
         await settings.runSleepNow()
         XCTAssertEqual(ran, 1)
@@ -397,7 +390,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
     }
 
     @MainActor
-    func testManualConsolidationUsesTheConfiguredLocalModelAndThenFindsNothingNew() async throws {
+    func testManualConsolidationUsesConfiguredCloudModelAndThenFindsNothingNew() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pixelpet-wire-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -437,20 +430,23 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         wired.settings.models.apply(preset: .openAI)
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 0)
-        XCTAssertTrue(wired.settings.sleepHint.contains("没有发送"))
+        XCTAssertTrue(wired.settings.sleepHint.contains("整理中途出错"))
         XCTAssertFalse(wired.settings.sleepHint.contains(spoken))
         let blocked = try await container.memory.search("周末散步", limit: 5)
         XCTAssertFalse(blocked.contains { $0.kind == .memory })
 
-        wired.settings.models.apply(preset: .ollama)
-        wired.settings.models.modelName = "pixel-pet-local"
+        wired.settings.models.apply(preset: .deepSeek)
+        wired.settings.models.keyField = "sk-test"
+        try wired.settings.models.save()
+        wired.settings.models.modelName = "pixel-pet-cloud"
+        try wired.settings.models.save()
         wired.settings.writeDailyJournal = true
         await wired.settings.runSleepNow()
         XCTAssertEqual(traffic.calls, 1)
-        XCTAssertEqual(traffic.hosts, ["127.0.0.1"])
+        XCTAssertEqual(traffic.hosts, ["api.deepseek.com"])
         let body = try XCTUnwrap(traffic.bodies.first)
         let posted = try XCTUnwrap(String(data: body, encoding: .utf8))
-        XCTAssertTrue(posted.contains("pixel-pet-local"))
+        XCTAssertTrue(posted.contains("pixel-pet-cloud"))
         XCTAssertFalse(posted.contains("sk-"))
         XCTAssertTrue(wired.settings.sleepHint.contains("整理完成"))
         XCTAssertTrue(wired.settings.sleepHint.contains("关于我"))
@@ -505,7 +501,7 @@ final class Stage2ChatVoiceUITests: XCTestCase {
         XCTAssertTrue(traffic.waiting)
         XCTAssertTrue(wired.settings.consolidating)
         XCTAssertEqual(traffic.calls, 1)
-        let second = try await container.consolidateNow(enabled: true, localOnly: true, journal: false)
+        let second = try await container.consolidateNow(enabled: true, journal: false)
         XCTAssertEqual(second, .busy)
         await wired.settings.runSleepNow()
         XCTAssertEqual(wired.settings.sleepHint, "正在整理，请稍等。")

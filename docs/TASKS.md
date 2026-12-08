@@ -1,4 +1,4 @@
-# PixelPet V1 任务拆解与并行分工清单
+# PixelPet（Pinker）V1 任务拆解与并行分工清单
 
 > 对应方案：[V1.1 产品需求与技术架构方案](pixel-pet-v1.1-prd-tech-spec.md)  
 > 协作模式：4 个 BOT 协作（`AI 产品规划` 总控 + `Swift 桌面与交互开发` 与 `AI 记忆与核心引擎` 双线并行 + `审核优化` 跨厂商交叉审核）  
@@ -10,9 +10,9 @@
 
 - **`Swift 桌面与交互开发` 负责目录**：
   - `project.yml` / `PixelPet.xcodeproj`、`Config/`、`Resources/`
-  - `Sources/App/`、`Sources/UI/`、`Sources/StateMachine/`、`Sources/Perception/`、`Sources/Voice/`
+  - `Sources/App/`、`Sources/UI/`、`Sources/Plugins/`、`Sources/StateMachine/`、`Sources/Perception/`、`Sources/Voice/`
   - `Sources/Tools/WindowArranger.swift`、`Sources/Tools/NoteRecorderTool.swift`（界面侧）
-  - `Tests/StateArbiterTests.swift`
+  - `Tests/StateArbiterTests.swift` 及插件/穿透/桌面交互单测
 - **`AI 记忆与核心引擎` 负责目录**：
   - `Sources/Brain/`、`Sources/Memory/`
   - `Sources/Tools/ToolRegistry.swift`、`Sources/Tools/DesktopOrganizer.swift`
@@ -22,7 +22,7 @@
 
 ---
 
-## 二、17 项小任务清单
+## 二、任务清单与完成状态
 
 ### 阶段 0：工程骨架与 M0 实机验证（先踩平系统坑，防止返工）
 
@@ -37,20 +37,27 @@
 
 | 编号 | 状态 | 任务 | 负责 BOT | 建议模型 | 验收标准 |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T05** | `[x]` | 桌宠悬浮窗 + `CALayer` 渲染 + 宠物包加载器 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 兼容 Petdex（`pet.json` + 精灵表 8×9/8×11）与 `manifest.json` 双模加载、支持左右镜像、拦截 `../`/符号链接逃逸与大图尺寸超限、内置 7 动作原创绿围巾小狐狸默认包（PR #7 已审合入 `develop`） |
-| **T06** | `[x]` | 点击互动 + 贴边躲藏与随机探头 | Swift 桌面与交互开发 | Composer 2.5 / GPT-6.2-Sol | 左键短按随机反应、长按拖动（普通与全屏均已调通）、按住头部摸头；拖至侧边吸附躲藏、3–6 分钟随机探头扒边观察、点击蹦回桌面；补外接屏断开防越界、锁屏/熄屏暂停与 `SMAppService` 开机自启（PR #7 已审合入 `develop`） |
-| **T07** | `[x]` | 5 级状态仲裁器 + 轻量情境感知 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 进 20s / 出 5s 非对称防抖、P1 结束恢复被打断前状态与过期 ID 拦截、闲置摇骰子；`NSWorkspace` 通知 + 仅内存浏览器标题匹配（绝不落盘）+ 菜单栏彻底隐身/无痕偏好开关；通过 `StateArbiterTests`（PR #7 已审合入 `develop`） |
-| **T08** | `[x]` | 统一大模型网关 + 意图路由 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | Composer 2.5 | OpenAI 兼容 + 本地 Ollama 流式 SSE、剥离推理模型 `reasoning_content`、截断/内容过滤拦截工具调用、全路径脱敏、模型列表校验、自动探测 `localhost:11434`、轻量本地意图路由与无痕编排骨架（PR #8 已审合入 `develop`） |
-| **T09** | `[x]` | Markdown 记忆存储 + 双列索引同步 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | GPT-6.2-Sol (`medium`) | `Memory/` 与 `Runtime/` 隔离、根目录句柄无符号链接跟随、原子写入、`sessions/` 当日实时入双列 FTS5、10 轮/2500 Token 短期上下文、显式词落卡、`MEMORY.md` 锁定区保护与冲突感知回滚、`FSEvents` 监听与防自写指纹（PR #8 已审合入 `develop`） |
+| **T05** | `[x]` | 桌宠悬浮窗 + `CALayer` 渲染 + 宠物包加载器 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 兼容 Petdex（`pet.json` + 精灵表 8×9/8×11）与 `manifest.json` 双模加载、支持左右镜像、拦截 `../`/符号链接逃逸与大图尺寸超限，已升级为 Bocchi v2 17 动作序列包（PR #7 / #15 已审合入） |
+| **T06** | `[x]` | 点击互动 + 桌面召唤与边界兜底 | Swift 桌面与交互开发 | Composer 2.5 / GPT-6.2-Sol | 左键短按挥手、长按拖动、按住头部摸头、Finder 桌面空白处双击召唤赶路；外接屏断开防越界、锁屏/熄屏暂停与 `SMAppService` 开机自启（PR #7 / #15 / #17 已审合入；已取消侧边躲藏） |
+| **T07** | `[x]` | 5 级状态仲裁器 + 轻量情境感知 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 五大情境统一 10+4 伴随节奏、浏览器站点尾段分类 + 发声兜底 + 会议避让、后台音乐感知 + 菜单栏彻底隐身/无痕开关（PR #7 / #20 / #24 已审合入） |
+| **T08** | `[x]` | 统一大模型网关 + 意图路由 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | Composer 2.5 | OpenAI 兼容流式 SSE、剥离推理模型 `reasoning_content`、截断/内容过滤拦截工具调用、全路径脱敏、无痕编排骨架（PR #8 / #23 已审合入；已移除本地 Ollama 统一云端配置） |
+| **T09** | `[x]` | Markdown 记忆存储 + 双列索引同步 *（与 T05–T07 并行）* | AI 记忆与核心引擎 | GPT-6.2-Sol (`medium`) | `Memory/` 与 `Runtime/` 隔离、根目录句柄无符号链接跟随、原子写入、`sessions/` 当日实时入双列 FTS5、全无感三栏结构化记忆引擎与 `FSEvents` 监听（PR #8 / #18 已审合入） |
 
-### 阶段 2：对话合龙、语音闭环与记忆本（M2a 合龙 + M2b + M3）
+### 阶段 2：对话合龙、记忆本与设置界面（M2a 合龙 + M3）
 
 | 编号 | 状态 | 任务 | 负责 BOT | 建议模型 | 验收标准 |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T10** | `[x]` | 气泡输入联调 + 零 Key 冷启动引导 | Swift 桌面与交互开发 | Composer 2.5 | 已接通气泡输入、对话记忆编排与 `⌃⌥K` 呼出；首次零权限零 Key 启动可互动，首次聊天弹出厂商预设 + Base URL + 测试连接引导，API Key 按源隔离并写入系统钥匙串（PR #11 已审合入 `develop`） |
-| **T11** | `[x]` | 快捷键流式语音闭环（M2b） | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 已完成 `⌃⌥Space` 按住说话、瞬间打断静音、开麦提示音/防吞首字缓冲、按轮次防串麦与彻底隐身丢弃、可插拔离线 STT、清洗 Markdown/emoji、首逗号切句 `AVSpeechSynthesizer` 播报（PR #11 已审合入 `develop`；真机麦克风与离线中文识别准确率待实机手测） |
-| **T12** | `[x]` | 可控睡眠整理引擎 *（与 T11 并行）* | AI 记忆与核心引擎 | GPT-6.2-Sol (`medium`) | 已完成 `message_id` + 哈希水位线单事务增量提炼、中断计划恢复、删除与低置信取代进提案表、高置信更新记 `ai_change_log` 支持一键回滚、守护 `MEMORY.md` 用户锁定区与同锁冲突校验、可选日记与严控防跳转的仅本地 Ollama 整理开关（PR #12 & PR #13 已审合入 `develop`） |
-| **T13** | `[x]` | 记忆本与设置诊断界面（M3 前端） | Swift 桌面与交互开发 | Composer 2.5 | 已完成记忆搜索/按字节保真编辑（同锁防覆盖）、变更提案审批、最近 AI 改动一键回滚、一键清空记忆、「现在整理」与待整理估算（防重入）、权限/快捷键冲突/ATS 与本地网络诊断灯（PR #11 & PR #13 已审合入 `develop`） |
+| **T10** | `[x]` | 气泡输入联调 + 零 Key 冷启动引导 | Swift 桌面与交互开发 | Composer 2.5 | 已接通气泡输入、对话记忆编排与 `⌃⌥K` 呼出；首次零权限零 Key 启动可互动，首次聊天弹出厂商预设 + Base URL + 测试连接引导，API Key 写入系统钥匙串（PR #11 已审合入） |
+| **T11** | `[x]` | 快捷键语音与口语播报基础链路 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | 已完成基础语音/快捷键探针与流式播报链路（PR #11 已审合入；后续按需拓展离线高拟真语音适配器） |
+| **T12** | `[x]` | 可控睡眠整理引擎 *（与 T11 并行）* | AI 记忆与核心引擎 | GPT-6.2-Sol (`medium`) | 已完成增量水位线云端轻量补漏、同义合并（保留不同考点与复习进度）、一键撤销与 5 秒轻提示（PR #12 / #13 / #18 / #23 已审合入） |
+| **T13** | `[x]` | 记忆本与设置诊断界面（M3 前端） | Swift 桌面与交互开发 | Composer 2.5 | 已完成左侧导航「记忆本 / 情境与工具 / 插件 / 模型与外观」、菜单栏二次元线稿图标、权限一键跳转与共享状态同步（PR #11 / #13 / #20 / #23 / #25 / #28 已审合入） |
+
+### 阶段 2.5：插件系统、三大实用插件与体验升级（`v0.5.0-plugins`）
+
+| 编号 | 状态 | 任务 | 负责 BOT | 说明 |
+| :--- | :---: | :--- | :--- | :--- |
+| **P01** | `[x]` | 插件系统底座 + 三大内置插件（划区英译中 / 划词问 Pinker / 暂存架） | 外部交接 + Swift 桌面与交互开发 + 审核优化 | 进程内原生插件框架、无痕 `streamStatelessLLM` 追问隔离、隐身/暂停统一中止收起、插件设置页权限同步刷新（PR #28 已审合入，258 项单测全绿） |
+| **P02** | `[x]` | 像素级动态鼠标穿透 + 液态玻璃气泡 + Pinker 品牌统一 | 外部交接 + Swift 桌面与交互开发 + 审核优化 | 帧级 `AlphaMask` 穿透与窗口 resize 重居中、拖拽/摸头手势锁防卡死与 `deinit` 清理、254pt 液态玻璃气泡、改名 Pinker 并保留原数据/钥匙串路径兼容（PR #28 已审合入） |
 
 ### 阶段 3：三大安全工具、交叉审核与发布（M4）
 
@@ -58,7 +65,7 @@
 | :--- | :---: | :--- | :--- | :--- | :--- |
 | **T14** | `[ ]` | 按类型整理桌面 + 事务撤销单测 | AI 记忆与核心引擎（核心）+ Swift 桌面与交互开发（弹窗） | GPT-6.2-Sol (`medium`) | `URLResourceValues` 过滤 iCloud/下载中/5 分钟内文件；Dry-Run 预览**仅允许点击确认**；事务撤销日志 + 撤销前哈希校验；通过中断与冲突回归单测 |
 | **T15** | `[ ]` | 显式记信息 + 4 种窗口分屏 | Swift 桌面与交互开发 | GPT-6.2-Sol (`medium`) | `save_note` 防连击写笔记并秒入索引；`arrange_windows` 支持左半/右半/最大化/恢复 + AX/Cocoa 多屏负坐标换算 + 临时关闭 `AXEnhancedUserInterface` + 布局恢复 |
-| **T16** | `[ ]` | 分阶段异构交叉代码审核 | 审核优化 | Gemini 4 Neon / Claude Opus 5.5 (`high`) | 在 M0、M1+M2a、M2b+M3、M4 四个里程碑合入 `main` 前做独立审核，输出问题清单并验证修复 |
+| **T16** | `[ ]` | 分阶段异构交叉代码审核 | 审核优化 | GPT-6.2-Astra (`high`) | 在 M0、M1+M2a、M2b+M3、插件升级、M4 等里程碑合入 `main` 前做独立审核与复跑验收 |
 | **T17** | `[ ]` | 中英文 README、安装指南与 GitHub Releases 打包 | OpenCode 免费模型（文档）+ Swift 桌面与交互开发（打包） | DeepSeek V4.1 Flash Free | 输出中英文 README、首次「隐私与安全性 → 仍要打开」指引、开源协议，固定自签名打包发布并打 `v1.0.0` 标签 |
 
 ---

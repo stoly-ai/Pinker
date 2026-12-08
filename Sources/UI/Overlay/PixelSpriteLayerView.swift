@@ -2,9 +2,16 @@ import AppKit
 import QuartzCore
 
 final class PixelSpriteLayerView: NSView {
+    private struct AlphaMask {
+        let width: Int
+        let height: Int
+        let bytes: [UInt8]
+    }
+
     private let sprite = CALayer()
     private var pack: PetPack?
     private var frames: [Int: CGImage] = [:]
+    private var alphaMasks: [Int: AlphaMask] = [:]
     private var selection: (clip: PetClip, flipped: Bool)?
     private var sequencer: PetClipSequencer?
     private var poseKey: String?
@@ -12,12 +19,13 @@ final class PixelSpriteLayerView: NSView {
     private var playingStateName: String?
     private var displayedFrame: Int?
     private var playback: Task<Void, Never>?
-    private var playbackTimer: Timer?
+    private let playbackCleanup = TimerCleanupBox()
     private var loopDeadline: Task<Void, Never>?
     private var playbackOptions = PetClipPlaybackOptions(loopMode: .forever, timedLoopSeconds: nil)
     private var consumedOutro = false
     private var reportedFinish = false
     var onClipFinished: ((String?) -> Void)?
+    var onFrameDisplayed: (() -> Void)?
     private var wantsPlayback = false
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
@@ -38,6 +46,7 @@ final class PixelSpriteLayerView: NSView {
     func install(_ pack: PetPack) {
         self.pack = pack
         frames.removeAll()
+        alphaMasks.removeAll()
         displayedFrame = nil
         selection = nil
         sequencer = nil
@@ -127,9 +136,10 @@ final class PixelSpriteLayerView: NSView {
     var isLoopingForTests: Bool { sequencer?.looping == true }
     var isFinishedForTests: Bool { sequencer?.isFinished == true }
     var isFinishingForTests: Bool { sequencer?.isFinishing == true }
-    var playbackRunningForTests: Bool { playback != nil || playbackTimer != nil }
+    var playbackRunningForTests: Bool { playback != nil || playbackCleanup.timer != nil }
     var playingStateNameForTests: String? { playingStateName }
     var currentFrameForTests: Int? { sequencer?.current }
+    var spriteLayerFrameForTests: CGRect { sprite.frame }
 
     func advanceForTests() { step() }
 
@@ -153,6 +163,13 @@ final class PixelSpriteLayerView: NSView {
         super.viewDidMoveToWindow()
         if window == nil { stopPlaybackClock() }
         else { reconcilePlayback() }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        // Autoresizing can grow the 128pt scaffold to the 256×353 pet window
+        // without a second layout pass; recenter the layer immediately.
+        positionSprite()
     }
 
     override func layout() {
@@ -179,7 +196,7 @@ final class PixelSpriteLayerView: NSView {
             }
             return
         }
-        guard playbackTimer == nil else { return }
+        guard playbackCleanup.timer == nil else { return }
         playback?.cancel()
         playback = nil
         let interval = durationSeconds(selection?.clip.frameDuration ?? .milliseconds(140))
@@ -187,14 +204,14 @@ final class PixelSpriteLayerView: NSView {
             self?.step()
         }
         RunLoop.main.add(timer, forMode: .common)
-        playbackTimer = timer
+        playbackCleanup.timer = timer
     }
 
     private func stopPlaybackClock() {
         playback?.cancel()
         playback = nil
-        playbackTimer?.invalidate()
-        playbackTimer = nil
+        playbackCleanup.timer?.invalidate()
+        playbackCleanup.timer = nil
     }
 
     private func step() {
@@ -235,6 +252,7 @@ final class PixelSpriteLayerView: NSView {
         displayedFrame = frame
         CATransaction.commit()
         positionSprite()
+        onFrameDisplayed?()
     }
 
     private func positionSprite() {
@@ -266,6 +284,7 @@ final class PixelSpriteLayerView: NSView {
     }
 
     func isOpaquePixel(at localPoint: NSPoint, radius: CGFloat = 2, alphaThreshold: UInt8 = 16) -> Bool {
+        layoutSubtreeIfNeeded()
         guard let frame = displayedFrame, let image = frames[frame] else {
             return true
         }
@@ -275,36 +294,61 @@ final class PixelSpriteLayerView: NSView {
               image.width > 0, image.height > 0 else {
             return false
         }
+        guard let mask = alphaMask(for: frame, image: image) else {
+            return false
+        }
         var u = (localPoint.x - spriteFrame.minX) / spriteFrame.width
         if selection?.flipped == true { u = 1 - u }
         let v = 1 - (localPoint.y - spriteFrame.minY) / spriteFrame.height
-        let centerX = Int(floor(u * CGFloat(image.width)))
-        let centerY = Int(floor(v * CGFloat(image.height)))
-        let rx = max(0, Int(ceil(radius * CGFloat(image.width) / spriteFrame.width)))
-        let ry = max(0, Int(ceil(radius * CGFloat(image.height) / spriteFrame.height)))
+        let centerX = Int(floor(u * CGFloat(mask.width)))
+        let centerY = Int(floor(v * CGFloat(mask.height)))
+        let rx = max(0, Int(ceil(radius * CGFloat(mask.width) / spriteFrame.width)))
+        let ry = max(0, Int(ceil(radius * CGFloat(mask.height) / spriteFrame.height)))
         let minX = max(0, centerX - rx)
-        let maxX = min(image.width - 1, centerX + rx)
+        let maxX = min(mask.width - 1, centerX + rx)
         let minY = max(0, centerY - ry)
-        let maxY = min(image.height - 1, centerY + ry)
+        let maxY = min(mask.height - 1, centerY + ry)
         guard minX <= maxX, minY <= maxY else { return false }
 
-        let cropRect = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
-        guard let cropped = image.cropping(to: cropRect) else { return false }
-        let w = cropped.width
-        let h = cropped.height
-        var alphaBytes = [UInt8](repeating: 0, count: w * h)
-        guard let ctx = CGContext(data: &alphaBytes, width: w, height: h,
+        for y in minY...maxY {
+            let rowStart = y * mask.width
+            for x in minX...maxX {
+                if mask.bytes[rowStart + x] > alphaThreshold {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func alphaMask(for frame: Int, image: CGImage) -> AlphaMask? {
+        if let cached = alphaMasks[frame] { return cached }
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(data: &bytes, width: w, height: h,
                                   bitsPerComponent: 8, bytesPerRow: w,
                                   space: CGColorSpaceCreateDeviceGray(),
                                   bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else {
-            return false
+            return nil
         }
-        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return alphaBytes.contains { $0 > alphaThreshold }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let mask = AlphaMask(width: w, height: h, bytes: bytes)
+        alphaMasks[frame] = mask
+        return mask
     }
 
     deinit {
         playback?.cancel()
         loopDeadline?.cancel()
+    }
+}
+
+private final class TimerCleanupBox: @unchecked Sendable {
+    var timer: Timer?
+
+    deinit {
+        timer?.invalidate()
     }
 }

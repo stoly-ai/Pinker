@@ -76,6 +76,7 @@ final class ManagementWindowController: NSObject, NSWindowDelegate {
 enum ManagementSection: String, CaseIterable, Identifiable {
     case memory = "记忆本"
     case tools = "情境与工具"
+    case plugins = "插件"
     case model = "模型与外观"
 
     var id: String { rawValue }
@@ -84,6 +85,7 @@ enum ManagementSection: String, CaseIterable, Identifiable {
         switch self {
         case .memory: return "book.closed"
         case .tools: return "slider.horizontal.3"
+        case .plugins: return "puzzlepiece.extension"
         case .model: return "cpu"
         }
     }
@@ -92,6 +94,7 @@ enum ManagementSection: String, CaseIterable, Identifiable {
         switch self {
         case .memory: return "关于我、待办与复习卡"
         case .tools: return "宠物、开机与睡眠整理"
+        case .plugins: return "插件开关、快捷键与权限"
         case .model: return "云端模型与权限诊断"
         }
     }
@@ -100,6 +103,7 @@ enum ManagementSection: String, CaseIterable, Identifiable {
 struct ManagementRootView: View {
     @Bindable var memory: MemoryBookModel
     @Bindable var settings: SettingsModel
+    @Bindable var plugins: PluginManager
     @State private var section: ManagementSection = .memory
 
     var body: some View {
@@ -112,6 +116,8 @@ struct ManagementRootView: View {
                     MemoryBookView(model: memory)
                 case .tools:
                     SettingsToolsView(model: settings)
+                case .plugins:
+                    PluginsSettingsView(manager: plugins)
                 case .model:
                     SettingsModelView(model: settings)
                 }

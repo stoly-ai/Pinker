@@ -22,7 +22,7 @@ final class SettingsModel {
     private let defaults: UserDefaults
 
     init(models: ModelSettingsModel, defaults: UserDefaults = .standard,
-         petName: @escaping () -> String = { "后藤一里" },
+         petName: @escaping () -> String = { "Pinker" },
          loginEnabled: @escaping () -> Bool = { false },
          setLoginEnabled: @escaping (Bool) -> Void = { _ in },
          importPack: @escaping () -> Void = {},
@@ -114,7 +114,7 @@ struct SettingsToolsView: View {
             Section {
                 LabeledContent("当前角色", value: model.petName())
                 Button("导入宠物包文件夹…", action: model.importPack)
-                Button("恢复默认角色（后藤一里）", action: model.useBuiltInPack)
+                Button("恢复默认角色（Pinker）", action: model.useBuiltInPack)
                 Picker("主动冒泡", selection: Binding(get: { model.companionPace }, set: model.setCompanionPace)) {
                     ForEach(CompanionPace.allCases, id: \.self) { pace in
                         Text(pace.title).tag(pace)

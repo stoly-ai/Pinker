@@ -24,5 +24,7 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>PixelPet uses your local network when you connect to a model server on that network.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>PixelPet 需要屏幕录制权限，以便在你使用划区翻译插件时截取框选区域并在本地识别文字。</string>
 </dict>
 </plist>

@@ -50,6 +50,17 @@ struct PixelPetApp: App {
             ))
             Toggle("无痕对话", isOn: Binding(get: { desktop.incognito }, set: desktop.setIncognito))
             Button("记忆本与设置") { appDelegate.experience.openManagement() }
+            if !appDelegate.experience.pluginManager.enabledPlugins.isEmpty {
+                Divider()
+                ForEach(appDelegate.experience.pluginManager.enabledPlugins, id: \.manifest.id) { plugin in
+                    let shortcut = appDelegate.experience.pluginManager.hotkey(for: plugin.manifest.id)?.displayString
+                    let title = shortcut.map { "\(plugin.manifest.actionTitle)（\($0)）" } ?? plugin.manifest.actionTitle
+                    Button(title) {
+                        appDelegate.experience.pluginManager.trigger(pluginID: plugin.manifest.id)
+                    }
+                    .disabled(desktop.focusHidden)
+                }
+            }
             Divider()
             Menu("切换宠物包") {
                 Text("当前 \(desktop.petName)")
@@ -80,7 +91,7 @@ struct PixelPetApp: App {
         } label: {
             Image(nsImage: MenuBarIcon.makeImage())
                 .renderingMode(.original)
-                .accessibilityLabel("PixelPet")
+                .accessibilityLabel("Pinker")
         }
     }
 }

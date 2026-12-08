@@ -78,7 +78,7 @@ final class PetDesktopController {
     private(set) var focusHidden = false
     private(set) var incognito: Bool
     private(set) var previewingPoseId: String?
-    private(set) var petName = "后藤一里"
+    private(set) var petName = "Pinker"
     private(set) var isUsingBuiltIn = true
     private(set) var packMessage: String?
     private(set) var loginStatus = SMAppService.Status.notRegistered

@@ -29,11 +29,15 @@ final class ChatSurface {
 @MainActor
 final class ChatExperience {
     let desktop: PetDesktopController
+    let pluginManager: PluginManager
     private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
     private var companion: CompanionScheduler?
     private var openingLine = ""
+    private var pluginFollowUpContext = ""
+    private var pluginFollowUpSource: String?
+    private var pluginFollowUpTask: Task<Void, Never>?
     private var systemPaused = false
     private var idleSleepTask: Task<Void, Never>?
     private var activeIdleSleepTask: Task<SleepConsolidationResult, Error>?
@@ -41,6 +45,7 @@ final class ChatExperience {
     private var cachedDueTodo: (id: String, title: String)?
     private var cachedDueReview: (id: String, topic: String)?
     var autoConsolidateForTests: (@Sendable () async throws -> SleepConsolidationResult)?
+    var streamStatelessForTests: ((LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error>)?
     private var management: ManagementWindowController?
     private var memoryBook: MemoryBookModel?
     private var settingsModel: SettingsModel?
@@ -48,8 +53,12 @@ final class ChatExperience {
     private var hud: BubbleHUDPanel?
     private var startupNote = ""
 
-    init(desktop: PetDesktopController) {
+    init(desktop: PetDesktopController, pluginManager: PluginManager = PluginManager()) {
         self.desktop = desktop
+        self.pluginManager = pluginManager
+        pluginManager.register(ScreenTranslatePlugin())
+        pluginManager.register(AskPinkerPlugin())
+        pluginManager.register(DropShelfPlugin())
     }
 
     func start() {
@@ -86,6 +95,7 @@ final class ChatExperience {
         turn.onFailure = { [weak self] in self?.desktop.noteFailure() }
         chat = turn
         hud = BubbleHUDPanel { [weak self] text in self?.submitFromHUD(text) }
+        hud?.onPluginFollowUp = { [weak self] text in self?.submitPluginFollowUp(text) }
         hud?.onCancel = { [weak turn] in turn?.cancel() }
         hud?.onDismiss = { [weak self] in self?.desktop.setChatting(false) }
         desktop.onDoubleClick = { [weak self] in self?.openTextInput() }
@@ -129,12 +139,40 @@ final class ChatExperience {
         }
         companion.start()
         self.companion = companion
+        wirePlugins()
+        pluginManager.startAll()
         startIdleSleepScheduler()
     }
 
     deinit {
         idleSleepTask?.cancel()
         activeIdleSleepTask?.cancel()
+        pluginFollowUpTask?.cancel()
+    }
+
+    var openingLineForTests: String { openingLine }
+    var pluginFollowUpContextForTests: String { pluginFollowUpContext }
+
+    func presentPluginBubbleForTests(
+        title: String,
+        text: String,
+        sourceText: String?,
+        copyText: String?,
+        onCancel: (() -> Void)? = nil
+    ) {
+        presentPluginBubble(title: title, text: text, sourceText: sourceText, copyText: copyText, onCancel: onCancel)
+    }
+
+    func submitPluginFollowUpForTests(_ text: String) {
+        submitPluginFollowUp(text)
+    }
+
+    func silenceForStealthForTests() {
+        silenceForStealth()
+    }
+
+    func waitForPluginFollowUpForTests() async {
+        await pluginFollowUpTask?.value
     }
 
     static func prompt(opening: String, typed: String) -> String {
@@ -145,6 +183,74 @@ final class ChatExperience {
         let line = openingLine
         openingLine = ""
         chat?.submit(Self.prompt(opening: line, typed: text))
+    }
+
+    private func submitPluginFollowUp(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if streamStatelessForTests == nil, container?.settings.hasUsableModel != true {
+            showOnboarding()
+            return
+        }
+        pluginFollowUpTask?.cancel()
+        let previous = pluginFollowUpContext
+        let source = pluginFollowUpSource
+        desktop.setChatting(true)
+        pluginFollowUpTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.pluginFollowUpTask = nil }
+            let request = Self.pluginFollowUpRequest(previous: previous, source: source, followUp: trimmed)
+            var accumulated = ""
+            do {
+                for try await chunk in self.statelessPluginStream(request) {
+                    if Task.isCancelled { return }
+                    guard case .text(let piece) = chunk, !piece.isEmpty else { continue }
+                    accumulated += piece
+                    let display = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.pluginFollowUpContext = display
+                    self.hud?.updatePluginOutput(
+                        text: display.isEmpty ? "Pinker 正在思考…" : display,
+                        sourceText: source,
+                        copyText: display.isEmpty ? nil : display
+                    )
+                }
+                self.desktop.setChatting(false)
+            } catch is CancellationError {
+                self.desktop.setChatting(false)
+            } catch {
+                self.desktop.setChatting(false)
+                self.desktop.noteFailure()
+                self.hud?.updatePluginOutput(
+                    text: "这次没能说完",
+                    sourceText: source,
+                    copyText: nil
+                )
+            }
+        }
+    }
+
+    private func statelessPluginStream(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error> {
+        if let override = streamStatelessForTests {
+            return override(request)
+        }
+        guard let container else {
+            return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
+        }
+        return container.streamStatelessLLM(request)
+    }
+
+    private static func pluginFollowUpRequest(previous: String, source: String?, followUp: String) -> LLMRequest {
+        var context = previous
+        if let source, !source.isEmpty {
+            context = "【原文】\n\(source)\n\n【先前输出】\n\(previous)"
+        }
+        return LLMRequest(
+            messages: [
+                .system("你是 Pinker。请根据先前的插件输出无痕回答用户追问，只围绕当前气泡内容，不要把对话当作需要长期记住的资料。"),
+                .user("\(context)\n\n【用户追问】\n\(followUp)"),
+            ],
+            tools: []
+        )
     }
 
     func setSystemPaused(_ paused: Bool) {
@@ -232,8 +338,117 @@ final class ChatExperience {
         }
     }
 
+    private func wirePlugins() {
+        pluginManager.updateHooks(PluginHostHooks(
+            isStealthHidden: { [weak self] in self?.desktop.focusHidden ?? false },
+            isSystemPaused: { [weak self] in self?.systemPaused ?? false },
+            hasUsableModel: { [weak self] in self?.container?.settings.hasUsableModel == true },
+            requestModelOnboarding: { [weak self] in self?.showOnboarding() },
+            presentBubble: { [weak self] title, text, sourceText, copyText, onCancel in
+                self?.presentPluginBubble(title: title, text: text, sourceText: sourceText, copyText: copyText, onCancel: onCancel)
+            },
+            updateBubble: { [weak self] text, sourceText, copyText in
+                self?.updatePluginBubble(text: text, sourceText: sourceText, copyText: copyText)
+            },
+            presentSelectionPrompt: { [weak self] title, selectedText, prompts, onSelectPrompt, onSubmitCustom, onCancel in
+                self?.presentSelectionPromptBubble(
+                    title: title,
+                    selectedText: selectedText,
+                    prompts: prompts,
+                    onSelectPrompt: onSelectPrompt,
+                    onSubmitCustom: onSubmitCustom,
+                    onCancel: onCancel
+                )
+            },
+            updateQuickPrompts: { [weak self] prompts in
+                self?.hud?.updateQuickPrompts(prompts)
+            },
+            dismissBubble: { [weak self] in
+                self?.hud?.dismiss()
+            },
+            setPetBusy: { [weak self] busy in
+                self?.desktop.setChatting(busy)
+            },
+            triggerPetFailure: { [weak self] in
+                self?.desktop.noteFailure()
+            },
+            setPetFileDropHandler: { [weak self] handler in
+                self?.desktop.overlayPanel?.onFilesDropped = handler
+            },
+            petOverlayPanel: { [weak self] in
+                self?.desktop.overlayPanel
+            },
+            streamLLM: { [weak self] request in
+                guard let container = self?.container else {
+                    return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
+                }
+                return container.streamStatelessLLM(request)
+            }
+        ))
+    }
+
+    private func presentSelectionPromptBubble(
+        title: String,
+        selectedText: String,
+        prompts: [QuickPromptItem],
+        onSelectPrompt: @escaping @MainActor (QuickPromptItem) -> Void,
+        onSubmitCustom: @escaping @MainActor (String) -> Void,
+        onCancel: (() -> Void)?
+    ) {
+        pluginFollowUpContext = selectedText
+        pluginFollowUpSource = selectedText
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        desktop.setChatting(true)
+        desktop.dismissCompanion()
+        hud.presentSelectionPrompt(
+            above: overlay,
+            title: title,
+            selectedText: selectedText,
+            prompts: prompts,
+            onSelectPrompt: onSelectPrompt,
+            onSubmitCustom: onSubmitCustom,
+            onCancel: onCancel
+        )
+    }
+
+    private func presentPluginBubble(
+        title: String,
+        text: String,
+        sourceText: String?,
+        copyText: String?,
+        onCancel: (() -> Void)?
+    ) {
+        pluginFollowUpContext = copyText ?? text
+        pluginFollowUpSource = sourceText
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        desktop.dismissCompanion()
+        hud.presentPluginOutput(
+            above: overlay,
+            title: title,
+            text: text,
+            sourceText: sourceText,
+            copyText: copyText,
+            onCancel: { [weak self] in
+                self?.pluginFollowUpTask?.cancel()
+                onCancel?()
+            }
+        )
+    }
+
+    private func updatePluginBubble(text: String, sourceText: String?, copyText: String?) {
+        guard !systemPaused, !desktop.focusHidden, let hud else { return }
+        pluginFollowUpContext = copyText ?? text
+        if let sourceText { pluginFollowUpSource = sourceText }
+        hud.updatePluginOutput(text: text, sourceText: sourceText, copyText: copyText)
+    }
+
     private func silenceForStealth() {
         chat?.cancel()
+        pluginFollowUpTask?.cancel()
+        pluginFollowUpTask = nil
+        pluginFollowUpContext = ""
+        pluginFollowUpSource = nil
+        pluginManager.interruptAll()
         cancelIdleSleepRun()
         hud?.dismiss()
         desktop.dismissCompanion()
@@ -257,8 +472,9 @@ final class ChatExperience {
         if management == nil {
             let memory = wired.memory
             let settings = wired.settings
+            let plugins = pluginManager
             management = ManagementWindowController(activation: NSAppActivation()) {
-                NSHostingView(rootView: ManagementRootView(memory: memory, settings: settings))
+                NSHostingView(rootView: ManagementRootView(memory: memory, settings: settings, plugins: plugins))
             }
             Task { await self.refreshSleepHint() }
         }

@@ -7,7 +7,7 @@ struct KeyOnboardingSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("要聊天的话，先选一个模型").font(.headline)
-            Text("后藤一里已经在桌面上。不填也可以先玩，填好后再开始对话。")
+            Text("Pinker 已经在桌面上。不填也可以先玩，填好后再开始对话。")
                 .foregroundStyle(.secondary)
             Picker("厂商", selection: $model.preset) {
                 ForEach(LLMProviderPreset.allCases, id: \.self) { preset in

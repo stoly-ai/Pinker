@@ -1,4 +1,4 @@
-# Pinker（PixelPet）
+# Pinker
 
 一款面向 **macOS 14+** 的纯原生 Swift 开源 AI 桌宠与轻量桌面工具伴侣（本地记忆优先、非沙盒、零冗余配置）。
 

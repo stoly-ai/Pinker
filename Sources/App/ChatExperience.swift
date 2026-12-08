@@ -29,6 +29,7 @@ final class ChatSurface {
 @MainActor
 final class ChatExperience {
     let desktop: PetDesktopController
+    let pluginManager: PluginManager
     private let surface = ChatSurface()
     private var container: AppContainer?
     private var chat: ChatTurnController?
@@ -48,8 +49,12 @@ final class ChatExperience {
     private var hud: BubbleHUDPanel?
     private var startupNote = ""
 
-    init(desktop: PetDesktopController) {
+    init(desktop: PetDesktopController, pluginManager: PluginManager = PluginManager()) {
         self.desktop = desktop
+        self.pluginManager = pluginManager
+        pluginManager.register(ScreenTranslatePlugin())
+        pluginManager.register(AskPinkerPlugin())
+        pluginManager.register(DropShelfPlugin())
     }
 
     func start() {
@@ -129,6 +134,8 @@ final class ChatExperience {
         }
         companion.start()
         self.companion = companion
+        wirePlugins()
+        pluginManager.startAll()
         startIdleSleepScheduler()
     }
 
@@ -232,6 +239,106 @@ final class ChatExperience {
         }
     }
 
+    private func wirePlugins() {
+        pluginManager.updateHooks(PluginHostHooks(
+            isStealthHidden: { [weak self] in self?.desktop.focusHidden ?? false },
+            isSystemPaused: { [weak self] in self?.systemPaused ?? false },
+            hasUsableModel: { [weak self] in self?.container?.settings.hasUsableModel == true },
+            requestModelOnboarding: { [weak self] in self?.showOnboarding() },
+            presentBubble: { [weak self] title, text, sourceText, copyText, onCancel in
+                self?.presentPluginBubble(title: title, text: text, sourceText: sourceText, copyText: copyText, onCancel: onCancel)
+            },
+            updateBubble: { [weak self] text, sourceText, copyText in
+                self?.updatePluginBubble(text: text, sourceText: sourceText, copyText: copyText)
+            },
+            presentSelectionPrompt: { [weak self] title, selectedText, prompts, onSelectPrompt, onSubmitCustom, onCancel in
+                self?.presentSelectionPromptBubble(
+                    title: title,
+                    selectedText: selectedText,
+                    prompts: prompts,
+                    onSelectPrompt: onSelectPrompt,
+                    onSubmitCustom: onSubmitCustom,
+                    onCancel: onCancel
+                )
+            },
+            updateQuickPrompts: { [weak self] prompts in
+                self?.hud?.updateQuickPrompts(prompts)
+            },
+            dismissBubble: { [weak self] in
+                self?.hud?.dismiss()
+            },
+            setPetBusy: { [weak self] busy in
+                self?.desktop.setChatting(busy)
+            },
+            triggerPetFailure: { [weak self] in
+                self?.desktop.noteFailure()
+            },
+            setPetFileDropHandler: { [weak self] handler in
+                self?.desktop.overlayPanel?.onFilesDropped = handler
+            },
+            petOverlayPanel: { [weak self] in
+                self?.desktop.overlayPanel
+            },
+            streamLLM: { [weak self] request in
+                guard let container = self?.container else {
+                    return AsyncThrowingStream { $0.finish(throwing: ChatExperienceError.memoryUnavailable) }
+                }
+                return container.streamStatelessLLM(request)
+            }
+        ))
+    }
+
+    private func presentSelectionPromptBubble(
+        title: String,
+        selectedText: String,
+        prompts: [QuickPromptItem],
+        onSelectPrompt: @escaping @MainActor (QuickPromptItem) -> Void,
+        onSubmitCustom: @escaping @MainActor (String) -> Void,
+        onCancel: (() -> Void)?
+    ) {
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        openingLine = selectedText
+        desktop.setChatting(true)
+        desktop.dismissCompanion()
+        hud.presentSelectionPrompt(
+            above: overlay,
+            title: title,
+            selectedText: selectedText,
+            prompts: prompts,
+            onSelectPrompt: onSelectPrompt,
+            onSubmitCustom: onSubmitCustom,
+            onCancel: onCancel
+        )
+    }
+
+    private func presentPluginBubble(
+        title: String,
+        text: String,
+        sourceText: String?,
+        copyText: String?,
+        onCancel: (() -> Void)?
+    ) {
+        guard !systemPaused, !desktop.focusHidden, let hud, let overlay = desktop.overlayPanel else { return }
+        openingLine = copyText ?? text
+        desktop.dismissCompanion()
+        hud.presentPluginOutput(
+            above: overlay,
+            title: title,
+            text: text,
+            sourceText: sourceText,
+            copyText: copyText,
+            onCancel: onCancel
+        )
+    }
+
+    private func updatePluginBubble(text: String, sourceText: String?, copyText: String?) {
+        guard !systemPaused, !desktop.focusHidden, let hud else { return }
+        if let copyText, !copyText.isEmpty {
+            openingLine = copyText
+        }
+        hud.updatePluginOutput(text: text, sourceText: sourceText, copyText: copyText)
+    }
+
     private func silenceForStealth() {
         chat?.cancel()
         cancelIdleSleepRun()
@@ -257,8 +364,9 @@ final class ChatExperience {
         if management == nil {
             let memory = wired.memory
             let settings = wired.settings
+            let plugins = pluginManager
             management = ManagementWindowController(activation: NSAppActivation()) {
-                NSHostingView(rootView: ManagementRootView(memory: memory, settings: settings))
+                NSHostingView(rootView: ManagementRootView(memory: memory, settings: settings, plugins: plugins))
             }
             Task { await self.refreshSleepHint() }
         }

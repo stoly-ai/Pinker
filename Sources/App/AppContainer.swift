@@ -56,6 +56,17 @@ final class AppContainer {
         orchestrator.reply(to: text, incognito: incognito, onMemoryCapture: onMemoryCapture)
     }
 
+    /// 供插件使用的无痕云端模型流式调用，不经过对话记忆捕捉与历史写入。
+    func streamStatelessLLM(_ request: LLMRequest) -> AsyncThrowingStream<LLMOutputChunk, Error> {
+        do {
+            let configuration = try settings.configuration()
+            let client = LLMClient(configuration: configuration, transport: customTransport ?? .urlSession())
+            return client.stream(request)
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
+    }
+
     func reloadModel() {
         guard let configuration = try? settings.configuration() else { return }
         orchestrator = ChatOrchestrator(

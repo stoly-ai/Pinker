@@ -2,6 +2,21 @@
 
 所有重要版本变更记录在本文件中，版本号遵循 [Git 分支管理与版本发布规范](docs/GIT_WORKFLOW.md)。
 
+## [v0.5.0-plugins] - 2026-12-08
+
+### 新增与优化
+- **进程内插件系统底座（#28）**：新增 `Sources/Plugins/Core/`（`PixelPetPlugin`、`CarbonHotKeyCenter`、`PluginHostContext`、`PluginManager`），支持在「记忆本与设置 → 插件」页独立启停、自定义全局热键与冲突检测、统一权限刷新及顶部菜单栏动态入口；彻底隐身或系统暂停时通过 `interruptAll` 自动中止流式任务并收起所有插件浮窗与遮罩。
+- **三大内置插件（#28）**：
+  - **划区英译中（`⌥S`）**：多屏框选 + `ScreenCaptureKit` 截屏 + Apple `Vision` 本地离线 OCR（含英文断词换行合并）+ 无痕流式英译中，支持「复制 / 原文收起 / 无痕继续追问」。
+  - **划词问 Pinker**：基于辅助功能读取跨应用划词选区（不污染剪贴板），鼠标旁浮出毛玻璃胶囊「✨ 问问 Pinker」，提供横向「翻译 / 解释 / 扩展」快捷按钮与自由无痕追问。
+  - **Pinker 暂存架（`⌥D` 或拖文件到角色身上）**：零额外权限，仅保存文件 URL 引用，支持单项或「全部拖出」、定位原文件与一键清空。
+- **像素级动态鼠标穿透修复（#28）**：为 `PixelSpriteLayerView` 增加帧级 `AlphaMask` 缓存，窗口尺寸变化时立即重居中对齐，透明空白区自动穿透到底层窗口；新增拖拽/摸头手势保护锁（异常切走应用或漏掉 `mouseUp` 时自动解锁）并在 `deinit` 完整清理监听与定时器。
+- **液态玻璃气泡与 Pinker 展示名升级（#28）**：`BubbleHUDPanel` 升级为 254pt 苹果液态玻璃风格（自适应深/浅色描边、引用卡片与玻璃胶囊按钮）；对外展示名统一更新为 **Pinker**，保留底层 Bundle ID、`Application Support/PixelPet` 与 Keychain 路径零数据丢失。
+- **严格无痕隐私隔离（#28）**：插件翻译、划词回答与气泡内「继续追问」全部走 `streamStatelessLLM`，不写入 `openingLine`、不触发 `MemoryCapture`、不污染记忆本。
+
+### 验证
+- 完整 `xcodebuild build test`：**258 通过、0 失败、0 跳过**；新增 `PluginSystemTests`、`ScreenTranslatePluginTests`、`PetMousePassthroughTests`、`AskPinkerAndDropShelfTests` 回归覆盖；`Sources/SharedProtocols/` 保持冻结零改动。
+
 ## [v0.4.0-m3] - 2026-11-30
 
 ### 新增与优化

@@ -185,9 +185,12 @@ protocol PixelPetPlugin: AnyObject {
     func activate(context: PluginHostContext)
     func deactivate()
     func trigger()
+    /// 隐身、锁屏或系统暂停时取消进行中的任务并收起本插件浮窗/遮罩，保持插件仍为启用。
+    func interrupt()
     func makeSettingsView(context: PluginHostContext) -> AnyView?
 }
 
 extension PixelPetPlugin {
+    func interrupt() {}
     func makeSettingsView(context: PluginHostContext) -> AnyView? { nil }
 }

@@ -43,10 +43,14 @@ final class AskPinkerPlugin: PixelPetPlugin {
     }
 
     func deactivate() {
-        cancelActiveTasks()
-        pill.dismiss()
+        interrupt()
         monitor.stop()
         context = nil
+    }
+
+    func interrupt() {
+        cancelActiveTasks()
+        pill.dismiss()
     }
 
     /// 手动触发（例如从菜单栏点击）：优先读取当前划选文字，否则读取剪贴板文字。

@@ -61,4 +61,23 @@ final class PetMousePassthroughTests: XCTestCase {
 
         panel.orderOut(nil)
     }
+
+    func testLostMouseUpUnlocksPassthroughLock() throws {
+        let pack = try PetPackLoader.bundled()
+        let panel = PetOverlayPanel(pack: pack)
+        panel.beginHoldForTests()
+        XCTAssertTrue(panel.isInteractionLockedForTests)
+        panel.pollHoldForTests(pressedButtons: 0)
+        XCTAssertFalse(panel.isInteractionLockedForTests, "漏掉 mouseUp 时应自动解锁，避免透明区永久挡点击")
+
+        let farOutside = CGPoint(x: 10, y: 10)
+        panel.updateMousePassthrough(at: farOutside)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        panel.beginHoldForTests()
+        XCTAssertTrue(panel.isInteractionLockedForTests)
+        panel.notifyApplicationWillResignActiveForTests()
+        XCTAssertFalse(panel.isInteractionLockedForTests, "切走应用时应解开拖拽锁")
+        panel.orderOut(nil)
+    }
 }

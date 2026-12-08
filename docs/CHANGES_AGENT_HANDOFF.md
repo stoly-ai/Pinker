@@ -6,9 +6,9 @@
 
 ## 1. 仓库与分支状态
 
-- **工作目录**：`/Users/fx/Desktop/像素宠物/PixelPet-v0.4.0-m3-handoff/PixelPet`
-- **当前分支**：`feat/plugin-screen-translate`（从 `develop` 切出；**当前改动在工作区尚未 `git commit`**）
-- **改动规模**：修改已有文件 **11 个**（`+1008 / -48`），新增源码与测试文件 **20 个**
+- **工作目录**：共享仓库 `/Users/fx/OpenBot/Shared/PixelPet`
+- **当前分支**：`feat/plugin-screen-translate`（从 `develop` 切出，已提交并推送；PR 指向 `develop`）
+- **改动规模**：插件底座、三个内置插件、液态玻璃气泡、透明穿透与审核修订；未改冻结的 `Sources/SharedProtocols/`
 - **架构约束遵守**：
   - 未修改已冻结的 `Sources/SharedProtocols/`
   - 未修改 `PixelPet.xcodeproj`（工程启用 `PBXFileSystemSynchronizedRootGroup`，新增 `.swift` 文件自动纳入编译目标）
@@ -141,7 +141,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
 
 ## 7. 给下游 Agent 的注意事项
 
-1. **尚未提交 Git**：当前所有改动保留在 `feat/plugin-screen-translate` 分支的工作区，合并或继续开发前请先确认是否需要先做一次提交。
+1. **分支已提交**：改动在 `feat/plugin-screen-translate`，PR 指向 `develop`；不要直接合入 `main`。
 2. **严守冻结边界**：`Sources/SharedProtocols/` 保持未改动；后续新增插件只需在 `Sources/Plugins/<PluginName>/` 下实现 `PixelPetPlugin` 并在 `ChatExperience.init` 注册即可。
 3. **不要随意改动存储路径**：展示名已改为 Pinker，但底层 `Application Support/PixelPet` 与 Keychain service 名称未改，避免升级时导致用户原有记忆和 API Key 失效。
 4. **权限提示**：`ScreenTranslatePlugin` 依赖屏幕录制权限，`AskPinkerPlugin` 依赖辅助功能权限，`DropShelfPlugin` 与 `CarbonHotKeyCenter` 均零额外权限。

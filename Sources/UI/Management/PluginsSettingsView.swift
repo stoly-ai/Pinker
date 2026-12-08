@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PluginsSettingsView: View {
     @Bindable var manager: PluginManager
+    @ObservedObject private var accessibility = AccessibilityStatus.shared
     @State private var recordingPluginID: String?
     @State private var screenCaptureGranted = PluginPermission.screenRecording.isGranted
 
@@ -20,8 +21,16 @@ struct PluginsSettingsView: View {
             .formStyle(.grouped)
         }
         .onAppear {
-            screenCaptureGranted = PluginPermission.screenRecording.isGranted
+            refreshPermissions()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
+    }
+
+    private func refreshPermissions() {
+        screenCaptureGranted = PluginPermission.screenRecording.isGranted
+        accessibility.refresh()
     }
 
     @ViewBuilder
@@ -85,7 +94,7 @@ struct PluginsSettingsView: View {
             }
 
             ForEach(manifest.requiredPermissions, id: \.self) { permission in
-                let granted = permission == .screenRecording ? screenCaptureGranted : permission.isGranted
+                let granted = permission == .screenRecording ? screenCaptureGranted : accessibility.isTrusted
                 LabeledContent("\(permission.title)权限") {
                     HStack(spacing: 8) {
                         Text(granted ? "已授权" : "未授权")
@@ -98,7 +107,7 @@ struct PluginsSettingsView: View {
                             .controlSize(.small)
                         }
                         Button("刷新") {
-                            screenCaptureGranted = PluginPermission.screenRecording.isGranted
+                            refreshPermissions()
                         }
                         .controlSize(.small)
                     }

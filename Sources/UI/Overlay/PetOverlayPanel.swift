@@ -8,9 +8,8 @@ final class PetOverlayPanel: NSPanel {
     private var pack: PetPack?
     private var animationAllowed = true
     private var interactionLocked = false
-    private var globalMouseMonitor: Any?
-    private var localMouseMonitor: Any?
-    private var passthroughHeartbeat: Timer?
+    private let monitorCleanup = MonitorCleanupBox()
+    private var appResignObserver: NSObjectProtocol?
 
     var onEvent: ((PetStateEvent) -> Void)? {
         get { petView.onEvent }
@@ -59,6 +58,20 @@ final class PetOverlayPanel: NSPanel {
         if let bounds = NSScreen.main?.visibleFrame {
             setFrameOrigin(PetWindowGeometry.defaultOrigin(in: bounds))
         }
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cancelGesture()
+            }
+        }
+        monitorCleanup.appResignObserver = appResignObserver
+    }
+
+    deinit {
+        monitorCleanup.stop()
     }
 
     func install(_ pack: PetPack) {
@@ -116,6 +129,9 @@ final class PetOverlayPanel: NSPanel {
     var spriteLayerFrameForTests: CGRect { petView.sprite.spriteLayerFrameForTests }
     func setPlayingForTests(_ playing: Bool) { petView.sprite.setPlaying(playing) }
     func setInteractionLockedForTests(_ locked: Bool) { setInteractionLocked(locked) }
+    func beginHoldForTests() { petView.beginHoldForTests() }
+    func pollHoldForTests(pressedButtons: Int) { petView.pollHoldForTests(pressedButtons: pressedButtons) }
+    func notifyApplicationWillResignActiveForTests() { cancelGesture() }
 
     func setReduceMotion(_ reduce: Bool) { petView.sprite.setReduceMotion(reduce) }
 
@@ -168,41 +184,32 @@ final class PetOverlayPanel: NSPanel {
 
     private func startPassthroughTracking() {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        if globalMouseMonitor == nil {
-            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+        if monitorCleanup.globalMouseMonitor == nil {
+            monitorCleanup.globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshMousePassthrough()
                 }
             }
         }
-        if localMouseMonitor == nil {
-            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+        if monitorCleanup.localMouseMonitor == nil {
+            monitorCleanup.localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
                 self?.refreshMousePassthrough()
                 return event
             }
         }
-        if passthroughHeartbeat == nil {
+        if monitorCleanup.passthroughHeartbeat == nil {
             let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshMousePassthrough()
                 }
             }
             RunLoop.main.add(timer, forMode: .common)
-            passthroughHeartbeat = timer
+            monitorCleanup.passthroughHeartbeat = timer
         }
     }
 
     private func stopPassthroughTracking() {
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-            self.localMouseMonitor = nil
-        }
-        passthroughHeartbeat?.invalidate()
-        passthroughHeartbeat = nil
+        monitorCleanup.stopMonitors()
     }
 
     private func localHeadHitbox() -> CGRect? {
@@ -211,6 +218,11 @@ final class PetOverlayPanel: NSPanel {
             in: petView.bounds, frameWidth: pack.frameWidth, frameHeight: pack.frameHeight,
             anchorY: pack.anchor.y
         )
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        cancelGesture()
     }
 
     override func orderFrontRegardless() {
@@ -245,6 +257,44 @@ final class PetOverlayPanel: NSPanel {
     }
 }
 
+private final class MonitorCleanupBox: @unchecked Sendable {
+    var globalMouseMonitor: Any?
+    var localMouseMonitor: Any?
+    var passthroughHeartbeat: Timer?
+    var appResignObserver: NSObjectProtocol?
+
+    func stopMonitors() {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
+        }
+        passthroughHeartbeat?.invalidate()
+        passthroughHeartbeat = nil
+    }
+
+    func stop() {
+        stopMonitors()
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+            self.appResignObserver = nil
+        }
+    }
+
+    deinit { stop() }
+}
+
+private final class GestureCleanupBox: @unchecked Sendable {
+    var holdTimer: Timer?
+
+    deinit {
+        holdTimer?.invalidate()
+    }
+}
+
 private final class PetPointerView: NSView {
     let sprite: PixelSpriteLayerView
     var onEvent: ((PetStateEvent) -> Void)?
@@ -256,7 +306,7 @@ private final class PetPointerView: NSView {
 
     private var gesture: PetPointerGesture?
     private var downPoint: CGPoint?
-    private var holdTimer: Timer?
+    private let gestureCleanup = GestureCleanupBox()
 
     override init(frame frameRect: NSRect) {
         sprite = PixelSpriteLayerView(frame: NSRect(origin: .zero, size: frameRect.size))
@@ -267,6 +317,10 @@ private final class PetPointerView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    deinit {
+        gestureCleanup.holdTimer?.invalidate()
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard onFilesDropped != nil, !droppedFileURLs(from: sender).isEmpty else { return [] }
@@ -306,14 +360,14 @@ private final class PetPointerView: NSView {
         let screenHead = screenHead(in: window)
         gesture = PetPointerGesture(start: point, at: event.timestamp,
                                     head: screenHead?.contains(point) == true ? screenHead : nil)
-        holdTimer?.invalidate()
+        gestureCleanup.holdTimer?.invalidate()
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollHold()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
-        holdTimer = timer
+        gestureCleanup.holdTimer = timer
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -337,14 +391,32 @@ private final class PetPointerView: NSView {
     }
 
     func cancelGesture() {
-        holdTimer?.invalidate()
-        holdTimer = nil
+        gestureCleanup.holdTimer?.invalidate()
+        gestureCleanup.holdTimer = nil
         gesture = nil
         downPoint = nil
         onInteractionLockChanged?(false)
     }
 
+    func beginHoldForTests() {
+        onInteractionLockChanged?(true)
+        downPoint = CGPoint(x: 1, y: 1)
+        gesture = PetPointerGesture(start: CGPoint(x: 1, y: 1), at: 0, head: nil)
+    }
+
+    func pollHoldForTests(pressedButtons: Int) {
+        pollHold(pressedButtons: pressedButtons)
+    }
+
     private func pollHold() {
+        pollHold(pressedButtons: NSEvent.pressedMouseButtons)
+    }
+
+    private func pollHold(pressedButtons: Int) {
+        if pressedButtons & (1 << 0) == 0 {
+            cancelGesture()
+            return
+        }
         guard let downPoint else { return }
         apply(gesture?.poll(at: NSEvent.mouseLocation, time: ProcessInfo.processInfo.systemUptime),
               point: NSEvent.mouseLocation, grab: downPoint)

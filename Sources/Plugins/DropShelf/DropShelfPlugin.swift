@@ -38,9 +38,13 @@ final class DropShelfPlugin: PixelPetPlugin {
     }
 
     func deactivate() {
+        interrupt()
         context?.setPetFileDropHandler(nil)
-        panel.orderOut(nil)
         context = nil
+    }
+
+    func interrupt() {
+        panel.orderOut(nil)
     }
 
     func trigger() {

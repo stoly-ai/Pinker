@@ -19,7 +19,7 @@ final class PixelSpriteLayerView: NSView {
     private var playingStateName: String?
     private var displayedFrame: Int?
     private var playback: Task<Void, Never>?
-    private var playbackTimer: Timer?
+    private let playbackCleanup = TimerCleanupBox()
     private var loopDeadline: Task<Void, Never>?
     private var playbackOptions = PetClipPlaybackOptions(loopMode: .forever, timedLoopSeconds: nil)
     private var consumedOutro = false
@@ -136,7 +136,7 @@ final class PixelSpriteLayerView: NSView {
     var isLoopingForTests: Bool { sequencer?.looping == true }
     var isFinishedForTests: Bool { sequencer?.isFinished == true }
     var isFinishingForTests: Bool { sequencer?.isFinishing == true }
-    var playbackRunningForTests: Bool { playback != nil || playbackTimer != nil }
+    var playbackRunningForTests: Bool { playback != nil || playbackCleanup.timer != nil }
     var playingStateNameForTests: String? { playingStateName }
     var currentFrameForTests: Int? { sequencer?.current }
     var spriteLayerFrameForTests: CGRect { sprite.frame }
@@ -196,7 +196,7 @@ final class PixelSpriteLayerView: NSView {
             }
             return
         }
-        guard playbackTimer == nil else { return }
+        guard playbackCleanup.timer == nil else { return }
         playback?.cancel()
         playback = nil
         let interval = durationSeconds(selection?.clip.frameDuration ?? .milliseconds(140))
@@ -204,14 +204,14 @@ final class PixelSpriteLayerView: NSView {
             self?.step()
         }
         RunLoop.main.add(timer, forMode: .common)
-        playbackTimer = timer
+        playbackCleanup.timer = timer
     }
 
     private func stopPlaybackClock() {
         playback?.cancel()
         playback = nil
-        playbackTimer?.invalidate()
-        playbackTimer = nil
+        playbackCleanup.timer?.invalidate()
+        playbackCleanup.timer = nil
     }
 
     private func step() {
@@ -342,5 +342,13 @@ final class PixelSpriteLayerView: NSView {
     deinit {
         playback?.cancel()
         loopDeadline?.cancel()
+    }
+}
+
+private final class TimerCleanupBox: @unchecked Sendable {
+    var timer: Timer?
+
+    deinit {
+        timer?.invalidate()
     }
 }

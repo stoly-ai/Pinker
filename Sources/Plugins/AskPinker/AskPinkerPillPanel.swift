@@ -142,13 +142,15 @@ private final class PillHoverView: NSView {
         )
     }
 
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        NSCursor.pointingHand.push()
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        NSCursor.pop()
         onHover?(false)
     }
 

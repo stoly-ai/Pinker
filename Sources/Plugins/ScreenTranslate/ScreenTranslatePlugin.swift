@@ -48,8 +48,12 @@ final class ScreenTranslatePlugin: PixelPetPlugin {
     }
 
     func deactivate() {
-        cancelActiveFlow()
+        interrupt()
         context = nil
+    }
+
+    func interrupt() {
+        cancelActiveFlow()
     }
 
     func trigger() {

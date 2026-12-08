@@ -143,6 +143,13 @@ final class PluginManager {
         plugin.trigger()
     }
 
+    /// 取消所有插件的进行中任务并收起浮窗/遮罩，不改变启停状态。
+    func interruptAll() {
+        for plugin in plugins {
+            plugin.interrupt()
+        }
+    }
+
     func context(for pluginID: String) -> PluginHostContext? {
         contexts[pluginID]
     }

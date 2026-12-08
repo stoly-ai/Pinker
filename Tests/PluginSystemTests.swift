@@ -89,6 +89,24 @@ final class PluginSystemTests: XCTestCase {
         XCTAssertEqual(hotKeys.registered[pluginA.manifest.id], .optionS)
     }
 
+    func testInterruptAllCancelsRunningPluginWork() {
+        let manager = PluginManager(defaults: defaults, hotKeyCenter: MockHotKeyCenter())
+        let plugin = StubPlugin(
+            id: "com.pixelpet.test.interrupt",
+            name: "中断测试",
+            defaultEnabled: true,
+            defaultHotkey: .optionS
+        )
+        manager.register(plugin)
+        manager.startAll()
+        manager.trigger(pluginID: plugin.manifest.id)
+        XCTAssertEqual(plugin.triggerCount, 1)
+        manager.interruptAll()
+        XCTAssertEqual(plugin.interruptCount, 1)
+        XCTAssertEqual(plugin.deactivateCount, 0)
+        XCTAssertTrue(manager.isEnabled(plugin.manifest.id))
+    }
+
     func testStealthOrPauseBlocksPluginTrigger() {
         var stealth = false
         var paused = false
@@ -149,6 +167,7 @@ private final class StubPlugin: PixelPetPlugin {
     private(set) var activateCount = 0
     private(set) var deactivateCount = 0
     private(set) var triggerCount = 0
+    private(set) var interruptCount = 0
 
     init(id: String, name: String, defaultEnabled: Bool, defaultHotkey: PluginHotkey?) {
         self.manifest = PluginManifest(
@@ -174,5 +193,9 @@ private final class StubPlugin: PixelPetPlugin {
 
     func trigger() {
         triggerCount += 1
+    }
+
+    func interrupt() {
+        interruptCount += 1
     }
 }

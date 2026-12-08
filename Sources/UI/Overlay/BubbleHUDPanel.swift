@@ -35,6 +35,7 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     private var isSelectionPromptMode = false
     private var copyResetTask: Task<Void, Never>?
     private var pluginCancelAction: (() -> Void)?
+    private var isDismissing = false
 
     private let quickPromptsContainer = NSView()
     private var quickPromptChips: [GlassActionChip] = []
@@ -48,6 +49,7 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     private var globalMonitor: Any?
     var onCancel: (() -> Void)?
     var onDismiss: (() -> Void)?
+    var onPluginFollowUp: ((String) -> Void)?
 
     private let panelWidth: CGFloat = 254
     private let cornerRadius: CGFloat = 22
@@ -376,15 +378,9 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
             guard !text.isEmpty else { return true }
             textView.string = ""
             updatePlaceholderVisibility()
-            if let override = customSubmitOverride {
-                clearQuickPrompts()
-                override(text)
-            } else {
-                onSubmit(text)
-            }
+            handleSubmittedText(text)
             return true
         case #selector(NSResponder.cancelOperation(_:)):
-            pluginCancelAction?()
             onCancel?()
             dismiss()
             return true
@@ -394,7 +390,12 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
     }
 
     func dismiss() {
+        guard !isDismissing else { return }
+        isDismissing = true
+        defer { isDismissing = false }
         removeDismissMonitors()
+        let cancelPlugin = pluginCancelAction
+        pluginCancelAction = nil
         input.unmarkText()
         input.string = ""
         updatePlaceholderVisibility()
@@ -409,6 +410,7 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
         captureNoticeLabel.stringValue = ""
         clearPluginState()
         orderOut(nil)
+        cancelPlugin?()
         onDismiss?()
     }
 
@@ -436,6 +438,21 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
 
     func clickQuickPromptForTests(at index: Int) {
         handleQuickPromptSelected(at: index)
+    }
+
+    func submitTypedTextForTests(_ text: String) {
+        handleSubmittedText(text)
+    }
+
+    private func handleSubmittedText(_ text: String) {
+        if let override = customSubmitOverride {
+            clearQuickPrompts()
+            override(text)
+        } else if !pluginToolbarRow.isHidden, !isSelectionPromptMode, let followUp = onPluginFollowUp {
+            followUp(text)
+        } else {
+            onSubmit(text)
+        }
     }
 
     private func updatePlaceholderVisibility() {
@@ -573,7 +590,6 @@ final class BubbleHUDPanel: NSPanel, NSTextViewDelegate {
 
     private func dismissFromOutside() {
         guard isVisible else { return }
-        pluginCancelAction?()
         onCancel?()
         dismiss()
     }
@@ -833,16 +849,18 @@ private final class GlassActionChip: NSView {
         )
     }
 
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        NSCursor.pointingHand.push()
         updateStyle()
     }
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
         pressed = false
-        NSCursor.pop()
         updateStyle()
     }
 
@@ -952,15 +970,17 @@ private final class GlassMiniPillButton: NSView {
         )
     }
 
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        NSCursor.pointingHand.push()
         updateStyle()
     }
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
-        NSCursor.pop()
         updateStyle()
     }
 
